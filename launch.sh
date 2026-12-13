@@ -93,6 +93,10 @@ install_dotfiles_and_tmux() {
   if command -v tmux >/dev/null 2>&1 && tmux info >/dev/null 2>&1; then
     tmux source-file "$HOME/.tmux.conf" >/dev/null 2>&1 || true
   fi
+  if [ -x "$HOME/.config/debian/tmux-hub" ]; then
+    echo "[pure] 執行系統自我健檢..."
+    "$HOME/.config/debian/tmux-hub" --doctor --check || true
+  fi
 }
 
 if [ "$DOTFILES_ONLY" -eq 1 ]; then

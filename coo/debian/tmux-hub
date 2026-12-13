@@ -190,6 +190,7 @@ build_workspace_rows() {
   if [[ "$mode" == "--popup" ]]; then
     raw_lines+="app	files	檔案總管	搜尋與預覽目前目錄檔案 (fd + bat)"$'\n'
     raw_lines+="app	taskmgr	工作管理員	即時 CPU / 記憶體 / 磁碟與進程監控"$'\n'
+    raw_lines+="app	doctor	系統健檢	自動實測滑鼠、工作列、外掛與 pure 同步"$'\n'
     raw_lines+="app	palette	控制台面板	分割排版 / 畫面抓詞 / 工作區快照"$'\n'
     raw_lines+="app	help	使用說明	Windows XP tmux 快捷鍵與滑鼠總表"$'\n'
   fi
@@ -288,6 +289,7 @@ print("\n".join("  "+l for l in lines[-12:]))' || true
       case "$target" in
         files) printf '  用 fd 快速搜尋目前目錄檔案，右側/下方使用 bat 預覽，\n  按下 Enter 直接以 nvim 在新分頁開啟，Ctrl-Y 複製路徑。\n' ;;
         taskmgr) printf '  Windows XP 風格即時工作管理員：每 2 秒自動更新\n  CPU / 記憶體 / 磁碟 / 熱門程序與 tmux 工作區，可一鍵切進 htop。\n' ;;
+        doctor) printf '  自動健檢 tmux 滑鼠、工作列按鈕、外掛、快照與 pure 同步狀態，\n  並可一鍵重新激活終端滑鼠與重載設定。\n' ;;
         palette) printf '  統一系統控制台：分割視窗、開發雙欄排版、抓字、抓網址、\n  儲存與還原工作區快照都集中在此。\n' ;;
         help) printf '  查看全部滑鼠手勢、Windows XP 熱鍵與外掛操作速查表。\n' ;;
       esac
@@ -385,6 +387,7 @@ cmd_workspace() {
             case "$target" in
               files) cmd_files; exit 0 ;;
               taskmgr) cmd_taskmgr; exit 0 ;;
+              doctor) cmd_doctor; exit 0 ;;
               palette) cmd_palette; exit 0 ;;
               help) cmd_help; exit 0 ;;
             esac
@@ -465,6 +468,7 @@ sync_lbl, zoom_lbl = sys.argv[1], sys.argv[2]
 rows = [
     ("ws",      BLUE,   "[開始]",   "工作區切換 / 開啟專案與系統程式",        "Alt+s / Ctrl-B s"),
     ("taskmgr", GREEN,  "[管理員]", "開啟 Windows XP 即時工作管理員",         "Ctrl-B i / t"),
+    ("doctor",  GREEN,  "[健檢]",   "系統自我健檢與滑鼠一鍵修復 (Doctor)",    "Ctrl-B g"),
     ("files",   BLUE,   "[檔案]",   "檔案總管搜尋與預覽 (fd + bat → nvim)",   "Ctrl-B f"),
     ("grab",    PURPLE, "[剪貼]",   "抓取畫面路徑 / SHA / 詞彙 (extrakto)",   "Ctrl-B Tab"),
     ("urls",    PURPLE, "[剪貼]",   "抓取畫面網址並複製 (fzf-url)",           "Ctrl-B u"),
@@ -507,6 +511,7 @@ PY
   case "$act" in
     ws) exec bash "$self" --workspace --popup ;;
     taskmgr) exec bash "$self" --taskmgr ;;
+    doctor) exec bash "$self" --doctor ;;
     files) exec bash "$self" --files "$cur_path" ;;
     grab) tmux run-shell -b "\"$HOME/.tmux/plugins/extrakto/scripts/open.sh\" \"$pane_id\"" ;;
     urls) tmux run-shell -b "$HOME/.tmux/plugins/tmux-fzf-url/fzf-url.sh 2000 '$HOME/.config/debian/tmux-copy-url' 'tmux load-buffer -w -'" ;;
@@ -660,14 +665,275 @@ print(f"\n  {CYAN}[h]{R} 進階系統監視 (htop)   {CYAN}[w]{R} 開始功能�
 PY
     [[ "$one_shot" == "1" ]] && break
     local ch=""
-    if IFS= read -rsn1 -t 2 ch; then
-      case "$ch" in
-        h|H) exec htop ;;
-        w|W) exec bash "$0" --workspace --popup ;;
-        f|F) exec bash "$0" --files ;;
-        q|Q|$'\e') break ;;
-      esac
+    ch="$(read_key_safe 2 || true)"
+    case "$ch" in
+      h|H) exec htop ;;
+      w|W) exec bash "$0" --workspace --popup ;;
+      f|F) exec bash "$0" --files ;;
+      q|Q|ESC) break ;;
+    esac
+  done
+}
+
+# Read 1 key cleanly while ignoring CSI/SGR mouse escape bursts (so clicking doesn't act like Esc)
+read_key_safe() {
+  local timeout="${1:-}" ch="" next="" drain=""
+  if [[ -n "$timeout" ]]; then
+    IFS= read -rsn1 -t "$timeout" ch || return 1
+  else
+    IFS= read -rsn1 ch || return 1
+  fi
+  if [[ "$ch" == $'\e' ]]; then
+    if IFS= read -rsn1 -t 0.02 next; then
+      while IFS= read -rsn1 -t 0.01 drain; do :; done
+      printf 'ESC_SEQ'
+      return 0
     fi
+    printf 'ESC'
+    return 0
+  fi
+  printf '%s' "$ch"
+}
+
+cmd_close_tab() {
+  local range="${1:-}"
+  local idx="${range#close_}"
+  [[ "$idx" =~ ^[0-9]+$ ]] || exit 0
+  local wname
+  wname="$(tmux display-message -t ":=${idx}" -p '#W' 2>/dev/null || printf '%s' "$idx")"
+  tmux confirm-before -p "關閉分頁 ${idx}:${wname} ? (y/n)" "kill-window -t ':${idx}'"
+}
+
+doctor_fix() {
+  chmod +x "$HOME/.config/debian/tmux-hub" \
+    "$HOME/.config/debian/tmux-session-picker" \
+    "$HOME/.config/debian/tmux-help" \
+    "$HOME/.config/debian/tmux-status-git" \
+    "$HOME/.config/debian/tmux-copy-url" \
+    "$HOME/.local/bin/tmux-net-speed" 2>/dev/null || true
+  if command -v tmux >/dev/null 2>&1 && tmux info >/dev/null 2>&1; then
+    tmux source-file "$HOME/.tmux.conf" >/dev/null 2>&1 || true
+    tmux set -g mouse off \; set -g mouse on >/dev/null 2>&1 || true
+    while IFS= read -r cname; do
+      [[ -n "$cname" ]] && tmux refresh-client -S -t "$cname" >/dev/null 2>&1 || true
+    done < <(tmux list-clients -F '#{client_name}' 2>/dev/null || true)
+  fi
+}
+
+doctor_run() {
+  local mode="${1:-pretty}"
+  local self
+  self="$(realpath "${BASH_SOURCE[0]}" 2>/dev/null || printf '%s' "${BASH_SOURCE[0]}")"
+  TMUX_HUB_SELF="$self" TMUX_HUB_HOME="$HOME" python3 - "$mode" <<'PY'
+import fcntl, os, pty, re, select, shutil, stat, struct, subprocess, sys, termios, time, unicodedata
+
+mode = sys.argv[1]
+home = os.environ["TMUX_HUB_HOME"]
+self_path = os.environ["TMUX_HUB_SELF"]
+is_check = (mode == "check")
+
+R, B, D = "\033[0m", "\033[1m", "\033[2m"
+TITLE_BAR = "\033[48;2;36;94;219m\033[38;2;255;255;255m\033[1m"
+BLUE, CYAN, GREEN, YELLOW, RED = (
+    "\033[38;5;111m", "\033[38;5;117m", "\033[38;5;114m",
+    "\033[38;5;221m", "\033[38;5;203m",
+)
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+def dw(s):
+    return sum(2 if unicodedata.east_asian_width(c) in ("W", "F") else 1 for c in ANSI_RE.sub("", s))
+
+def pad(s, w):
+    return s + " " * max(0, w - dw(s))
+
+results = []  # (group, level, label, detail)  level in PASS/WARN/FAIL
+
+def run_out(cmd, timeout=5):
+    try:
+        p = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True, timeout=timeout)
+        return p.returncode, p.stdout.strip()
+    except Exception as e:
+        return 1, str(e)
+
+# 1. Core tools
+for tool, alts, req in [
+    ("tmux", ["tmux"], True),
+    ("python3", ["python3"], True),
+    ("fzf", ["fzf"], True),
+    ("fd", ["fd", "fdfind"], False),
+    ("bat", ["bat", "batcat"], False),
+    ("rg", ["rg"], False),
+    ("htop", ["htop"], False),
+    ("nvim", ["nvim"], False),
+]:
+    found = next((a for a in alts if shutil.which(a)), None)
+    if found:
+        if tool == "tmux":
+            rc, out = run_out(["tmux", "-V"])
+            results.append(("工具", "PASS", "tmux 核心", out or "已安裝"))
+        else:
+            results.append(("工具", "PASS", tool, found))
+    else:
+        results.append(("工具", "FAIL" if req else "WARN", tool, "找不到指令"))
+
+# 2. Config syntax & permissions
+rc_sh, out_sh = run_out(["bash", "-n", self_path])
+results.append(("腳本", "PASS" if rc_sh == 0 else "FAIL", "tmux-hub 語法", "bash -n 通過" if rc_sh == 0 else out_sh[:42]))
+net_sp = os.path.join(home, ".local/bin/tmux-net-speed")
+results.append(("腳本", "PASS" if os.access(net_sp, os.X_OK) else "WARN", "tmux-net-speed", "可執行" if os.access(net_sp, os.X_OK) else "缺少執行權限"))
+
+# 3. Live tmux server, mouse, bindings & PTY probe
+rc_srv, _ = run_out(["tmux", "info"])
+if rc_srv == 0:
+    _, mouse_val = run_out(["tmux", "show-options", "-gqv", "mouse"])
+    results.append(("滑鼠", "PASS" if mouse_val == "on" else "FAIL", "全域 mouse 選項", f"mouse={mouse_val or 'off'}"))
+
+    _, tf_init = run_out(["tmux", "show-options", "-gqv", "@sys_tf_init"])
+    _, tf_all = run_out(["tmux", "show-options", "-gs", "terminal-features"])
+    tf_cnt = len([ln for ln in tf_all.splitlines() if ln.strip()])
+    results.append(("滑鼠", "PASS" if tf_cnt <= 14 else "WARN", "terminal-features", f"{tf_cnt} 條（guard={tf_init or '0'}）"))
+
+    _, clients = run_out(["tmux", "list-clients", "-F", "#{client_name}|#{client_termname}|#{client_termfeatures}|#{client_flags}"])
+    if clients:
+        for ln in clients.splitlines():
+            parts = ln.split("|")
+            if len(parts) >= 3:
+                cname, cterm, cfeat = parts[0], parts[1], parts[2]
+                has_m = "mouse" in cfeat.split(",")
+                results.append(("滑鼠", "PASS" if has_m else "FAIL", f"終端 {cname}", f"{cterm} ({'mouse✓' if has_m else '無mouse'})"))
+    else:
+        results.append(("滑鼠", "WARN", "連線終端", "目前無 client 連線"))
+
+    _, keys_root = run_out(["tmux", "list-keys", "-T", "root"])
+    needed = ["WheelUpPane", "MouseDown1Pane", "MouseDrag1Pane", "MouseDown1Status", "MouseDown1StatusLeft", "MouseDown1StatusRight", "MouseDown3Pane", "close_"]
+    missing = [k for k in needed if k not in keys_root]
+    results.append(("滑鼠", "PASS" if not missing else "FAIL", "滑鼠事件綁定", "全部 8 項綁定完整" if not missing else f"缺少：{', '.join(missing)}"))
+
+    # Status bar & tab X format + leak check + speed
+    _, fmt0 = run_out(["tmux", "show-options", "-gqv", "status-format[0]"])
+    _, fmt0_exp = run_out(["tmux", "display-message", "-p", "#{T:status-format[0]}"])
+    has_close_tab = "range=user|close_#{window_index}" in fmt0
+    has_num_cmp = "#{e|>=:#{client_width},95}" in fmt0
+    no_fmt_leak = ("bg=#" not in re.sub(r"#\[[^\]]*\]", "", fmt0_exp)) and ("range=user|close_1" in fmt0_exp)
+    results.append(("工作列", "PASS" if (has_close_tab and has_num_cmp and no_fmt_leak) else "FAIL", "分頁 [×] 與面板格式", "close_N + 展開無異常" if (has_close_tab and has_num_cmp and no_fmt_leak) else "格式語法異常"))
+
+    t0 = time.monotonic()
+    rc_st, st_out = run_out([self_path, "--status", home, "190"])
+    ms = int((time.monotonic() - t0) * 1000)
+    results.append(("工作列", "PASS" if (rc_st == 0 and ms < 250) else "WARN", "--status 系統匣耗時", f"{ms}ms"))
+
+    # Real PTY mouse wheel probe on isolated temp session
+    probe = "__doctor_probe"
+    subprocess.run(["tmux", "kill-session", "-t", probe], stderr=subprocess.DEVNULL)
+    rc_new, _ = run_out(["tmux", "new-session", "-d", "-s", probe, "seq 1 40; sleep 15"])
+    if rc_new == 0:
+        try:
+            pid, fd = pty.fork()
+            if pid == 0:
+                os.environ["TERM"] = "xterm-256color"
+                os.environ.pop("TMUX", None)
+                os.execvp("tmux", ["tmux", "attach-session", "-t", probe])
+            fcntl.ioctl(fd, termios.TIOCSWINSZ, struct.pack("HHHH", 20, 120, 0, 0))
+            t_end = time.time() + 0.5
+            while time.time() < t_end:
+                if select.select([fd], [], [], 0.1)[0]:
+                    os.read(fd, 65536)
+            os.write(fd, b"\x1b[<64;20;10M")
+            time.sleep(0.3)
+            _, pm = run_out(["tmux", "display-message", "-t", f"{probe}:1.1", "-p", "#{pane_in_mode}|#{scroll_position}"])
+            os.write(fd, b"q\x02d")
+            time.sleep(0.05)
+            os.close(fd)
+            os.waitpid(pid, 0)
+            ok_wheel = pm.startswith("1|")
+            results.append(("滑鼠", "PASS" if ok_wheel else "FAIL", "PTY 實測滾輪捲動", f"進入 copy-mode ({pm})" if ok_wheel else f"失敗 ({pm})"))
+        except Exception as e:
+            results.append(("滑鼠", "FAIL", "PTY 實測滾輪捲動", str(e)[:40]))
+        finally:
+            subprocess.run(["tmux", "kill-session", "-t", probe], stderr=subprocess.DEVNULL)
+else:
+    results.append(("滑鼠", "WARN", "tmux 伺服器", "目前未啟動（離線檢查）"))
+
+# 4. Plugins & auto-save snapshot
+pdir = os.path.join(home, ".tmux/plugins")
+for pl in ["tpm", "tmux-resurrect", "tmux-continuum", "extrakto", "tmux-fzf-url"]:
+    ok = os.path.isdir(os.path.join(pdir, pl))
+    results.append(("外掛", "PASS" if ok else "WARN", pl, "已安裝" if ok else "尚未安裝"))
+
+last_snap = os.path.join(home, ".local/share/tmux/resurrect/last")
+if os.path.exists(last_snap):
+    age_m = int((time.time() - os.path.getmtime(last_snap)) // 60)
+    results.append(("快照", "PASS", "resurrect 自動備份", f"{age_m} 分鐘前有快照"))
+else:
+    results.append(("快照", "WARN", "resurrect 自動備份", "尚無快照（啟動後 15m 自動存）"))
+
+# 5. ~/pure sync check
+pure_deb = os.path.join(home, "pure/coo/debian")
+if os.path.isdir(pure_deb):
+    rc_d, d_out = run_out(["diff", "-rq", "--exclude=.backups", "--exclude=backup-*", "--exclude=gitconfig", os.path.join(home, ".config/debian"), pure_deb])
+    results.append(("同步", "PASS" if rc_d == 0 else "WARN", "~/pure 設定同步", "與本機完全一致" if rc_d == 0 else "本機與 ~/pure 有差異"))
+
+fails = sum(1 for _, lv, _, _ in results if lv == "FAIL")
+warns = sum(1 for _, lv, _, _ in results if lv == "WARN")
+passes = sum(1 for _, lv, _, _ in results if lv == "PASS")
+
+if is_check:
+    for grp, lv, lbl, det in results:
+        tag = "[OK]" if lv == "PASS" else ("[WARN]" if lv == "WARN" else "[FAIL]")
+        print(f"{tag:6} [{grp}] {lbl}: {det}")
+    print(f"SUMMARY pass={passes} warn={warns} fail={fails}")
+    sys.exit(1 if fails > 0 else 0)
+
+W = 76
+print("")
+print(f"  {TITLE_BAR}{pad(' 🩺 Windows XP tmux 系統自我健檢', W - 1)}{R}\033[48;2;209;52;56m\033[38;2;255;255;255m\033[1m ✕ {R}")
+summary_col = RED if fails else (YELLOW if warns else GREEN)
+print(f"  {summary_col}{B}  健檢結果：通過 {passes} 項  ·  警告 {warns} 項  ·  失敗 {fails} 項{R}\n")
+print(f"  {BLUE}┌{'─' * W}┐{R}")
+for grp, lv, lbl, det in results:
+    icon = f"{GREEN}✓ 通過{R}" if lv == "PASS" else (f"{YELLOW}! 警告{R}" if lv == "WARN" else f"{RED}✗ 失敗{R}")
+    line = f"{icon}  {CYAN}{pad(grp, 6)}{R} {pad(lbl, 22)} {D}{det}{R}"
+    if dw(line) > W - 2:
+        over = dw(line) - (W - 2)
+        det_cut = det[:-max(1, over + 1)] + "…" if len(det) > over + 1 else det
+        line = f"{icon}  {CYAN}{pad(grp, 6)}{R} {pad(lbl, 22)} {D}{det_cut}{R}"
+    print(f"  {BLUE}│{R} {pad(line, W - 2)} {BLUE}│{R}")
+print(f"  {BLUE}└{'─' * W}┘{R}")
+print(f"\n  {CYAN}[r]{R} 立即修復並重送終端滑鼠訊號   {CYAN}[t]{R} 工作管理員   {D}[q/Esc] 關閉{R}")
+sys.exit(1 if fails > 0 else 0)
+PY
+}
+
+cmd_doctor() {
+  local sub="${1:-interactive}"
+  case "$sub" in
+    --check|-c)
+      doctor_run check
+      return $?
+      ;;
+    --fix|-f)
+      doctor_fix
+      doctor_run check
+      return $?
+      ;;
+  esac
+
+  while true; do
+    clear
+    doctor_run pretty || true
+    local ch=""
+    ch="$(read_key_safe || true)"
+    case "$ch" in
+      r|R)
+        doctor_fix
+        ;;
+      t|T)
+        exec bash "$0" --taskmgr
+        ;;
+      q|Q|ESC)
+        break
+        ;;
+    esac
   done
 }
 
@@ -693,13 +959,14 @@ sections = [
         ("Alt+S / Ctrl+B s / 點左上 ❖ 開始",     "開啟 XP 開始功能表（工作區＋專案＋程式）"),
         ("Alt+P / Ctrl+B Space / 點右上 ⌘ 面板", "開啟系統控制台（排版 / 外掛 / 快照）"),
         ("Ctrl+B i / Ctrl+B t / 點右下工作列",   "開啟即時 XP 工作管理員（可轉 htop）"),
+        ("Ctrl+B g",                            "開啟系統自我健檢與一鍵修復滑鼠"),
         ("Ctrl+B f",                            "開啟專案檔案總管（fd + bat → nvim）"),
     ]),
     ("分頁與視窗操作", CYAN, [
         ("Ctrl+T / Ctrl+B c / 點 [+]",          "開新分頁（停在目前目錄）"),
         ("Alt+1~9 / Ctrl+B 1~9 / 點分頁",       "跳到第 1～9 個分頁"),
         ("Alt+R / 雙擊分頁 / 右鍵分頁",         "重新命名分頁"),
-        ("Alt+W / 中鍵點分頁",                  "安全關閉分頁（先確認）"),
+        ("Alt+W / 中鍵分頁 / 點分頁 [×]",       "安全關閉分頁（先確認）"),
         ("Alt+\\  /  Alt+-  /  Alt+Z",          "左右分割 / 上下分割 / 放大還原"),
         ("Alt+方向鍵 / 直接點擊 / Alt+=",       "切換窗格 / 平均整理版面"),
     ]),
@@ -716,9 +983,14 @@ for title, col, rows in sections:
     for key, desc in rows:
         print(f"    {YELLOW}{pad(key, 39)}{R}  {desc}")
 
-print(f"\n  {D}按任意鍵關閉...{R}")
+print(f"\n  {D}按任意鍵（或 q / Esc）關閉...{R}")
 PY
-  IFS= read -rsn1 _ || true
+  while true; do
+    local k=""
+    k="$(read_key_safe || true)"
+    [[ "$k" == "ESC_SEQ" ]] && continue
+    break
+  done
 }
 
 MODE=""
@@ -742,6 +1014,16 @@ case "${1:-}" in
   --taskmgr|--sysinfo)
     shift
     cmd_taskmgr "${1:-0}"
+    exit 0
+    ;;
+  --doctor)
+    shift
+    cmd_doctor "${1:-interactive}"
+    exit $?
+    ;;
+  --close-tab)
+    shift
+    cmd_close_tab "${1:-}"
     exit 0
     ;;
   --files)
