@@ -104,12 +104,8 @@ cmd_status() {
     alert_txt+="#[fg=#ffeb3b,bg=#1296e8,bold] ⚠ 磁碟 ${disk_pct}% #[nobold]"
   fi
 
-  [[ -n "$loc_txt" ]] && out+="${loc_txt}#[fg=#0b66b2,bg=#1296e8]│"
-  if [[ -n "$alert_txt" ]]; then
-    out+="${alert_txt}#[fg=#0b66b2,bg=#1296e8]│"
-  else
-    out+="#[fg=#e0f2fe,bg=#1296e8] ⚙ 系統 #[fg=#0b66b2,bg=#1296e8]│ "
-  fi
+  [[ -n "$loc_txt" ]] && out+="${loc_txt}#[fg=#0b66b2,bg=#1296e8]│ "
+  [[ -n "$alert_txt" ]] && out+="${alert_txt}#[fg=#0b66b2,bg=#1296e8]│ "
   printf '%s' "$out"
 }
 
