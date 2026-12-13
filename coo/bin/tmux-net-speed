@@ -1,0 +1,45 @@
+#!/usr/bin/env bash
+
+set -euo pipefail
+
+state_dir="${XDG_CACHE_HOME:-$HOME/.cache}/debian"
+state_file="$state_dir/tmux-net-speed.state"
+mkdir -p -m 0700 "$state_dir"
+
+read -r rx_bytes tx_bytes < <(
+    awk -F '[: ]+' '
+        /:/ {
+            sub(/^[[:space:]]+/, "")
+            if ($1 == "lo") next
+            rx += $2
+            tx += $10
+        }
+        END { printf "%.0f %.0f\n", rx, tx }
+    ' /proc/net/dev
+)
+
+now_ns="$(date +%s%N)"
+rx_rate=0
+tx_rate=0
+
+if read -r old_ns old_rx old_tx 2>/dev/null <"$state_file"; then
+    elapsed_ns=$((now_ns - old_ns))
+    if ((elapsed_ns > 0 && rx_bytes >= old_rx && tx_bytes >= old_tx)); then
+        rx_rate=$(((rx_bytes - old_rx) * 1000000000 / elapsed_ns))
+        tx_rate=$(((tx_bytes - old_tx) * 1000000000 / elapsed_ns))
+    fi
+fi
+
+temporary_file="${state_file}.$$"
+printf '%s %s %s\n' "$now_ns" "$rx_bytes" "$tx_bytes" >"$temporary_file"
+mv -f -- "$temporary_file" "$state_file"
+
+awk -v rx="$rx_rate" -v tx="$tx_rate" '
+    function rate(value) {
+        if (value >= 1073741824) return sprintf("%.1f GiB/s", value / 1073741824)
+        if (value >= 1048576)    return sprintf("%.1f MiB/s", value / 1048576)
+        if (value >= 1024)       return sprintf("%.1f KiB/s", value / 1024)
+        return sprintf("%d B/s", value)
+    }
+    BEGIN { printf "↓ %s  ↑ %s", rate(rx), rate(tx) }
+'

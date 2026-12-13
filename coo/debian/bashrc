@@ -1,0 +1,173 @@
+# ~/.bashrc installed by this repository
+
+# Only configure interactive Bash shells.
+case $- in
+    *i*) ;;
+    *) return ;;
+esac
+
+# =============================================================================
+# Environment
+# =============================================================================
+export EDITOR=nvim
+export VISUAL="$EDITOR"
+export LANG=en_US.UTF-8
+export DIALOGRC="$HOME/.config/debian/dialogrc"
+export PATH="$HOME/bin:$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
+
+# Ubuntu names these executables batcat and fdfind.
+command -v batcat >/dev/null 2>&1 && alias bat='batcat'
+command -v fdfind >/dev/null 2>&1 && alias fd='fdfind'
+
+# Java (uncomment after installing a JDK)
+# export JAVA_HOME="/usr/lib/jvm/java-21-openjdk-amd64"
+# export PATH="$JAVA_HOME/bin:$PATH"
+
+# =============================================================================
+# FZF
+# =============================================================================
+# Ubuntu installs fd as fdfind to avoid a package-name conflict.
+if command -v fdfind >/dev/null 2>&1; then
+    export FZF_DEFAULT_COMMAND='fdfind . "$HOME" --type f --hidden --absolute-path'
+elif command -v fd >/dev/null 2>&1; then
+    export FZF_DEFAULT_COMMAND='fd . "$HOME" --type f --hidden --absolute-path'
+fi
+export FZF_DEFAULT_OPTS='--multi +s --no-height --color=bg+:#343d46,gutter:-1,pointer:#ff3c3c,info:#0dbc79,hl:#0dbc79,hl+:#23d18b'
+
+# =============================================================================
+# History
+# =============================================================================
+export HISTFILE="$HOME/.bash_history"
+export HISTSIZE=1000000
+export HISTFILESIZE=1000000
+export HISTCONTROL=ignoreboth:erasedups
+export HISTTIMEFORMAT='%F %T '
+shopt -s histappend cmdhist lithist
+
+# Append each command immediately and import commands from other Bash sessions.
+__sync_bash_history() {
+    history -a
+    history -n
+}
+
+# =============================================================================
+# Shell behavior and aliases
+# =============================================================================
+if ((BASH_VERSINFO[0] >= 4)); then
+    shopt -s autocd
+fi
+
+alias rm='trash-put'
+alias py='python3'
+alias ta='tmux attach'
+if command -v eza >/dev/null 2>&1; then
+    alias ll='eza -al --color=always --group-directories-first'
+    alias ls='eza -a -s modified --reverse --color=always --group-directories-first'
+elif command -v exa >/dev/null 2>&1; then
+    alias ll='exa -al --color=always --group-directories-first'
+    alias ls='exa -a -s modified --reverse --color=always --group-directories-first'
+else
+    alias ll='ls -al --color=auto'
+    alias ls='ls -a -t -h --color=auto'
+fi
+alias ip='ip --color=auto'
+
+# =============================================================================
+# Zoxide
+# =============================================================================
+if command -v zoxide >/dev/null 2>&1; then
+    eval "$(zoxide init bash --cmd c)"
+fi
+
+# =============================================================================
+# Prompt
+# =============================================================================
+PS1='\[\e[31m\]\u@\[\e[34m\]\h \[\e[32m\]\W\[\e[0m\] \$ '
+
+# =============================================================================
+# Completion
+# =============================================================================
+if [[ -r /usr/share/bash-completion/bash_completion ]]; then
+    # shellcheck disable=SC1091
+    source /usr/share/bash-completion/bash_completion
+fi
+
+# =============================================================================
+# Ctrl-R: search Bash history with fzf (newest commands first)
+# =============================================================================
+__fzf_history_widget() {
+    local selected current_line
+    current_line="$READLINE_LINE"
+
+    # Write the latest command first, remove indentation and keep only the
+    # newest occurrence of duplicate commands before handing them to fzf.
+    selected="$(
+        fc -lnr 1 |
+            sed 's/^[[:space:]]*//' |
+            awk 'NF && !seen[$0]++' |
+            fzf +m --no-sort --layout=reverse --query "$current_line" \
+                --prompt='history> ' \
+                --bind='ctrl-r:toggle-sort' \
+                --header='Enter: select  Ctrl-R: toggle sorting  Esc: cancel'
+    )" || return
+
+    if [[ -n "$selected" ]]; then
+        READLINE_LINE="$selected"
+        READLINE_POINT=${#READLINE_LINE}
+    fi
+}
+
+if command -v fzf >/dev/null 2>&1; then
+    bind -x '"\C-r":__fzf_history_widget'
+fi
+bind '"\e[A": history-search-backward'
+bind '"\e[B": history-search-forward'
+
+# =============================================================================
+# tmux: update the terminal title
+# =============================================================================
+__update_terminal_title() {
+    [[ -n "${TMUX:-}" ]] && printf '\e]2;%s\e\\' "${PWD/#"$HOME"/\~}"
+}
+
+case ";${PROMPT_COMMAND:-};" in
+    *';__sync_bash_history;__update_terminal_title;'*) ;;
+    *) PROMPT_COMMAND="__sync_bash_history;__update_terminal_title${PROMPT_COMMAND:+;$PROMPT_COMMAND}" ;;
+esac
+
+# =============================================================================
+# tmux workstation hub (single unified entrypoint)
+# =============================================================================
+__tmux_session_picker() {
+    if command -v fzf >/dev/null 2>&1 && [[ -x "$HOME/.config/debian/tmux-hub" ]]; then
+        local cmd_file action="" target="" extra=""
+        cmd_file="$(mktemp)"
+        "$HOME/.config/debian/tmux-hub" --workspace --login --cmd-file="$cmd_file" || true
+        if [[ -s "$cmd_file" ]]; then
+            IFS=$'\t' read -r action target extra <"$cmd_file" || true
+        fi
+        rm -f -- "$cmd_file"
+        if [[ "$action" == "attach" && -n "$target" ]]; then
+            clear
+            if [[ "$target" == *:* ]]; then
+                exec tmux attach-session -t "=${target%%:*}" \; select-window -t "=$target"
+            fi
+            exec tmux attach-session -t "=$target"
+        elif [[ "$action" == "project" && -n "$target" && -n "$extra" ]]; then
+            clear
+            exec tmux new-session -s "$target" -c "$extra" -n "main" \; new-window -d -c "$extra" -n "shell"
+        fi
+        return
+    fi
+    tmux list-sessions 2>/dev/null || true
+    printf 'tmux-hub 不可用，請輸入工作區名稱建立新 Session（直接 Enter 跳過）：'
+    local name=""
+    read -r name || return
+    [[ "$name" =~ ^[[:alnum:]_-]+$ ]] && exec tmux new-session -s "$name"
+}
+
+# Set DISABLE_AUTO_TMUX=1 before starting Bash to skip this menu.
+if [[ -z "${TMUX:-}" && "${DISABLE_AUTO_TMUX:-0}" != 1 && -t 0 && -t 1 ]] &&
+   command -v tmux >/dev/null 2>&1; then
+    __tmux_session_picker
+fi

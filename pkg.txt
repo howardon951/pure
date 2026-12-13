@@ -10,6 +10,7 @@ bat
 fzf
 zoxide
 git-delta
+htop
 xclip
 trash-cli
 less

@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Ubuntu 一鍵環境建置與系統優化（由原本 Arch 版更新為 Ubuntu 24.04/26.04 通用）
 # 用法：
-#   ./launch.sh                             安裝個人 CLI／開發工具 + SSD/I/O/CPU 系統優化 + dotfiles（不動現有錄影服務）
+#   ./launch.sh                             安裝個人 CLI／開發工具 + SSD/I/O/CPU 系統優化 + Windows XP tmux 工作台（不動現有錄影服務）
+#   ./launch.sh --dotfiles                  只同步 dotfiles、Windows XP tmux 工作台與 TPM 外掛（免 sudo）
 #   ./launch.sh --desktop                   額外安裝桌面工具（alacritty、fcitx5、字型、NvChad）
 #   ./launch.sh --recorder [--bundle FILE]  同時建置／還原錄影主機服務（gs3、gs3-web、netlogd、invariants）
 #   ./launch.sh --pack [OUT.tar.gz]         打包目前這台的機密與本機狀態（供換機 --bundle 還原）
@@ -11,17 +12,19 @@ PURE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 TAIWAN_PROXY_DIR="${TAIWAN_PROXY_DIR:-$HOME/Taiwan-proxy/Taiwan-proxy}"
 WITH_DESKTOP=0
 WITH_RECORDER=0
+DOTFILES_ONLY=0
 PACK_MODE=0
 PACK_OUT=""
 BUNDLE_FILE=""
 
 while [ $# -gt 0 ]; do
   case "$1" in
+    --dotfiles|--tmux) DOTFILES_ONLY=1 ;;
     --desktop) WITH_DESKTOP=1 ;;
     --recorder) WITH_RECORDER=1 ;;
     --bundle) shift; BUNDLE_FILE="${1:-}" ;;
     --pack) PACK_MODE=1; shift; PACK_OUT="${1:-}"; break ;;
-    -h|--help) sed -n '2,8p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,9p' "$0"; exit 0 ;;
     *) echo "未知參數：$1" >&2; exit 2 ;;
   esac
   shift || true
@@ -32,14 +35,76 @@ if [ "$PACK_MODE" -eq 1 ]; then
   exec "$TAIWAN_PROXY_DIR/server/scripts/recorder-host-bootstrap.sh" pack ${PACK_OUT:+"$PACK_OUT"}
 fi
 
+install_dotfile() {
+  local src="$1" dst="$2" mode="${3:-644}"
+  mkdir -p "$(dirname "$dst")"
+  if [ -e "$dst" ] && ! cmp -s "$src" "$dst"; then
+    local bak_dir="$HOME/.config/debian/.backups"
+    mkdir -p "$bak_dir"
+    cp -a "$dst" "$bak_dir/$(basename "$dst").bak.$(date +%Y%m%d-%H%M%S)"
+  fi
+  install -m "$mode" "$src" "$dst"
+}
+
+install_tmux_plugin() {
+  local name="$1" repo="$2"
+  local dst="$HOME/.tmux/plugins/$name"
+  if [ -d "$dst/.git" ] || [ -e "$dst/${name}.tmux" ]; then
+    return 0
+  fi
+  mkdir -p "$HOME/.tmux/plugins"
+  if ! git clone --depth 1 "$repo" "$dst" >/dev/null 2>&1; then
+    echo "[pure] 警告：無法下載 tmux 外掛 $name ($repo)，請確認網路後重試。" >&2
+  fi
+}
+
+install_dotfiles_and_tmux() {
+  echo "[pure] 同步基礎 dotfiles 與 Windows XP tmux 工作台..."
+  mkdir -p "$HOME/.local/bin" "$HOME/.config/debian"
+  [ -x /usr/bin/fdfind ] && ln -sf /usr/bin/fdfind "$HOME/.local/bin/fd"
+  [ -x /usr/bin/batcat ] && ln -sf /usr/bin/batcat "$HOME/.local/bin/bat"
+
+  if [ -d "$PURE_DIR/coo/debian" ]; then
+    local f
+    for f in tmux.conf bashrc dialogrc; do
+      [ -f "$PURE_DIR/coo/debian/$f" ] && install_dotfile "$PURE_DIR/coo/debian/$f" "$HOME/.config/debian/$f" 644
+    done
+    for f in tmux-hub tmux-session-picker tmux-help tmux-status-git tmux-copy-url; do
+      [ -f "$PURE_DIR/coo/debian/$f" ] && install_dotfile "$PURE_DIR/coo/debian/$f" "$HOME/.config/debian/$f" 755
+    done
+  fi
+
+  [ -f "$PURE_DIR/coo/bin/tmux-net-speed" ] && install_dotfile "$PURE_DIR/coo/bin/tmux-net-speed" "$HOME/.local/bin/tmux-net-speed" 755
+  [ -f "$PURE_DIR/coo/.tmux.conf" ] && install_dotfile "$PURE_DIR/coo/.tmux.conf" "$HOME/.tmux.conf" 644
+  [ -f "$PURE_DIR/coo/.gitconfig" ] && [ ! -e "$HOME/.gitconfig" ] && install_dotfile "$PURE_DIR/coo/.gitconfig" "$HOME/.gitconfig" 644
+
+  touch "$HOME/.bashrc"
+  if ! grep -Fq '.config/debian/bashrc' "$HOME/.bashrc"; then
+    printf '\n[[ -r "$HOME/.config/debian/bashrc" ]] && source "$HOME/.config/debian/bashrc"\n' >> "$HOME/.bashrc"
+  fi
+
+  echo "[pure] 檢查／安裝 TPM 與 tmux 外掛..."
+  install_tmux_plugin tpm "https://github.com/tmux-plugins/tpm.git"
+  install_tmux_plugin tmux-resurrect "https://github.com/tmux-plugins/tmux-resurrect.git"
+  install_tmux_plugin tmux-continuum "https://github.com/tmux-plugins/tmux-continuum.git"
+  install_tmux_plugin extrakto "https://github.com/laktak/extrakto.git"
+  install_tmux_plugin tmux-fzf-url "https://github.com/wfxr/tmux-fzf-url.git"
+
+  if command -v tmux >/dev/null 2>&1 && tmux info >/dev/null 2>&1; then
+    tmux source-file "$HOME/.tmux.conf" >/dev/null 2>&1 || true
+  fi
+}
+
+if [ "$DOTFILES_ONLY" -eq 1 ]; then
+  install_dotfiles_and_tmux
+  echo "[pure] 完成（dotfiles + Windows XP tmux 工作台）！"
+  exit 0
+fi
+
 echo "[pure] 更新 apt 並安裝 pkg.txt 工具..."
 sudo apt-get update -qq
 mapfile -t PKGS < <(awk '!/^#/ && NF {print $1}' "$PURE_DIR/pkg.txt")
 sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends "${PKGS[@]}"
-
-mkdir -p "$HOME/.local/bin"
-[ -x /usr/bin/fdfind ] && ln -sf /usr/bin/fdfind "$HOME/.local/bin/fd"
-[ -x /usr/bin/batcat ] && ln -sf /usr/bin/batcat "$HOME/.local/bin/bat"
 
 echo "[pure] 套用 Ubuntu SSD / I/O / CPU 效能優化..."
 sudo mkdir -p /etc/systemd/journald.conf.d
@@ -88,24 +153,14 @@ open(p, "w", encoding="utf-8").write("\n".join(out) + "\n")
 PY
 sudo mount -o remount,noatime / || true
 
-install_dotfile() {
-  local src="$1" dst="$2"
-  if [ -e "$dst" ] && ! cmp -s "$src" "$dst"; then
-    cp -a "$dst" "${dst}.bak.$(date +%Y%m%d-%H%M%S)"
-  fi
-  install -m 644 "$src" "$dst"
-}
-
-echo "[pure] 同步基礎 dotfiles（若已有不同設定會先備份 .bak）..."
-[ -f "$PURE_DIR/coo/.tmux.conf" ] && install_dotfile "$PURE_DIR/coo/.tmux.conf" "$HOME/.tmux.conf"
-[ -f "$PURE_DIR/coo/.gitconfig" ] && [ ! -e "$HOME/.gitconfig" ] && install_dotfile "$PURE_DIR/coo/.gitconfig" "$HOME/.gitconfig"
+install_dotfiles_and_tmux
 
 if [ "$WITH_DESKTOP" -eq 1 ]; then
   echo "[pure] 安裝桌面套件、字型與 NvChad..."
   sudo env DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends \
     alacritty fcitx5 fcitx5-chewing fonts-noto-cjk
   mkdir -p "$HOME/.config/alacritty"
-  install_dotfile "$PURE_DIR/coo/alacritty.toml" "$HOME/.config/alacritty/alacritty.toml"
+  install_dotfile "$PURE_DIR/coo/alacritty.toml" "$HOME/.config/alacritty/alacritty.toml" 644
   [ -f "$PURE_DIR/coo/font.tar" ] && sudo tar -xf "$PURE_DIR/coo/font.tar" -C /usr/share/fonts && sudo fc-cache -f || true
   if [ ! -d "$HOME/.config/nvim" ]; then
     git clone https://github.com/NvChad/NvChad "$HOME/.config/nvim" --depth 1
