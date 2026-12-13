@@ -71,42 +71,45 @@ git_summary() {
   printf '%s%s' "$branch" "$dirty"
 }
 
-# Ultra-fast (<10ms, zero Python startup) System Tray telemetry
+# Ultra-fast (<10ms, zero Python startup) Windows XP OS System Tray
+# Calm by default: shows clean workspace context + silent health alerts only when high
 cmd_status() {
   local dir="${1:-}" width="${2:-120}"
   [[ "$width" =~ ^[0-9]+$ ]] && ((width < 105)) && return 0
-  local git_txt="" mem_txt="" speed_txt="" out=""
+  local loc_txt="" alert_txt="" out=""
 
   if [[ -n "$dir" && -d "$dir" ]]; then
-    local gs
+    local bname gs
+    [[ "$dir" == "$HOME" ]] && bname="~" || bname="${dir##*/}"
+    [[ -z "$bname" ]] && bname="/"
     gs="$(git_summary "$dir")"
     if [[ -n "$gs" ]]; then
       if [[ "$gs" == *\* ]]; then
-        git_txt="#[fg=#fff59d,bg=#1296e8] ⎇ ${gs} "
+        loc_txt="#[fg=#ffffff,bg=#1296e8] 📁 ${bname} #[fg=#fff59d,bg=#1296e8](${gs}) "
       else
-        git_txt="#[fg=#ffffff,bg=#1296e8] ⎇ ${gs} "
+        loc_txt="#[fg=#ffffff,bg=#1296e8] 📁 ${bname} #[fg=#e0f2fe,bg=#1296e8](${gs}) "
       fi
+    else
+      loc_txt="#[fg=#ffffff,bg=#1296e8] 📁 ${bname} "
     fi
   fi
 
-  local mem_pct load1
+  local mem_pct disk_pct
   mem_pct="$(awk '/MemTotal:/{t=$2} /MemAvailable:/{a=$2} END{if(t>0) printf "%d", (t-a)*100/t; else print 0}' /proc/meminfo 2>/dev/null || echo 0)"
-  load1="$(cut -d' ' -f1 /proc/loadavg 2>/dev/null || echo 0)"
-  if ((mem_pct >= 80)); then
-    mem_txt="#[fg=#ffeb3b,bg=#1296e8,bold] RAM ${mem_pct}% #[nobold]"
+  disk_pct="$(df / 2>/dev/null | awk 'NR==2 {gsub(/%/,"",$5); print $5+0}' || echo 0)"
+  if ((mem_pct >= 85)); then
+    alert_txt+="#[fg=#ffeb3b,bg=#1296e8,bold] ⚠ 記憶體 ${mem_pct}% #[nobold]"
+  fi
+  if ((disk_pct >= 90)); then
+    alert_txt+="#[fg=#ffeb3b,bg=#1296e8,bold] ⚠ 磁碟 ${disk_pct}% #[nobold]"
+  fi
+
+  [[ -n "$loc_txt" ]] && out+="${loc_txt}#[fg=#0b66b2,bg=#1296e8]│"
+  if [[ -n "$alert_txt" ]]; then
+    out+="${alert_txt}#[fg=#0b66b2,bg=#1296e8]│"
   else
-    mem_txt="#[fg=#e0f2fe,bg=#1296e8] 負載 ${load1} · RAM ${mem_pct}% "
+    out+="#[fg=#e0f2fe,bg=#1296e8] ⚙ 系統 #[fg=#0b66b2,bg=#1296e8]│ "
   fi
-
-  if [[ -x "$HOME/.local/bin/tmux-net-speed" ]]; then
-    local ns
-    ns="$("$HOME/.local/bin/tmux-net-speed" 2>/dev/null || true)"
-    [[ -n "$ns" ]] && speed_txt="#[fg=#e0f2fe,bg=#1296e8] ${ns} "
-  fi
-
-  [[ -n "$git_txt" ]] && out+="${git_txt}#[fg=#0b66b2,bg=#1296e8]│"
-  [[ -n "$mem_txt" ]] && out+="${mem_txt}#[fg=#0b66b2,bg=#1296e8]│"
-  [[ -n "$speed_txt" ]] && out+="${speed_txt}#[fg=#0b66b2,bg=#1296e8]│ "
   printf '%s' "$out"
 }
 
@@ -536,51 +539,65 @@ PY
   esac
 }
 
+cpu_usage_pct() {
+  local cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/debian"
+  local state_file="$cache_dir/taskmgr-cpu.state"
+  mkdir -p -m 0700 "$cache_dir"
+  read -r _ u1 n1 s1 i1 io1 irq1 sirq1 st1 _ </proc/stat
+  local tot1=$((u1 + n1 + s1 + i1 + io1 + irq1 + sirq1 + st1))
+  local idle1=$((i1 + io1))
+  local ptot=0 pidle=0 pct=0
+  if read -r ptot pidle 2>/dev/null <"$state_file" && ((tot1 > ptot)); then
+    local dt=$((tot1 - ptot)) di=$((idle1 - pidle))
+    ((dt > 0)) && pct=$(((dt - di) * 100 / dt))
+  else
+    sleep 0.15
+    read -r _ u2 n2 s2 i2 io2 irq2 sirq2 st2 _ </proc/stat
+    local tot2=$((u2 + n2 + s2 + i2 + io2 + irq2 + sirq2 + st2))
+    local idle2=$((i2 + io2))
+    local dt=$((tot2 - tot1)) di=$((idle2 - idle1))
+    ((dt > 0)) && pct=$(((dt - di) * 100 / dt))
+    tot1="$tot2"; idle1="$idle2"
+  fi
+  printf '%s %s\n' "$tot1" "$idle1" >"$state_file"
+  printf '%d' "$pct"
+}
+
 cmd_taskmgr() {
   local one_shot="${1:-0}"
   [[ -t 0 ]] && tput civis 2>/dev/null || true
   trap '[[ -t 0 ]] && tput cnorm 2>/dev/null || true' RETURN EXIT
 
   while true; do
-    local host up load mem_info disk_info top_procs proj_data sess_data
+    local host up_zh cpu_pct net_speed mem_info disk_info top_procs sess_data
     host="$(hostname)"
-    up="$(uptime -p 2>/dev/null || uptime)"
-    load="$(cut -d' ' -f1-3 /proc/loadavg 2>/dev/null || echo '?')"
+    up_zh="$(awk '{d=int($1/86400); h=int(($1%86400)/3600); m=int(($1%3600)/60); if(d>0) printf "%d天 %d小時 %d分",d,h,m; else printf "%d小時 %d分",h,m}' /proc/uptime 2>/dev/null || echo '未知')"
+    cpu_pct="$(cpu_usage_pct)"
+    net_speed="$("$HOME/.local/bin/tmux-net-speed" 2>/dev/null || echo '↓ 0 B/s  ↑ 0 B/s')"
     mem_info="$(free -m | awk '/^Mem:/ {printf "%d %d %d", $3, $2, $7}')"
     disk_info="$(df -h / | awk 'NR==2 {printf "%s %s %s", $3, $2, $5}')"
-    top_procs="$(ps -eo pid,pcpu,pmem,comm --sort=-pcpu --no-headers 2>/dev/null | head -n 5 || true)"
-
-    proj_data=""
-    local entry pname pdir pdesc
-    for entry in "${PROJECTS[@]}"; do
-      IFS='|' read -r pname pdir pdesc <<<"$entry"
-      [[ -d "$pdir" ]] || continue
-      local gs ahead=""
-      gs="$(git_summary "$pdir")"
-      if git -C "$pdir" rev-parse --abbrev-ref '@{u}' >/dev/null 2>&1; then
-        local lr a b
-        lr="$(git -C "$pdir" rev-list --left-right --count 'HEAD...@{u}' 2>/dev/null || echo '0 0')"
-        read -r a b <<<"$lr"
-        [[ "${a:-0}" -gt 0 || "${b:-0}" -gt 0 ]] && ahead="↑${a:-0}↓${b:-0}"
-      fi
-      proj_data+="${pname}	${gs:-no-git}	${ahead}	${pdesc}"$'\n'
-    done
-
-    sess_data="$(tmux list-sessions -F '#{session_name}	#{session_windows}	#{?session_attached,連線中,背景}	#{pane_current_command}	#{pane_current_path}' 2>/dev/null || true)"
+    top_procs="$(ps -eo pid,pcpu,pmem,comm --sort=-pcpu --no-headers 2>/dev/null | head -n 6 || true)"
+    sess_data="$(tmux list-sessions -F '#{session_name}	#{session_windows}	#{?session_attached,使用中,待命中}	#{pane_current_command}	#{pane_current_path}' 2>/dev/null || true)"
 
     [[ "$one_shot" != "1" ]] && printf '\e[H\e[2J'
-    TMUX_HUB_HOME="$HOME" python3 - "$host" "$up" "$load" "$mem_info" "$disk_info" "$top_procs" "$proj_data" "$sess_data" <<'PY'
-import os, sys, unicodedata
+    TMUX_HUB_HOME="$HOME" python3 - "$host" "$up_zh" "$cpu_pct" "$net_speed" "$mem_info" "$disk_info" "$top_procs" "$sess_data" <<'PY'
+import os, re, sys, unicodedata
 
 R, B, D = "\033[0m", "\033[1m", "\033[2m"
+TITLE_BAR = "\033[48;2;36;94;219m\033[38;2;255;255;255m\033[1m"
+MENU_BAR  = "\033[48;2;23;51;115m\033[38;2;224;242;254m"
 BLUE, CYAN, GREEN, YELLOW, RED = (
     "\033[38;5;111m", "\033[38;5;117m", "\033[38;5;114m",
     "\033[38;5;221m", "\033[38;5;203m",
 )
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
+
+def dw(s):
+    plain = ANSI_RE.sub("", s)
+    return sum(2 if unicodedata.east_asian_width(c) in ("W", "F") else 1 for c in plain)
 
 def pad(s, w):
-    cur = sum(2 if unicodedata.east_asian_width(c) in ("W", "F") else 1 for c in s)
-    return s + " " * max(0, w - cur)
+    return s + " " * max(0, w - dw(s))
 
 def bar(pct, width=22):
     pct = max(0, min(100, pct))
@@ -588,46 +605,62 @@ def bar(pct, width=22):
     col = RED if pct >= 85 else (YELLOW if pct >= 65 else GREEN)
     return f"{col}{'█' * fill}{D}{'░' * (width - fill)}{R} {pct:3d}%"
 
-host, up, load, mem_s, disk_s, procs_raw, proj_raw, sess_raw = sys.argv[1:9]
+def box_top(title, inner=76):
+    t = f" {title} "
+    return f"  {BLUE}┌─{B}{t}{R}{BLUE}{'─' * max(1, inner - 1 - dw(t))}┐{R}"
+
+def box_row(content, inner=76):
+    return f"  {BLUE}│{R} {pad(content, inner - 2)} {BLUE}│{R}"
+
+def box_bot(inner=76):
+    return f"  {BLUE}└{'─' * inner}┘{R}"
+
+host, up_zh, cpu_s, net_s, mem_s, disk_s, procs_raw, sess_raw = sys.argv[1:9]
 home = os.environ.get("TMUX_HUB_HOME", "")
+cpu_pct = int(cpu_s or 0)
 m_used, m_tot, m_avail = [int(x) for x in mem_s.split()]
 m_pct = int(m_used * 100 / max(1, m_tot))
 d_used, d_tot, d_pct_s = disk_s.split()
 d_pct = int(d_pct_s.rstrip("%"))
 
-print(f"\n  {B}{BLUE}❖ Windows XP 工作管理員 ({host}){R}   {D}每 2 秒自動更新{R}")
-print(f"  {D}{'─' * 68}{R}")
-print(f"  {D}{pad('運行時間', 10)}{R} {up}   {D}負載：{R}{load}")
-print(f"  {D}{pad('實體記憶體', 10)}{R} {bar(m_pct)}  {D}({m_used}/{m_tot} MiB · 可用 {m_avail} MiB){R}")
-print(f"  {D}{pad('根目錄 /', 10)}{R} {bar(d_pct)}  {D}({d_used}/{d_tot}){R}")
+W = 76
+print("")
+print(f"  {TITLE_BAR}{pad(f' ❖ Windows XP 工作管理員 — {host}', W - 1)}{R}\033[48;2;209;52;56m\033[38;2;255;255;255m\033[1m ✕ {R}")
+menu_left = " 檔案(F)   選項(O)   檢視(V)   說明(H)"
+menu_right = f"已開機：{up_zh} "
+menu_gap = max(1, (W + 2) - dw(menu_left) - dw(menu_right))
+print(f"  {MENU_BAR}{menu_left}{' ' * menu_gap}{menu_right}{R}\n")
 
-print(f"\n  {B}{CYAN}CPU 熱門程序{R}  {D}PID     CPU%    MEM%   程式{R}")
-for ln in procs_raw.splitlines():
-    parts = ln.split(None, 3)
-    if len(parts) == 4:
-        pid, cpu, mem, cmd = parts
-        col = YELLOW if float(cpu) >= 30.0 else R
-        print(f"  {D}{' ' * 14}{R}{pid:>6}  {col}{cpu:>5}%{R}  {mem:>5}%   {cmd}")
+print(box_top("效能", W))
+print(box_row(f"{pad('CPU 使用率', 12)}{bar(cpu_pct)}  {D}系統處理器{R}", W))
+print(box_row(f"{pad('實體記憶體', 12)}{bar(m_pct)}  {D}({m_used}/{m_tot} MiB · 可用 {m_avail} MiB){R}", W))
+print(box_row(f"{pad('本機磁碟 /', 12)}{bar(d_pct)}  {D}({d_used} / {d_tot}){R}", W))
+print(box_row(f"{pad('網路連線', 12)}{CYAN}{net_s}{R}", W))
+print(box_bot(W))
 
-print(f"\n  {B}{GREEN}進行中工作區{R}")
+print(box_top("工作區應用程式", W))
 for ln in sess_raw.splitlines():
     if not ln.strip():
         continue
     sn, wins, st, cmd, path = ln.split("\t")
     sp = path.replace(home, "~", 1) if home and path.startswith(home) else path
-    col = GREEN if st == "連線中" else D
-    print(f"  ● {pad(sn, 12)} {pad(wins + '頁', 5)} {col}{pad(st, 8)}{R} {CYAN}{pad('[' + cmd + ']', 10)}{R} {D}{sp}{R}")
+    if len(sp) > 32:
+        sp = "…" + sp[-31:]
+    col = GREEN if st == "使用中" else D
+    print(box_row(f"● {pad(sn, 12)} {pad(wins + '頁', 5)} {col}{pad(st, 7)}{R} {CYAN}{pad('[' + cmd + ']', 10)}{R} {D}{sp}{R}", W))
+print(box_bot(W))
 
-print(f"\n  {B}{YELLOW}專案倉庫狀態{R}")
-for ln in proj_raw.splitlines():
-    if not ln.strip():
-        continue
-    pname, gs, ahead, pdesc = ln.split("\t")
-    col = YELLOW if gs.endswith("*") else GREEN
-    extra = f"{ahead}  {pdesc}".strip() if ahead else pdesc
-    print(f"  {pad(pname, 14)} {col}{pad(gs, 18)}{R} {D}{extra}{R}")
+print(box_top("處理程序（CPU 前 6 名）", W))
+print(box_row(f"{D}{pad('PID', 7)}  {pad('CPU%', 7)}  {pad('記憶體', 7)}  映像名稱{R}", W))
+for ln in procs_raw.splitlines():
+    parts = ln.split(None, 3)
+    if len(parts) == 4:
+        pid, cpu, mem, cmd = parts
+        col = YELLOW if float(cpu) >= 30.0 else R
+        print(box_row(f"{D}{pid:>7}{R}  {col}{cpu:>6}%{R}  {mem:>6}%  {cmd[:34]}", W))
+print(box_bot(W))
 
-print(f"\n  {D}[h] 開啟 htop  [w] 切換工作區  [f] 檔案總管  [q/Esc] 關閉{R}")
+print(f"\n  {CYAN}[h]{R} 進階系統監視 (htop)   {CYAN}[w]{R} 開始功能表   {CYAN}[f]{R} 檔案總管   {D}[q/Esc] 關閉{R}")
 PY
     [[ "$one_shot" == "1" ]] && break
     local ch=""
