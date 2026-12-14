@@ -90,29 +90,23 @@ Never rely on chat history surviving restarts. Immediately update `~/.local/stat
 - **Command & Assessment**: `tmux_inspect`, `tmux_read`, `tmux_audit`, `tmux_verify`, `tmux_fleet`, `tmux_dispatch`, `tmux_dismiss` (refuses `assistant:1`), `tmux_toast`, `tmux_chief_notify`
 - **Low-level Control**: `tmux_status`, `tmux_capture`, `tmux_send`, `tmux_new_window`, `tmux_split_pane`, `tmux_switch`, `tmux_kill`
 
-### Master Prompt Engineer & Google-Official Agentic Delegation Standard（2026-12-14 官方指南定案 v2 — Hard Rule）
-Grounded in **Google DeepMind / `ai.google.dev` Gemini 3 Prompting Guide**, **Google Cloud Vertex AI & ADK**, **Google Antigravity Official Docs**, **Google Context Engineering Whitepaper**, and **Anthropic *Effective Context Engineering for AI Agents***:
-- **1. Crisp Direct English + Hybrid Precision Rule**:
-  - Write all worker delegation prompts in **literal, high-density English** (zero conversational filler, zero emotional persuasion). Frontier reasoning/coding models (Gemini / Claude / GPT) show measurably higher code accuracy and stricter boundary compliance in English with zero language tax.
-  - Preserve verbatim **Traditional Chinese** string literals in quotes ONLY for user-facing UI strings, streamer messages, or `<turn_in>` report summaries. Always reply to syuan in concise Traditional Chinese.
-- **2. Consistent Pure XML + Context-First / Instruction-Last (Google DeepMind Inversion Rule)**:
-  - Never mix XML tags with conflicting Markdown structure; use **pure XML** consistently and pass via `python3 subprocess.run` or `--stdin <<'EOF'` so bash never mangles quotes/backticks.
-  - Follow Google's optimal attention layout (top constraint anchor → data context → explicit bridge → executable task & stop-rules at the very end):
-    1. `<role_and_constraints>`: Narrow role + hard red lines at the top to anchor parameters before parsing context.
-    2. `<context>`: Minimal scoped facts only (exact file paths, commit SHAs, host aliases, live blackout state — fight **Context Rot**, never dump chat history).
-    3. `<preflight_grounding>`: **Google Two-Stage Verification** — *"First verify via tool output that `<exact repo HEAD / host / file>` matches expected state. If not, STOP and report `blocked`. Only after verified, execute."*
-    4. `<task>`: Context-anchored (*"Based on the verified context above..."*) numbered specs — specify **WHAT + invariants + acceptance criteria** (do NOT micromanage every line of HOW).
-    5. `<verification>`: Closed-loop sandbox verification with **BOTH positive PASS and negative FAIL tests** (prove guards actually block failures).
-    6. `<final_constraints>` & `<stop_conditions>`: Repeat critical DO-NOT-TOUCH boundaries & exact HITL escalation triggers at the **very end** (recency lock!).
-    7. `<turn_in>`: Mandatory active report + compressed output budget (metrics + file paths only, no 500-line raw dumps):
-       `Run: python3 ~/.config/debian/tmux-ai-engine.py report <done|blocked|need_input> "<1-line Traditional Chinese summary for syuan>"`
-- **3. Positive Precision Over Broad Negative Bans (Google Anti-Paralysis Rule)**:
-  - Avoid vague blanket bans (e.g., *"never guess"*, *"do not infer"*) or conflicting persistent rules — they waste Gemini thinking tokens reconciling contradictions or paralyze normal deduction.
-  - Always pair narrow exact prohibitions (*"Do not modify `launch.rs` or run `tauri build`"*) with **explicit positive fallback actions** (*"If a check fails or file is missing, stop immediately, leave repo clean, and report `blocked` with exact stderr"*).
-- **4. Context Hygiene, Rules-vs-Skills & Anti-Org-Chart Discipline**:
-  - Treat every context window as a finite attention budget: **Rules** (`AGENTS.md` / `assistant-brief.md`) hold lean always-true invariants; **Skills/Runbooks** hold repeatable multi-step procedures loaded only on demand (progressive disclosure).
-  - Never mirror a rigid "org-chart" across tiny micro-workers (+55% token cost, 0 quality gain, context silos). Keep 1 clear owner per cohesive repo/feature; delegate only to isolate heavy context or truly independent workstreams.
-  - Do NOT bloat prompts with "think step-by-step" filler on native reasoning models (Gemini 4 / Claude / o-series); ask for a brief execution plan only on multi-file mutations before editing.
+### Master Prompt Engineer & Google-Official Lean Delegation Standard（2026-12-14 官方指南定案 v3 — Hard Rule）
+Grounded in **Google DeepMind / `ai.google.dev` Gemini 3 Prompting Guide**, **Google Cloud Vertex AI & ADK**, **Google Antigravity Official Docs**, **Google Context Engineering Whitepaper**, and **Anthropic *Effective Context Engineering for AI Agents*** (global baseline lives permanently in `~/.gemini/config/plugins/syuan-core/rules/AGENTS.md`):
+- **1. Strict Two-Layer Language Separation (Option 1 — Owner Approved)**:
+  - **Chief ↔ Workers (100% Pure English)**: Write delegation briefs in crisp, literal English (zero fluff). Workers execute, log progress, and write their final technical turn-in report back to Chief in **100% concise English** (zero language-switching token tax).
+  - **Owner-Facing Traditional Chinese ONLY**: (a) Chief's replies to syuan, (b) the 1-line Dynamic Island summary passed to `tmux-ai-engine.py report <status> "<1-line Traditional Chinese summary>"`, and (c) verbatim quoted user-facing UI strings.
+- **2. Lean Pure XML + Context-First / Instruction-Last (Google DeepMind Inversion Rule)**:
+  - Use **pure XML** consistently (never mix conflicting Markdown headings); pass via `python3 subprocess.run` or `--stdin <<'EOF'` so bash never mangles quotes/backticks, and **verify within 3 seconds** that the worker entered `working` state.
+  - Rely on `syuan-core` for global baseline rules — **do NOT repeat global red lines or duplicate constraints at top and bottom**. Use 5 lean blocks:
+    1. `<context>`: Minimal scoped facts only (paths, SHAs, host aliases, current state — fight Context Rot).
+    2. `<preflight>`: Google Two-Stage Grounding — verify exact repo/host state via commands first; if mismatched, stop and report `blocked`.
+    3. `<task>`: Context-anchored (*"Based on the verified context above..."*) — specify **WHAT + invariants + acceptance criteria** (do NOT micromanage HOW or pre-write internal implementation details).
+    4. `<verification>`: Closed-loop positive PASS + negative FAIL checks returning compressed raw metrics (no raw dumps).
+    5. `<constraints>`: Single concise end-block pairing narrow task-specific boundaries with explicit positive fallback actions (avoid stacked `DO NOT`/`ZERO` bans that paralyze Gemini thinking); include the 1-line `report` command (Traditional Chinese toast, English technical turn-in).
+- **3. Context Hygiene & Anti-Org-Chart Discipline**:
+  - Keep persistent rules lean & conflict-free (`syuan-core` < 5 KB); put repeatable multi-step runbooks in on-demand Skills.
+  - Never split 1 cohesive task across tiny rigid workers (+55% token cost, 0 quality gain); keep 1 clear owner per repo/feature.
+  - Do NOT bloat prompts with "think step-by-step" filler on native reasoning models (Gemini 4 / Claude / o-series).
 - Do **NOT** spawn chaotic parallel workers editing the same repo/UI simultaneously.
 - Always run `verify <target>` (or MCP `tmux_verify`) to inspect modified files, git boundaries, and output before reporting "done" to syuan.
 - Never kill an active workspace or run destructive commands without confirming first.
