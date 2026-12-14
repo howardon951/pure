@@ -67,8 +67,8 @@ has_session() {
 }
 
 toast_msg() {
-  local msg="$1" ms="${2:-3200}"
-  ("$HOME/.config/debian/tmux-ai-engine.py" toast "$msg" "$ms" &>/dev/null &) || true
+  local msg="$1" ms="${2:-3200}" tone="${3:-info}"
+  ("$HOME/.config/debian/tmux-ai-engine.py" toast --tone "$tone" "$msg" "$ms" &>/dev/null &) || true
 }
 
 next_auto_name() {
@@ -1321,7 +1321,7 @@ cmd_init_projects() {
       tmux new-window -d -t "=janenut:" -c "$jn_dir" -n "marketing" "$(agy_boot_cmd "$jn_mkt_prompt")"
     fi
   fi
-  toast_msg "✦ workspaces ready: system · livepilot · janenut" 3200
+  toast_msg "✦ workspaces ready: system · livepilot · janenut" 3200 done
 }
 
 cmd_memory() {

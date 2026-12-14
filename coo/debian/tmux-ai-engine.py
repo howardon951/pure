@@ -294,18 +294,50 @@ _ISLAND_CLEAR_SCRIPT = (
     "seq = sys.argv[2]\n"
     "r = subprocess.run(['tmux', 'show-options', '-gqv', '@island_seq'], capture_output=True, text=True, timeout=2)\n"
     "if r.returncode == 0 and r.stdout.strip() == seq:\n"
-    "    subprocess.run(['tmux', 'set-option', '-gu', '@island_msg', ';', 'set-option', '-gu', '@island_seq', ';', 'set-option', '-gu', '@island_exp'], capture_output=True, timeout=2)\n"
+    "    subprocess.run([\n"
+    "        'tmux',\n"
+    "        'set-option', '-gu', '@island_msg', ';',\n"
+    "        'set-option', '-gu', '@island_seq', ';',\n"
+    "        'set-option', '-gu', '@island_exp', ';',\n"
+    "        'set-option', '-gu', '@island_tone', ';',\n"
+    "        'set-option', '-gu', '@island_prio',\n"
+    "    ], capture_output=True, timeout=2)\n"
     "    subprocess.run(['tmux', 'refresh-client', '-S'], capture_output=True, timeout=2)\n"
 )
 
+TOAST_TONE_DEFAULTS = {
+    "info": ("info", 1),
+    "done": ("done", 2),
+    "chief": ("done", 2),
+    "warn": ("warn", 3),
+    "waiting": ("warn", 3),
+    "blocked": ("warn", 3),
+    "need_input": ("warn", 3),
+    "error": ("warn", 3),
+}
 
-def show_toast(message, duration_ms=4200):
-    """Display a non-blocking, race-free Dynamic Island overlay pill centered on the top status bar."""
+
+def normalize_toast_tone_prio(tone="info", prio=None):
+    key = (tone or "info").strip().lower()
+    norm_tone, default_prio = TOAST_TONE_DEFAULTS.get(key, ("info", 1))
+    if prio is None or str(prio).strip() == "":
+        norm_prio = default_prio
+    else:
+        try:
+            norm_prio = max(1, min(9, int(prio)))
+        except (TypeError, ValueError):
+            norm_prio = default_prio
+    return norm_tone, norm_prio
+
+
+def show_toast(message, duration_ms=4200, tone="info", prio=None):
+    """Display a non-blocking, race-free, priority-aware Dynamic Island overlay pill."""
     msg = re.sub(r"[\r\n]+", " ", (message or "").strip()).replace("✓", "✦")
     msg = re.sub(r"^✦\s*", "", msg).strip()
     if not msg:
         return False
     dur = max(500, min(int(duration_ms), 15000))
+    tone_norm, prio_val = normalize_toast_tone_prio(tone, prio)
     width = get_client_width()
     max_w = min(82, max(20, width - 18)) if width >= 42 else max(16, width - 10)
     msg = truncate_display_width(msg, max_w)
@@ -313,13 +345,34 @@ def show_toast(message, duration_ms=4200):
     safe_msg = msg.replace("#[", "##[")
 
     now_ns = time.time_ns()
-    # Dedupe identical rapid toasts within 400ms (e.g. client-session-changed + after-select-window)
-    rc_cur, cur_out = run_tmux("display-message", "-p", "#{@island_seq}\t#{@island_msg}")
+    now_s = int(time.time())
+    # Single round-trip check for priority no-clobber and 400ms identical-toast dedupe
+    rc_cur, cur_out = run_tmux(
+        "display-message", "-p",
+        "#{@island_seq}\t#{@island_msg}\t#{@island_exp}\t#{@island_prio}\t#{@island_tone}",
+    )
     if rc_cur == 0 and cur_out:
-        c_parts = cur_out.rstrip("\n").split("\t", 1)
-        prev_seq_s = c_parts[0].strip()
+        c_parts = cur_out.rstrip("\n").split("\t")
+        prev_seq_s = c_parts[0].strip() if len(c_parts) > 0 else ""
         prev_msg_s = c_parts[1] if len(c_parts) > 1 else ""
-        if prev_msg_s == safe_msg and prev_seq_s.isdigit() and (now_ns - int(prev_seq_s)) < 400_000_000:
+        prev_exp_s = c_parts[2].strip() if len(c_parts) > 2 else ""
+        prev_prio_s = c_parts[3].strip() if len(c_parts) > 3 else ""
+        prev_tone_s = c_parts[4].strip() if len(c_parts) > 4 else ""
+
+        prev_active = bool(prev_msg_s) and prev_exp_s.isdigit() and (now_s <= int(prev_exp_s))
+        prev_prio = int(prev_prio_s) if prev_prio_s.isdigit() else 1
+
+        # Priority no-clobber: never let lower-priority toast overwrite an active higher-priority toast
+        if prev_active and prio_val < prev_prio:
+            return True
+
+        # Dedupe identical rapid toasts within 400ms (e.g. client-session-changed + after-select-window)
+        if (
+            prev_msg_s == safe_msg
+            and prev_tone_s == tone_norm
+            and prev_seq_s.isdigit()
+            and (now_ns - int(prev_seq_s)) < 400_000_000
+        ):
             return True
 
     seq = str(now_ns)
@@ -328,6 +381,8 @@ def show_toast(message, duration_ms=4200):
     rc, _ = run_tmux(
         "set-option", "-g", "@island_seq", seq, ";",
         "set-option", "-g", "@island_exp", exp, ";",
+        "set-option", "-g", "@island_tone", tone_norm, ";",
+        "set-option", "-g", "@island_prio", str(prio_val), ";",
         "set-option", "-g", "@island_msg", safe_msg,
     )
     if rc != 0:
@@ -348,11 +403,43 @@ def show_toast(message, duration_ms=4200):
     return True
 
 
-def cmd_toast(message, duration_ms=4200):
+def _parse_toast_cli_args(args, default_dur=4200, default_tone="info", default_prio=None):
+    tone = default_tone
+    prio = default_prio
+    pos = []
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok == "--tone" and i + 1 < len(args):
+            tone = args[i + 1]
+            i += 2
+        elif tok.startswith("--tone="):
+            tone = tok.split("=", 1)[1]
+            i += 1
+        elif tok == "--prio" and i + 1 < len(args):
+            prio = args[i + 1]
+            i += 2
+        elif tok.startswith("--prio="):
+            prio = tok.split("=", 1)[1]
+            i += 1
+        else:
+            pos.append(tok)
+            i += 1
+
+    dur = default_dur
+    if len(pos) >= 2 and pos[-1].isdigit():
+        dur = int(pos[-1])
+        msg = " ".join(pos[:-1])
+    else:
+        msg = " ".join(pos)
+    return msg, dur, tone, prio
+
+
+def cmd_toast(message, duration_ms=4200, tone="info", prio=None):
     if not (message or "").strip():
         print("Error: message required", file=sys.stderr)
         sys.exit(1)
-    if not show_toast(message, duration_ms):
+    if not show_toast(message, duration_ms, tone=tone, prio=prio):
         print("Error: failed to display toast", file=sys.stderr)
         sys.exit(1)
 
@@ -371,13 +458,13 @@ def is_viewing_chief():
     return False
 
 
-def cmd_chief_notify(summary, duration_ms=4200):
+def cmd_chief_notify(summary, duration_ms=4200, tone="done", prio=None):
     clean = re.sub(r"[\r\n]+", " ", (summary or "").strip()).replace("✓", "✦")
     if not clean:
         print("Error: summary required", file=sys.stderr)
         sys.exit(1)
     toast_text = clean if clean.startswith("✦") else f"✦ {clean}"
-    show_toast(toast_text, duration_ms)
+    show_toast(toast_text, duration_ms, tone=tone, prio=prio)
 
     if is_viewing_chief():
         return
@@ -661,7 +748,7 @@ def scan_all(notify=False):
                 last_toast_prog_t = now
                 last_toast_prog_hash = out_hash
                 if notify and is_bg and prev_known and prev_status in ("idle", "done"):
-                    alerts.append(f"✦ {win_label} started")
+                    alerts.append(("info", 1, f"✦ {win_label} started"))
             elif (
                 notify
                 and is_bg
@@ -673,7 +760,7 @@ def scan_all(notify=False):
                 last_toast_prog_t = now
                 last_toast_prog_hash = out_hash
                 el_txt = fmt_elapsed(now - since)
-                alerts.append(f"✦ {win_label} running ({el_txt})")
+                alerts.append(("info", 1, f"✦ {win_label} running ({el_txt})"))
         elif raw_status == "waiting":
             unread_done = False
             final_status = "waiting"
@@ -681,7 +768,7 @@ def scan_all(notify=False):
                 since = now
                 notified = False
             if notify and is_bg and not notified:
-                alerts.append(f"✦ {win_label} waiting · Alt+s / Alt+a")
+                alerts.append(("warn", 3, f"✦ {win_label} waiting · Alt+s / Alt+a"))
                 notified = True
         else:
             if not is_bg:
@@ -698,7 +785,7 @@ def scan_all(notify=False):
                     since = now
                     if notify and not notified:
                         dur_txt = fmt_elapsed(work_dur)
-                        alerts.append(f"✦ {win_label} done ({dur_txt})")
+                        alerts.append(("done", 2, f"✦ {win_label} done ({dur_txt})"))
                         notified = True
                 else:
                     unread_done = False
@@ -713,7 +800,7 @@ def scan_all(notify=False):
         err_line = detect_error_line(cap)
         if err_line:
             if notify and is_bg and err_line != last_err:
-                alerts.append(f"✦ {win_label} error · {err_line[:50]}")
+                alerts.append(("warn", 3, f"✦ {win_label} error · {err_line[:50]}"))
             last_err = err_line
         else:
             last_err = ""
@@ -791,49 +878,56 @@ def scan_all(notify=False):
     )
 
     if notify and alerts and active_panes:
-        show_toast("  │  ".join(alerts[:2]), 4200)
+        alerts_sorted = sorted(alerts, key=lambda x: -x[1])
+        top_tone, top_prio = alerts_sorted[0][0], alerts_sorted[0][1]
+        show_toast("  │  ".join(a[2] for a in alerts_sorted[:2]), 4200, tone=top_tone, prio=top_prio)
 
     return results
 
 
+def fmt_compact_elapsed(seconds):
+    s = max(0, int(seconds or 0))
+    if s < 60:
+        return f"{s}s"
+    m = s // 60
+    if m < 60:
+        return f"{m}m"
+    h, rm = divmod(m, 60)
+    return f"{h}h{rm:02d}m"
+
+
 def format_status_line(agents, chief_prefix=""):
+    """Compact right-side AI fleet count badge (active worker names live in center Dynamic Island)."""
     if not agents:
         return chief_prefix
 
     total = len(agents)
-    active_items = []  # list of (color_hex, label) — waiting prioritized before working
-    seen = set()
+    waiting = 0
+    working = 0
+    done = 0
+    for a in agents:
+        sess = a.get("session", "")
+        widx = a.get("window_index", "")
+        if sess == "chief-popup" or is_chief_pane(sess, widx):
+            continue
+        st = a.get("status", "")
+        if st == "waiting":
+            waiting += 1
+        elif st == "working":
+            working += 1
+        elif st == "done":
+            done += 1
 
-    for st_target, col, suffix in (("waiting", "#f38ba8", "!"), ("working", "#89dceb", "")):
-        for a in agents:
-            sess = a.get("session", "")
-            widx = a.get("window_index", "")
-            if sess == "chief-popup" or is_chief_pane(sess, widx):
-                continue
-            if a.get("status") != st_target:
-                continue
-            lbl = f"{sess}:{a.get('window_name') or widx}"
-            if lbl in seen:
-                continue
-            seen.add(lbl)
-            active_items.append((col, f"{lbl}{suffix}"))
-
-    done = sum(
-        1
-        for a in agents
-        if a.get("status") == "done"
-        and a.get("session") != "chief-popup"
-        and not is_chief_pane(a.get("session", ""), a.get("window_index", ""))
-    )
-
-    if active_items:
-        shown = active_items[:2]
-        extra = len(active_items) - len(shown)
-        names_fmt = "#[fg=#6c7086], ".join(f"#[fg={col}]{txt}" for col, txt in shown)
-        if extra > 0:
-            names_fmt += f" #[fg=#6c7086]+{extra}"
-        out = f"#[fg=#b4befe,bg=#181825]✦ {total} AI · {names_fmt}"
-        return f"{chief_prefix}#[range=user|ai_jump]{out}#[norange fg=#6c7086,bg=#181825] "
+    if waiting:
+        return (
+            f"{chief_prefix}#[range=user|ai_jump]#[fg=#f38ba8,bg=#181825]"
+            f"✦ #[fg=#b4befe]{total} AI #[fg=#f38ba8]· {waiting}!#[norange fg=#6c7086,bg=#181825] "
+        )
+    if working:
+        return (
+            f"{chief_prefix}#[range=user|ai_jump]#[fg=#89dceb,bg=#181825]"
+            f"✦ #[fg=#b4befe]{total} AI #[fg=#89dceb]· {working}#[norange fg=#6c7086,bg=#181825] "
+        )
     if done:
         return (
             f"{chief_prefix}#[range=user|ai_jump]#[fg=#cba6f7,bg=#181825]"
@@ -845,8 +939,8 @@ def format_status_line(agents, chief_prefix=""):
 def compute_island_live_state(agents, chief_unread=False):
     """Compute Dynamic Island resting live-activity state: waiting > chief > working > '' (idle %H:%M)."""
     def _collect(target_st):
-        names = []
-        seen = set()
+        items = []
+        idx_by_lbl = {}
         for a in agents:
             sess = a.get("session", "")
             widx = a.get("window_index", "")
@@ -855,25 +949,35 @@ def compute_island_live_state(agents, chief_unread=False):
             if a.get("status") != target_st:
                 continue
             lbl = (a.get("window_name") or sess or str(widx)).strip()
-            if lbl and lbl not in seen:
-                seen.add(lbl)
-                names.append(lbl)
-        return names
+            if not lbl:
+                continue
+            try:
+                el = max(0, int(float(a.get("elapsed", 0) or 0)))
+            except (TypeError, ValueError):
+                el = 0
+            if lbl in idx_by_lbl:
+                pos = idx_by_lbl[lbl]
+                if el > items[pos][1]:
+                    items[pos] = (lbl, el)
+            else:
+                idx_by_lbl[lbl] = len(items)
+                items.append((lbl, el))
+        return items
 
-    def _fmt_names(names):
-        shown = ", ".join(names[:2])
-        if len(names) > 2:
-            shown += f" +{len(names) - 2}"
+    def _fmt_workers(items):
+        shown = " · ".join(f"{lbl} {fmt_compact_elapsed(el)}" for lbl, el in items[:2])
+        if len(items) > 2:
+            shown += f" +{len(items) - 2}"
         return shown
 
     waiting = _collect("waiting")
     if waiting:
-        return "waiting", f"{_fmt_names(waiting)} waiting"
+        return "waiting", f"{_fmt_workers(waiting)} waiting"
     if chief_unread:
         return "chief", "Chief · unread"
     working = _collect("working")
     if working:
-        return "working", f"{_fmt_names(working)} running"
+        return "working", _fmt_workers(working)
     return "", ""
 
 
@@ -1029,7 +1133,7 @@ def cmd_send(pane_id, text):
     if not ok_keys:
         log_error("cmd_send", f"failed to send keys to {label} ({pane_id})")
         print(f"Error: failed to send keys to {label} ({pane_id})", file=sys.stderr)
-        show_toast(f"✦ send failed -> {label}", 4200)
+        show_toast(f"✦ send failed -> {label}", 4200, tone="warn")
         return False
 
     time.sleep(0.25)
@@ -1045,11 +1149,11 @@ def cmd_send(pane_id, text):
             delivered = _verify_send_delivery(pre_cap, post_cap2 if rc_post2 == 0 else "", text)
 
     if delivered:
-        show_toast(f"✦ sent -> {label}", 4200)
+        show_toast(f"✦ sent -> {label}", 4200, tone="info")
         return True
     log_error("cmd_send", f"delivery unverified on {label} ({pane_id})")
     print(f"Warning: delivery unverified on {label} ({pane_id})", file=sys.stderr)
-    show_toast(f"✦ send unverified -> {label}", 4200)
+    show_toast(f"✦ send unverified -> {label}", 4200, tone="warn")
     return False
 
 
@@ -1060,7 +1164,7 @@ def cmd_approve(pane_id):
     rc, _ = run_tmux("send-keys", "-t", pane_id, "Enter", log_fail=True)
     cmd_mark_read(pane_id)
     if rc == 0:
-        show_toast(f"✦ approved -> {label}", 4200)
+        show_toast(f"✦ approved -> {label}", 4200, tone="done")
 
 
 def cmd_cancel(pane_id):
@@ -2260,7 +2364,8 @@ def cmd_report(args):
 
     summary_1line = re.sub(r"[\r\n]+", " ", summary_clean).replace("✓", "✦")
     win_lbl = win_name or win_idx
-    show_toast(f"✦ {sess}:{win_lbl} [{status}]: {summary_1line[:45]}", 4200)
+    rep_tone = "done" if status == "done" else ("warn" if status in ("blocked", "need_input") else "info")
+    show_toast(f"✦ {sess}:{win_lbl} [{status}]: {summary_1line[:45]}", 4200, tone=rep_tone)
     print(json.dumps(record, ensure_ascii=False))
 
 
@@ -2400,7 +2505,7 @@ def cmd_verify(args):
         d_lbl = "clean" if git_info.get("dirty_count", 0) == 0 else f"{git_info['dirty_count']} dirty"
     else:
         d_lbl = ai_status
-    show_toast(f"✦ verified {pane['target']} ({d_lbl})", 4200)
+    show_toast(f"✦ verified {pane['target']} ({d_lbl})", 4200, tone="done")
 
     if as_json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
@@ -2853,21 +2958,11 @@ def main():
                 days = int(tok)
         cmd_usage(days=days, as_json=as_json)
     elif sub == "toast" and len(sys.argv) >= 3:
-        dur = 4200
-        if len(sys.argv) >= 4 and sys.argv[-1].isdigit():
-            dur = int(sys.argv[-1])
-            msg = " ".join(sys.argv[2:-1])
-        else:
-            msg = " ".join(sys.argv[2:])
-        cmd_toast(msg, dur)
+        msg, dur, tone, prio = _parse_toast_cli_args(sys.argv[2:], default_dur=4200, default_tone="info", default_prio=None)
+        cmd_toast(msg, dur, tone=tone, prio=prio)
     elif sub == "chief-notify" and len(sys.argv) >= 3:
-        dur = 4200
-        if len(sys.argv) >= 4 and sys.argv[-1].isdigit():
-            dur = int(sys.argv[-1])
-            msg = " ".join(sys.argv[2:-1])
-        else:
-            msg = " ".join(sys.argv[2:])
-        cmd_chief_notify(msg, dur)
+        msg, dur, tone, prio = _parse_toast_cli_args(sys.argv[2:], default_dur=4200, default_tone="done", default_prio=None)
+        cmd_chief_notify(msg, dur, tone=tone, prio=prio)
     elif sub == "chief-read":
         cmd_chief_read()
     elif sub == "report":
@@ -2889,7 +2984,8 @@ def main():
         print(
             "Usage: tmux-ai-engine.py [status|jump|json|inspect [session] [--lines N] [--json]|"
             "read <target> [lines]|audit [--json]|fleet [--remote] [--json]|track <event> [detail]|"
-            "usage [days] [--json]|toast <msg> [ms]|chief-notify <msg> [ms]|chief-read|"
+            "usage [days] [--json]|toast [--tone info|done|warn] [--prio N] <msg> [ms]|"
+            "chief-notify [--tone T] [--prio N] <msg> [ms]|chief-read|"
             "report <done|blocked|need_input|progress> [--target T] [--stdin|<summary>]|"
             "verify <target> [--json]|wait-event [--timeout N] [--interval N] [--progress-interval N]|"
             "mark-read|send|approve|cancel|dispatch <session> <window> <dir> <cli> [prompt]|"
