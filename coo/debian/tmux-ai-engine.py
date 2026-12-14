@@ -459,14 +459,17 @@ def cmd_clear_errors():
         log_error("tmux-ai-engine", f"Failed to clear error log: {e}")
 
 
-def cmd_dispatch(name, directory, cli, prompt):
-    """Spawn a scoped worker tab inside the `assistant` session."""
-    clean = re.sub(r"[^a-zA-Z0-9_-]", "-", (name or "").strip()).strip("-")
-    if not clean:
-        print("Error: worker name must contain alphanumeric characters", file=sys.stderr)
+def cmd_dispatch(session, name, directory, cli, prompt):
+    """Spawn a scoped worker window inside a project session (auto-creating the session if needed)."""
+    sess = re.sub(r"[^a-zA-Z0-9_-]", "-", (session or "").strip()).strip("-")[:24]
+    if not sess:
+        print("Error: session name must contain alphanumeric characters", file=sys.stderr)
         sys.exit(1)
-    win_name = clean if clean.startswith("w-") else f"w-{clean}"
-    win_name = win_name[:22]
+
+    win_name = re.sub(r"[^a-zA-Z0-9_-]", "-", (name or "").strip()).strip("-")[:22]
+    if not win_name:
+        print("Error: window name must contain alphanumeric characters", file=sys.stderr)
+        sys.exit(1)
 
     target_dir = os.path.abspath(os.path.expanduser(directory or "~"))
     if not os.path.isdir(target_dir):
@@ -477,11 +480,6 @@ def cmd_dispatch(name, directory, cli, prompt):
     allowed_clis = ("agy", "claude", "codex", "gemini", "shell")
     if cli_l not in allowed_clis:
         print(f"Error: unsupported CLI '{cli}'. Allowed: {', '.join(allowed_clis)}", file=sys.stderr)
-        sys.exit(1)
-
-    rc_has, _ = run_tmux("has-session", "-t", "=assistant")
-    if rc_has != 0:
-        print("Error: tmux session 'assistant' is not running", file=sys.stderr)
         sys.exit(1)
 
     prompt_s = (prompt or "").strip()
@@ -514,14 +512,19 @@ def cmd_dispatch(name, directory, cli, prompt):
 
     cmd_str = f"bash -lc {shlex.quote(inner)}"
     fmt = "#{session_name}:#{window_index}.#{pane_index}\t#{pane_id}\t#{window_id}\t#{window_name}"
-    rc, out = run_tmux("new-window", "-d", "-P", "-F", fmt, "-t", "=assistant:", "-n", win_name, "-c", target_dir, cmd_str, log_fail=True)
+    rc_has, _ = run_tmux("has-session", "-t", f"={sess}")
+    if rc_has != 0:
+        rc, out = run_tmux("new-session", "-d", "-P", "-F", fmt, "-s", sess, "-n", win_name, "-c", target_dir, cmd_str, log_fail=True)
+    else:
+        rc, out = run_tmux("new-window", "-d", "-P", "-F", fmt, "-t", f"={sess}:", "-n", win_name, "-c", target_dir, cmd_str, log_fail=True)
     if rc != 0 or not out.strip():
-        print(f"Error: failed to spawn worker window '{win_name}'", file=sys.stderr)
+        print(f"Error: failed to spawn worker window '{sess}:{win_name}'", file=sys.stderr)
         sys.exit(1)
 
     parts = out.strip().splitlines()[0].split("\t")
     result = {
         "ok": True,
+        "session": sess,
         "target": parts[0] if len(parts) > 0 else "",
         "pane_id": parts[1] if len(parts) > 1 else "",
         "window_id": parts[2] if len(parts) > 2 else "",
@@ -529,7 +532,7 @@ def cmd_dispatch(name, directory, cli, prompt):
         "dir": target_dir,
         "cli": cli_l,
     }
-    run_tmux("display-message", "-d", "2500", f"✦ Dispatched {result['window_name']} ({cli_l})")
+    run_tmux("display-message", "-d", "2500", f"✦ Dispatched {sess}:{result['window_name']} ({cli_l})")
     print(json.dumps(result, ensure_ascii=False))
 
 
@@ -589,8 +592,8 @@ def main():
         cmd_approve(sys.argv[2])
     elif sub == "cancel" and len(sys.argv) > 2:
         cmd_cancel(sys.argv[2])
-    elif sub == "dispatch" and len(sys.argv) >= 5:
-        cmd_dispatch(sys.argv[2], sys.argv[3], sys.argv[4], " ".join(sys.argv[5:]))
+    elif sub == "dispatch" and len(sys.argv) >= 6:
+        cmd_dispatch(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], " ".join(sys.argv[6:]))
     elif sub == "capture" and len(sys.argv) >= 3:
         n = int(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[3].isdigit() else 80
         cmd_capture(sys.argv[2], n)
@@ -606,7 +609,7 @@ def main():
     else:
         print(
             "Usage: tmux-ai-engine.py [status|jump|json|mark-read|send|approve|cancel|"
-            "dispatch <name> <dir> <cli> <prompt>|capture <target> [lines]|dismiss <target>|"
+            "dispatch <session> <window> <dir> <cli> [prompt]|capture <target> [lines]|dismiss <target>|"
             "log|errors|clear-errors]",
             file=sys.stderr,
         )

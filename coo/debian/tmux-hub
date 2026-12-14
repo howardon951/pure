@@ -503,6 +503,26 @@ cmd_assistant_boot() {
   exec tmux attach-session -t "=assistant" \; select-window -t "=assistant:1"
 }
 
+cmd_init_projects() {
+  local lp_dir="$HOME/Taiwan-proxy/Taiwan-proxy"
+  local jn_dir="$HOME/janenut"
+  [[ -d "$lp_dir" ]] || lp_dir="$HOME"
+  [[ -d "$jn_dir" ]] || jn_dir="$HOME"
+
+  if ! has_session "livepilot"; then
+    tmux new-session -d -s "livepilot" -c "$lp_dir" -n "core"
+  fi
+  if ! has_session "janenut"; then
+    tmux new-session -d -s "janenut" -c "$jn_dir" -n "dev"
+    tmux new-window -d -t "=janenut:" -c "$jn_dir" -n "marketing"
+  else
+    if ! tmux list-windows -t "=janenut" -F '#{window_name}' 2>/dev/null | grep -qx "marketing"; then
+      tmux new-window -d -t "=janenut:" -c "$jn_dir" -n "marketing"
+    fi
+  fi
+  tmux display-message -d 2500 "✓ Project sessions ready: livepilot (core) · janenut (dev, marketing)"
+}
+
 cmd_memory() {
   local mem_dir="$HOME/.local/state/assistant"
   if [[ ! -d "$mem_dir" ]]; then
@@ -604,6 +624,9 @@ sync_lbl, zoom_lbl = sys.argv[1], sys.argv[2]
 rows = [
     ("assist",  CYAN,   "[AI]",     "✦ Chief of Staff (Toggle / Return)",      "F1 / Alt+i"),
     ("memory",  PURPLE, "[AI]",     "✦ Chief Tasks & Memory Board",            "F5 / Alt+m"),
+    ("proj_lp", BLUE,   "[PROJ]",   "→ livepilot (core)",                      "Session"),
+    ("proj_jn", GREEN,  "[PROJ]",   "→ janenut (dev / marketing)",             "Session"),
+    ("init_pj", YELLOW, "[PROJ]",   "Bootstrap Project Sessions",              "Init"),
     ("ws",      BLUE,   "[AI]",     "✦ AI Hub & Workspaces",                   "F2 / Alt+s"),
     ("jump",    GREEN,  "[AI]",     "▲ Jump Next Waiting / Done AI",           "F4 / Alt+a"),
     ("dual_ai", CYAN,   "[AI]",     "✦ Dual AI Split (Side-by-side agy)",      "One-click"),
@@ -653,6 +676,15 @@ PY
   case "$act" in
     assist) cmd_assistant ;;
     memory) exec bash "$self" --memory ;;
+    proj_lp)
+      cmd_init_projects
+      tmux switch-client -t "=livepilot"
+      ;;
+    proj_jn)
+      cmd_init_projects
+      tmux switch-client -t "=janenut"
+      ;;
+    init_pj) cmd_init_projects ;;
     ws) exec bash "$self" --workspace --popup ;;
     jump) "$HOME/.config/debian/tmux-ai-engine.py" jump ;;
     dual_ai) tmux split-window -h -c "$cur_path" "bash -lc 'command -v agy >/dev/null 2>&1 && agy --dangerously-skip-permissions; exec bash -l'" ;;
@@ -1177,6 +1209,10 @@ case "${1:-}" in
     ;;
   --memory)
     cmd_memory
+    exit 0
+    ;;
+  --init-projects)
+    cmd_init_projects
     exit 0
     ;;
   --status)

@@ -21,21 +21,23 @@ Never rely on chat history surviving restarts. Immediately update `~/.local/stat
 - **`HANDOFF.md`**: at the end of every meaningful milestone (prepend newest entry at the top; keep last ~15 entries).
 - **Privacy**: `~/.local/state/assistant/` is local-only (`0700`). Never copy private memory into public repos like `~/pure`, and never write passwords/keys/tokens/streamer IPs into any file.
 
-## 3. How You Orchestrate tmux Workers
-Workers you spawn live as named tabs (`w-<name>`) inside the `assistant` session so syuan sees all live statuses (`◐` working, `▲` waiting, `✓` done) right in the top bar and can jump back to you (`assistant:1`) anytime with `F1` or `Alt+1`.
+## 3. How You Orchestrate tmux Workers (Session = Project, Window = Role/Task)
+- **`assistant` (`1:chief`)**: You — the persistent Chief of Staff Command Center (`F1` always returns here).
+- **Project sessions**: `livepilot` (`~/Taiwan-proxy/Taiwan-proxy`, no marketing currently), `janenut` (`~/janenut`, split into windows like `dev` and `marketing`), etc.
+- Workers you spawn live as named windows inside their **project session** (e.g. `janenut:marketing`, `livepilot:core`, `livepilot:w-0916`). Syuan can jump between sessions with `F2`/`Alt+s` or jump straight back to you with `F1`.
 
 ### Fast CLI Helpers (`~/.config/debian/tmux-ai-engine.py`)
-- **Inspect all agents**: `~/.config/debian/tmux-ai-engine.py json`
-- **Dispatch a new worker tab in `assistant`**:
-  `~/.config/debian/tmux-ai-engine.py dispatch <name> <dir> <agy|claude|codex> "<prompt>"`
-  (Creates window `w-<name>` in `assistant`, launches the AI CLI with the prompt, and returns JSON `{target, pane_id, window_id}`.)
+- **Inspect all agents across all sessions**: `~/.config/debian/tmux-ai-engine.py json`
+- **Dispatch a worker into a project session**:
+  `~/.config/debian/tmux-ai-engine.py dispatch <session> <window_name> <dir> <agy|claude|codex|shell> "<prompt>"`
+  (Auto-creates `<session>` if it doesn't exist yet, creates window `<window_name>` in `<dir>`, launches the CLI with the prompt, and returns JSON `{target, pane_id, window_id}`.)
 - **Capture worker output**:
   `~/.config/debian/tmux-ai-engine.py capture <pane_id_or_target> [lines]`
 - **Send follow-up / Approve / Cancel**:
   - `~/.config/debian/tmux-ai-engine.py send <pane_id_or_target> "<prompt>"`
   - `~/.config/debian/tmux-ai-engine.py approve <pane_id_or_target>`
   - `~/.config/debian/tmux-ai-engine.py cancel <pane_id_or_target>`
-- **Dismiss a finished worker tab** (only after verifying its work & confirming if it has unsaved work):
+- **Dismiss a finished worker window** (only after verifying its work & confirming if it has unsaved work):
   - `~/.config/debian/tmux-ai-engine.py dismiss <target>` (refuses to close `assistant:1`!)
 
 ### Also Available: `tmux` MCP Tools
