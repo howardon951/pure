@@ -22,6 +22,7 @@ import subprocess
 import sys
 import time
 import traceback
+import unicodedata
 
 AI_CMDS = {"agy", "claude", "codex", "gemini", "opencode", "aider"}
 STATE_FILE = f"/tmp/tmux-ai-state-{os.getuid()}.json"
@@ -227,12 +228,37 @@ def resolve_target_label(target):
     return target
 
 
+def display_width(text):
+    w = 0
+    for ch in text:
+        if unicodedata.combining(ch):
+            continue
+        w += 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+    return w
+
+
+def get_client_width(default=120):
+    rc, out = run_tmux("list-clients", "-F", "#{client_width}")
+    if rc == 0 and out.strip():
+        widths = [int(ln.strip()) for ln in out.splitlines() if ln.strip().isdigit()]
+        if widths:
+            return max(widths)
+    return default
+
+
+def center_message(msg, width):
+    disp_w = display_width(msg)
+    pad = max(0, (int(width) - disp_w) // 2)
+    return (" " * pad) + msg
+
+
 def show_toast(message, duration_ms=3500):
-    msg = re.sub(r"[\r\n]+", " ", (message or "").strip())
+    msg = re.sub(r"[\r\n]+", " ", (message or "").strip()).replace("✓", "✦")
     if not msg:
         return False
     dur = max(500, min(int(duration_ms), 15000))
-    rc, _ = run_tmux("display-message", "-d", str(dur), msg)
+    padded = center_message(msg, get_client_width())
+    rc, _ = run_tmux("display-message", "-d", str(dur), padded)
     return rc == 0
 
 
@@ -580,7 +606,7 @@ def cmd_status():
 def cmd_jump():
     agents = scan_all(notify=False)
     if not agents:
-        run_tmux("display-message", "No active AI sessions")
+        show_toast("✦ 目前沒有執行中的 AI 視窗", 2500)
         return
 
     cur_pane = get_current_client_pane()

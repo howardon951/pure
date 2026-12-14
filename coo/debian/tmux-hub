@@ -68,6 +68,11 @@ has_session() {
   tmux list-sessions -F '#{session_name}' 2>/dev/null | grep -qxF -- "$1"
 }
 
+toast_msg() {
+  local msg="$1" ms="${2:-3200}"
+  ("$HOME/.config/debian/tmux-ai-engine.py" toast "$msg" "$ms" &>/dev/null &) || true
+}
+
 next_auto_name() {
   local n=1
   while has_session "work-$n"; do
@@ -135,9 +140,9 @@ attach_or_switch() {
       tmux select-window -t "=$target"
       local wname=""
       wname="$(tmux display-message -t "=$target" -p '#{window_name}' 2>/dev/null || true)"
-      tmux display-message -d 2500 "✦ 切換至 ${sess}:${wname:-${target#*:}}" 2>/dev/null || true
+      toast_msg "✦ 切換至 ${sess}:${wname:-${target#*:}}" 2500
     else
-      tmux display-message -d 2500 "✦ 切換至 ${sess}" 2>/dev/null || true
+      toast_msg "✦ 切換至 ${sess}" 2500
     fi
   elif [[ -n "$cmd_file" ]]; then
     printf 'attach\t%s\n' "$target" >"$cmd_file"
@@ -1108,13 +1113,13 @@ cmd_assistant() {
   if [[ "$cur_s" == "assistant" ]]; then
     if [[ "$cur_w" != "1" ]]; then
       tmux select-window -t "=assistant:1" 2>/dev/null || true
-      tmux display-message "✦ Chief of Staff (F1 to toggle back)"
+      toast_msg "✦ Chief of Staff" 2500
       return 0
     fi
     if [[ "${win_cnt:-1}" -gt 1 ]]; then
-      tmux last-window 2>/dev/null || tmux switch-client -l 2>/dev/null || tmux display-message "✦ Already in Chief of Staff"
+      tmux last-window 2>/dev/null || tmux switch-client -l 2>/dev/null || toast_msg "✦ Already in Chief" 2500
     else
-      tmux switch-client -l 2>/dev/null || tmux display-message "✦ Already in Chief of Staff"
+      tmux switch-client -l 2>/dev/null || toast_msg "✦ Already in Chief" 2500
     fi
     return 0
   fi
@@ -1122,7 +1127,7 @@ cmd_assistant() {
   ensure_assistant_session
   tmux switch-client -t "=assistant"
   tmux select-window -t "=assistant:1" 2>/dev/null || true
-  tmux display-message "✦ Chief of Staff (F1 to toggle back)"
+  toast_msg "✦ 切換至 Chief of Staff" 2500
 }
 
 cmd_assistant_boot() {
@@ -1179,7 +1184,7 @@ cmd_init_projects() {
       tmux new-window -d -t "=janenut:" -c "$jn_dir" -n "marketing" "$(agy_boot_cmd "$jn_mkt_prompt")"
     fi
   fi
-  tmux display-message -d 2500 "✓ Project sessions ready: livepilot (core) · janenut (dev, marketing)"
+  toast_msg "✦ 專案工作區已就緒：system · livepilot · janenut" 3200
 }
 
 cmd_memory() {
@@ -1252,7 +1257,7 @@ cmd_files() {
   local full="${dir%/}/${file}"
   if [[ "$key" == "ctrl-y" ]]; then
     printf '%s' "$full" | tmux load-buffer -w - 2>/dev/null || tmux set-buffer -- "$full"
-    tmux display-message "✦ 已複製路徑：${full/#"$HOME"/\~}"
+    toast_msg "✦ 已複製路徑：${full/#"$HOME"/\~}" 3200
   else
     tmux new-window -c "$dir" -n "$(basename "$file")" "nvim $(printf '%q' "$full")"
   fi
@@ -1415,12 +1420,12 @@ PY
     proj_lp)
       cmd_init_projects
       tmux switch-client -t "=livepilot"
-      tmux display-message -d 2500 "✦ 切換至 livepilot" 2>/dev/null || true
+      toast_msg "✦ 切換至 livepilot" 2500
       ;;
     proj_jn)
       cmd_init_projects
       tmux switch-client -t "=janenut"
-      tmux display-message -d 2500 "✦ 切換至 janenut" 2>/dev/null || true
+      toast_msg "✦ 切換至 janenut" 2500
       ;;
     assist) cmd_assistant ;;
     ws) exec bash "$self" --workspace --popup ;;
@@ -1432,8 +1437,8 @@ PY
     grab) tmux run-shell -b "\"$HOME/.tmux/plugins/extrakto/scripts/open.sh\" \"$pane_id\"" ;;
     urls) tmux run-shell -b "$HOME/.tmux/plugins/tmux-fzf-url/fzf-url.sh 2000 '$HOME/.config/debian/tmux-copy-url' 'tmux load-buffer -w -'" ;;
     zoom) tmux resize-pane -Z ;;
-    sync) tmux setw synchronize-panes \; display-message "#{?pane_synchronized,✦ 同步輸入已開啟,✦ 同步輸入已關閉}" ;;
-    reload) tmux source-file "$HOME/.tmux.conf" \; display-message "✦ tmux 設定已重載" ;;
+    sync) tmux setw synchronize-panes \; run-shell -b "$HOME/.config/debian/tmux-ai-engine.py toast '#{?pane_synchronized,✦ 同步輸入已開啟,✦ 同步輸入已關閉}' 3200" ;;
+    reload) tmux source-file "$HOME/.tmux.conf" \; run-shell -b "$HOME/.config/debian/tmux-ai-engine.py toast '✦ tmux 設定已重載' 3200" ;;
     detach) tmux detach-client ;;
   esac
 }
@@ -1600,7 +1605,7 @@ cmd_close_tab() {
   local cur_s
   cur_s="$(tmux display-message -p '#S' 2>/dev/null || true)"
   if [[ "$cur_s" == "assistant" && "$idx" == "1" ]]; then
-    tmux display-message "✦ Chief of Staff (assistant:1) is protected"
+    toast_msg "✦ Chief of Staff (assistant:1) is protected" 3200
     exit 0
   fi
   local wname
@@ -2036,7 +2041,7 @@ case "${1:-}" in
     url="${1:-}"
     if [[ -n "$url" ]]; then
       printf '%s' "$url" | tmux load-buffer -w - 2>/dev/null || tmux set-buffer -- "$url"
-      tmux display-message "✦ 已複製網址"
+      toast_msg "✦ 已複製網址" 3200
     fi
     exit 0
     ;;
