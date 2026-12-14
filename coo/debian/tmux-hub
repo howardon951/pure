@@ -794,9 +794,9 @@ else:
         else:
             print(f"  {MUTED}{short_path(sel['path'], home)}{R}")
 
-        # Section 2: Core Substantive Progress (latest 10 real lines, -J joined, zero hard truncation!)
+        # Section 2: Core Substantive Progress (latest 12 real lines, -J joined, zero artificial summary)
         print()
-        real_lines = clean_progress_lines(cap, limit=10)
+        real_lines = clean_progress_lines(cap, limit=12)
         if real_lines:
             for ln in real_lines:
                 print(f"  {TEXT}{ln}{R}")
@@ -804,37 +804,11 @@ else:
             print(f"  {MUTED}(尚無實質輸出){R}")
 
 # =============================================================================
-# SECTION 3: Compact Bottom Global Strip (2 lines max: Quota + Active/Alerts only)
+# SECTION 3: Single-line Cached agy Quota Strip
 # =============================================================================
 print()
 quota = get_agy_quota_line()
 print(f"  {MAUVE}✦ 額度{R}  {SUB}{quota}{R}")
-
-working_list = []
-waiting_list = []
-error_list = []
-for p in all_panes:
-    rec = state_panes.get(p["pane_id"])
-    if not rec:
-        continue
-    lbl = f"{p['session']}:{p['window_index']}({p['window_name']})"
-    st = rec.get("status", "idle")
-    if st == "waiting":
-        waiting_list.append(lbl)
-    elif st == "working":
-        working_list.append(lbl)
-    if rec.get("last_err"):
-        error_list.append(lbl)
-
-global_parts = []
-if working_list:
-    global_parts.append(f"{SKY}◐ 執行中：{', '.join(working_list)}{R}")
-if waiting_list:
-    global_parts.append(f"{PINK}● 等待確認：{', '.join(waiting_list)}{R}")
-if error_list:
-    global_parts.append(f"{PINK}● 異常：{', '.join(error_list)}{R}")
-if global_parts:
-    print("  " + f"  {MUTED}│{R}  ".join(global_parts))
 PY
 }
 
