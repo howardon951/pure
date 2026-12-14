@@ -282,6 +282,8 @@ for ln in sys.argv[1].splitlines():
             meta = path.replace(home, "~", 1) if home and path.startswith(home) else path
             meta_col = D
 
+        if name == "assistant" and rank > 0:
+            rank = 0.5
         row = f"{icon} {pad(name, 14, B)}  {pad(st_txt, 11, st_col)}  {pad(wins + 'w', 3, D)}  {pad(meta, 46, meta_col)}"
         sess_rows.append((rank, name, f"sess\t{name}|{ai_pane}\t{row}"))
     elif kind == "proj":
@@ -622,13 +624,13 @@ def pad(s, w):
 
 sync_lbl, zoom_lbl = sys.argv[1], sys.argv[2]
 rows = [
-    ("assist",  CYAN,   "[AI]",     "✦ Chief of Staff (Toggle / Return)",      "F1 / Alt+i"),
-    ("memory",  PURPLE, "[AI]",     "✦ Chief Tasks & Memory Board",            "F5 / Ctrl+b m"),
+    ("assist",  CYAN,   "[AI]",     "✦ Chief of Staff (Toggle / Return)",      "Ctrl+b o"),
+    ("memory",  PURPLE, "[AI]",     "✦ Chief Tasks & Memory Board",            "Ctrl+b m"),
     ("proj_lp", BLUE,   "[PROJ]",   "→ livepilot (core)",                      "Session"),
     ("proj_jn", GREEN,  "[PROJ]",   "→ janenut (dev / marketing)",             "Session"),
     ("init_pj", YELLOW, "[PROJ]",   "Bootstrap Project Sessions",              "Init"),
-    ("ws",      BLUE,   "[AI]",     "✦ AI Hub & Workspaces",                   "F2 / Alt+s"),
-    ("jump",    GREEN,  "[AI]",     "▲ Jump Next Waiting / Done AI",           "F4 / Alt+a"),
+    ("ws",      BLUE,   "[AI]",     "✦ AI Hub & Workspaces",                   "Alt+s"),
+    ("jump",    GREEN,  "[AI]",     "▲ Jump Next Waiting / Done AI",           "Ctrl+b a"),
     ("dual_ai", CYAN,   "[AI]",     "✦ Dual AI Split (Side-by-side agy)",      "One-click"),
     ("new_ai",  CYAN,   "[AI]",     "✦ New AI Window in Current Workspace",    "One-click"),
     ("dev_2",   BLUE,   "[LAYOUT]", "❯ Side Shell (68% Main + 32% Shell)",     "One-click"),

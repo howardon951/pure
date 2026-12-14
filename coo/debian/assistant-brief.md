@@ -22,9 +22,9 @@ Never rely on chat history surviving restarts. Immediately update `~/.local/stat
 - **Privacy**: `~/.local/state/assistant/` is local-only (`0700`). Never copy private memory into public repos like `~/pure`, and never write passwords/keys/tokens/streamer IPs into any file.
 
 ## 3. How You Orchestrate tmux Workers (Session = Project, Window = Role/Task)
-- **`assistant` (`1:chief`)**: You — the persistent Chief of Staff Command Center (`F1` always returns here).
+- **`assistant` (`1:chief`)**: You — the persistent Chief of Staff Command Center (top-left click `✦ CHIEF` or `Alt+s` to switch).
 - **Project sessions**: `livepilot` (`~/Taiwan-proxy/Taiwan-proxy`, no marketing currently), `janenut` (`~/janenut`, split into windows like `dev` and `marketing`), etc.
-- Workers you spawn live as named windows inside their **project session** (e.g. `janenut:marketing`, `livepilot:core`, `livepilot:w-0916`). Syuan can jump between sessions with `F2`/`Alt+s` or jump straight back to you with `F1`.
+- Workers you spawn live as named windows inside their **project session** (e.g. `janenut:marketing`, `livepilot:core`, `livepilot:w-0916`). Syuan uses **`Alt+s`** as the single global hotkey (do NOT add other no-prefix hotkeys!).
 
 ### Fast CLI Helpers (`~/.config/debian/tmux-ai-engine.py`)
 - **Inspect all agents across all sessions**: `~/.config/debian/tmux-ai-engine.py json`
