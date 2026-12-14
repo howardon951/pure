@@ -16,14 +16,16 @@ __tmux_hub_log_err() {
 trap '__tmux_hub_log_err "$?" "$LINENO" "$BASH_COMMAND"' ERR
 
 # =============================================================================
-# Windows XP Luna Blue tmux OS Workstation Hub
-#   --status <dir>          Ultra-fast top-right System Tray (git + RAM/CPU + net)
+# Catppuccin Mocha tmux AI Workbench Hub
+#   --status <dir>          Ultra-fast top-right context (git + silent alerts)
 #   --workspace [--login|--popup] [--cmd-file=PATH]
-#                           XP Start Menu: Running Workspaces, Pinned Projects & OS Tools
-#   --palette               Command Center (layouts, plugins, grabbers, snapshots)
-#   --taskmgr               Live auto-refreshing XP Task Manager & System Dashboard
-#   --files [dir]           OS File Explorer (fd + bat preview -> nvim / copy path)
-#   --help                  OS Workstation Reference
+#                           Alt+s AI Hub: Active Sessions, Windows & Projects
+#   --chief-popup           Alt+a Floating Chief of Staff (linked session)
+#   --palette               Command Palette (Tasks, Usage, Fleet, Tools)
+#   --usage [days]          Event-driven tmux usage & friction summary
+#   --taskmgr               Live auto-refreshing System Monitor
+#   --files [dir]           File Explorer (fd + bat preview -> nvim / copy path)
+#   --help                  Workbench Reference
 #   --copy-url <url>        Headless OSC 52 URL copy helper for tmux-fzf-url
 #   --preview <kind> <tgt>  Preview renderer for fzf popups
 # =============================================================================
@@ -54,11 +56,11 @@ FZF_THEME=(
 )
 
 PROJECTS=(
-  "taiwan-proxy|$HOME/Taiwan-proxy/Taiwan-proxy|LivePilot & Proxy Backend"
+  "livepilot|$HOME/Taiwan-proxy/Taiwan-proxy|LivePilot & Proxy Backend"
   "janenut|$HOME/janenut|Janenut Store"
   "hermes|$HOME/hermes|Ops & Business Docs"
-  "xhs|$HOME/xhs|Social Media Tools"
-  "go_straight3|$HOME/go_straight3|Stream Monitor"
+  "gs3|$HOME/go_straight3|Stream Monitor"
+  "pure|$HOME/pure|Workbench & Dotfiles"
 )
 
 has_session() {
@@ -85,7 +87,7 @@ git_summary() {
   printf '%s%s' "$branch" "$dirty"
 }
 
-# Ultra-fast (<10ms, zero Python startup) Windows XP OS System Tray
+# Ultra-fast (<10ms, zero Python startup) top-right context strip
 # Calm by default: shows clean workspace context + silent health alerts only when high
 cmd_status() {
   local dir="${1:-}" width="${2:-120}"
@@ -221,14 +223,20 @@ build_workspace_rows() {
     ai_json="$("$HOME/.config/debian/tmux-ai-engine.py" json 2>/dev/null || echo '[]')"
   fi
 
-  TMUX_HUB_HOME="$HOME" TMUX_AI_JSON="$ai_json" python3 - "$raw_lines" <<'PY'
+  local win_lines=""
+  win_lines="$(tmux list-windows -a -F '#{session_name}	#{window_index}	#{window_name}	#{@ai_status}' 2>/dev/null || true)"
+
+  TMUX_HUB_HOME="$HOME" TMUX_AI_JSON="$ai_json" TMUX_WIN_LINES="$win_lines" python3 - "$raw_lines" <<'PY'
 import json, os, sys, unicodedata
 
 R, B, D = "\033[0m", "\033[1m", "\033[2m"
-RED, GREEN, CYAN, YELLOW, PURPLE, BLUE = (
-    "\033[38;5;203m", "\033[38;5;114m", "\033[38;5;117m",
-    "\033[38;5;221m", "\033[38;5;183m", "\033[38;5;111m",
-)
+PINK  = "\033[38;2;243;139;168m"  # Catppuccin Red/Pink  (#f38ba8)
+SKY   = "\033[38;2;137;220;235m"  # Catppuccin Sky       (#89dceb)
+MAUVE = "\033[38;2;203;166;247m"  # Catppuccin Mauve     (#cba6f7)
+LAV   = "\033[38;2;180;190;254m"  # Catppuccin Lavender  (#b4befe)
+TEAL  = "\033[38;2;148;226;213m"  # Catppuccin Teal      (#94e2d5)
+SUB   = "\033[38;2;166;173;200m"  # Catppuccin Subtext0  (#a6adc8)
+MUTED = "\033[38;2;108;112;134m"  # Catppuccin Overlay0  (#6c7086)
 
 def pad(s, width, color="", prefix="", suffix=""):
     cut, cur = "", 0
@@ -249,11 +257,30 @@ try:
 except Exception:
     agents = []
 
+# Per-session window list (skips chief-popup)
+sess_wins = {}
+for wl in os.environ.get("TMUX_WIN_LINES", "").splitlines():
+    wparts = wl.split("\t")
+    if len(wparts) < 3:
+        continue
+    ws, wi, wn = wparts[0], wparts[1], wparts[2]
+    wst = wparts[3] if len(wparts) > 3 else ""
+    if not ws or ws == "chief-popup":
+        continue
+    tag = wn or wi
+    if wst == "waiting":
+        tag = f"●{tag}"
+    elif wst == "working":
+        tag = f"◐{tag}"
+    sess_wins.setdefault(ws, []).append(tag)
+
 # Aggregate best (highest-priority) AI status & snippet per session
 prio_map = {"waiting": 0, "done": 1, "working": 2, "idle": 3}
 sess_ai = {}
 for a in agents:
     s = a.get("session", "")
+    if s == "chief-popup":
+        continue
     st = a.get("status", "idle")
     if s not in sess_ai or prio_map.get(st, 9) < prio_map.get(sess_ai[s]["status"], 9):
         sess_ai[s] = a
@@ -270,42 +297,40 @@ for ln in sys.argv[1].splitlines():
         _, name, wins, attached, current, gs, path = cols
         ai = sess_ai.get(name)
         ai_st = ai["status"] if ai else None
-        ai_ic = (ai.get("icon") or "✦") if ai else "❯"
         ai_pane = (ai.get("pane_id") or "") if ai else ""
         elapsed = (ai.get("elapsed_str") or "") if ai else ""
         is_cur = (name == current)
 
         if ai_st == "waiting":
-            rank, icon, st_col, st_txt = 0, f"{RED}▲{R}", RED + B, f"WAIT {elapsed}"
-        elif ai_st == "done":
-            rank, icon, st_col, st_txt = 1, f"{GREEN}✓{R}", GREEN + B, f"DONE {elapsed}"
+            rank, icon, st_col, st_txt = 0, f"{PINK}●{R}", PINK + B, f"wait {elapsed}"
         elif ai_st == "working":
-            rank, icon, st_col, st_txt = 2, f"{YELLOW}◐{R}", YELLOW, f"RUN  {elapsed}"
+            rank, icon, st_col, st_txt = 1, f"{SKY}◐{R}", SKY, f"work {elapsed}"
+        elif ai_st == "done":
+            rank, icon, st_col, st_txt = 2, f"{MAUVE}✦{R}", MAUVE, "ready"
         elif is_cur:
-            rank, icon, st_col, st_txt = 3, f"{CYAN}{ai_ic}{R}", CYAN, "ACTIVE"
+            rank, icon, st_col, st_txt = 3, f"{LAV}✦{R}", LAV, "active"
         elif ai_st == "idle":
-            rank, icon, st_col, st_txt = 4, f"{D}{ai_ic}{R}", D, "READY"
+            rank, icon, st_col, st_txt = 4, f"{MUTED}✦{R}", MUTED, "idle"
         else:
-            rank, icon, st_col, st_txt = 5, f"{D}❯{R}", D, "SHELL"
+            rank, icon, st_col, st_txt = 5, f"{MUTED}·{R}", MUTED, "shell"
 
-        snip = (ai.get("snippet") or "") if ai else ""
-        if snip:
-            meta, meta_col = snip, (CYAN if ai_st in ("waiting", "done") else D)
-        elif gs:
-            meta, meta_col = f"⎇ {gs}", PURPLE
+        wlist = sess_wins.get(name, [])
+        win_summary = f"{wins}w: {', '.join(wlist)}" if wlist else f"{wins}w"
+        if gs:
+            meta = f"{win_summary}  ({gs})"
         else:
-            meta = path.replace(home, "~", 1) if home and path.startswith(home) else path
-            meta_col = D
+            meta = win_summary
+        meta_col = SUB if (is_cur or ai_st in ("waiting", "working", "done")) else MUTED
 
         if name == "assistant" and rank > 0:
             rank = 0.5
-        row = f"{icon} {pad(name, 14, B)}  {pad(st_txt, 11, st_col)}  {pad(wins + 'w', 3, D)}  {pad(meta, 46, meta_col)}"
+        row = f"{icon} {pad(name, 14, LAV if is_cur else B)}  {pad(st_txt, 11, st_col)}  {pad(meta, 50, meta_col)}"
         sess_rows.append((rank, name, f"sess\t{name}|{ai_pane}\t{row}"))
     elif kind == "proj":
         _, target, pname, pdesc, gs = cols
-        icon = f"{YELLOW}＋{R}"
-        meta = f"⎇ {gs}  {pdesc}" if gs else pdesc
-        row = f"{icon} {pad(pname, 14, YELLOW)}  {pad('LAUNCH AI', 11, D)}  {pad('DIR', 3, D)}  {pad(meta, 46, D)}"
+        icon = f"{LAV}＋{R}"
+        meta = f"({gs})  {pdesc}" if gs else pdesc
+        row = f"{icon} {pad(pname, 14, LAV)}  {pad('launch', 11, MUTED)}  {pad(meta, 50, MUTED)}"
         proj_rows.append(f"proj\t{target}\t{row}")
 
 sess_rows.sort(key=lambda x: (x[0], x[1]))
@@ -342,7 +367,7 @@ print("\n".join("  "+l for l in lines[-12:]))' || true
     proj)
       local pname="${target%%|*}" pdir="${target#*|}" gs
       gs="$(git_summary "$pdir")"
-      printf '\n  %s%s＋ Project: %s%s' "$C_BOLD" "$C_YELLOW" "$pname" "$C_RESET"
+      printf '\n  %s%s＋ Project: %s%s' "$C_BOLD" "$C_PURPLE" "$pname" "$C_RESET"
       [[ -n "$gs" ]] && printf '   %s⎇ %s%s' "$C_PURPLE" "$gs" "$C_RESET"
       printf '\n  %sPath: %s%s\n' "$C_DIM" "${pdir/#"$HOME"/\~}" "$C_RESET"
       printf '  %s────────────────────────────────────────────────%s\n' "$C_DIM" "$C_RESET"
@@ -373,10 +398,10 @@ cmd_workspace() {
     fi
 
     local expect_keys="ctrl-n,ctrl-r,ctrl-x"
-    local hint="Enter Switch │ Ctrl+S Send │ Ctrl+Y Approve │ Ctrl+K Stop │ Ctrl+N New │ Ctrl+R Rename │ Ctrl+X Kill"
+    local hint="Enter 切換 │ Ctrl+N 新增 │ Ctrl+R 改名 │ Ctrl+X 關閉"
     if [[ "$mode" == "--popup" ]]; then
       expect_keys="ctrl-n,ctrl-r,ctrl-x,ctrl-p,ctrl-s,ctrl-y,ctrl-k"
-      hint="$hint │ Ctrl+P Tools"
+      hint="Enter 切換 │ Ctrl+P 工具 │ Ctrl+S 傳訊 │ Ctrl+N 新增 │ Ctrl+X 關閉"
     fi
 
     local out key sel_line kind target
@@ -631,9 +656,36 @@ cmd_files() {
   local full="${dir%/}/${file}"
   if [[ "$key" == "ctrl-y" ]]; then
     printf '%s' "$full" | tmux load-buffer -w - 2>/dev/null || tmux set-buffer -- "$full"
-    tmux display-message "✓ Copied path: ${full/#"$HOME"/\~}"
+    tmux display-message "✦ 已複製路徑：${full/#"$HOME"/\~}"
   else
     tmux new-window -c "$dir" -n "$(basename "$file")" "nvim $(printf '%q' "$full")"
+  fi
+}
+
+cmd_usage() {
+  local days="${1:-7}"
+  local out=""
+  out="$("$HOME/.config/debian/tmux-ai-engine.py" usage "$days" 2>&1 || true)"
+  if [[ -t 1 ]]; then
+    clear
+    printf '\n%s\n\n' "$out"
+    printf '  \033[2mPress any key to close...\033[0m'
+    read -r -n1 -s || true
+  else
+    printf '%s\n' "$out"
+  fi
+}
+
+cmd_fleet_view() {
+  local out=""
+  out="$("$HOME/.config/debian/tmux-ai-engine.py" fleet 2>&1 || true)"
+  if [[ -t 1 ]]; then
+    clear
+    printf '\n%s\n\n' "$out"
+    printf '  \033[2mPress any key to close...\033[0m'
+    read -r -n1 -s || true
+  else
+    printf '%s\n' "$out"
   fi
 }
 
@@ -650,10 +702,12 @@ cmd_palette() {
 import sys, unicodedata
 
 R, D = "\033[0m", "\033[2m"
-BLUE, GREEN, CYAN, YELLOW, RED, PURPLE = (
-    "\033[38;5;111m", "\033[38;5;114m", "\033[38;5;117m",
-    "\033[38;5;221m", "\033[38;5;203m", "\033[38;5;183m",
-)
+MAUVE = "\033[38;2;203;166;247m"
+LAV   = "\033[38;2;180;190;254m"
+SKY   = "\033[38;2;137;220;235m"
+TEAL  = "\033[38;2;148;226;213m"
+PINK  = "\033[38;2;243;139;168m"
+MUTED = "\033[38;2;108;112;134m"
 
 def pad(s, w):
     cur = sum(2 if unicodedata.east_asian_width(c) in ("W", "F") else 1 for c in s)
@@ -661,40 +715,27 @@ def pad(s, w):
 
 sync_lbl, zoom_lbl = sys.argv[1], sys.argv[2]
 rows = [
-    ("assist",  CYAN,   "[AI]",     "✦ Chief of Staff (Toggle / Return)",      "Ctrl+b o"),
-    ("memory",  PURPLE, "[AI]",     "✦ Chief Tasks & Memory Board",            "Ctrl+b m"),
-    ("proj_lp", BLUE,   "[PROJ]",   "→ livepilot (core)",                      "Session"),
-    ("proj_jn", GREEN,  "[PROJ]",   "→ janenut (dev / marketing)",             "Session"),
-    ("init_pj", YELLOW, "[PROJ]",   "Bootstrap Project Sessions",              "Init"),
-    ("ws",      BLUE,   "[AI]",     "✦ AI Hub & Workspaces",                   "Alt+s"),
-    ("jump",    GREEN,  "[AI]",     "▲ Jump Next Waiting / Done AI",           "Ctrl+b a"),
-    ("dual_ai", CYAN,   "[AI]",     "✦ Dual AI Split (Side-by-side agy)",      "One-click"),
-    ("new_ai",  CYAN,   "[AI]",     "✦ New AI Window in Current Workspace",    "One-click"),
-    ("dev_2",   BLUE,   "[LAYOUT]", "❯ Side Shell (68% Main + 32% Shell)",     "One-click"),
-    ("files",   BLUE,   "[FILES]",  "◈ File Explorer (fd + bat -> nvim)",      "Ctrl+b f"),
-    ("grab",    PURPLE, "[CLIP]",   "Grab Path / SHA / Word (extrakto)",       "Ctrl+b Tab"),
-    ("urls",    PURPLE, "[CLIP]",   "Grab & Copy URL (fzf-url)",               "Ctrl+b u"),
-    ("split_h", CYAN,   "[PANE]",   "Split Right",                             "Alt+\\"),
-    ("split_v", CYAN,   "[PANE]",   "Split Down",                              "Alt+-"),
-    ("zoom",    YELLOW, "[PANE]",   zoom_lbl,                                  "Alt+z"),
-    ("even",    CYAN,   "[PANE]",   "Balance Pane Layout",                     "Alt+="),
-    ("sync",    RED,    "[PANE]",   sync_lbl,                                  "Ctrl+b S"),
-    ("new_win", GREEN,  "[TAB]",    "New Shell Tab (Current Dir)",             "Ctrl+t"),
-    ("ren_win", GREEN,  "[TAB]",    "Rename Current Tab",                      "Alt+r"),
-    ("ren_ses", BLUE,   "[SPACE]",  "Rename Current Workspace",                "Ctrl+b $"),
-    ("kill_pn", RED,    "[PANE]",   "Close Current Pane",                      "Alt+x"),
-    ("kill_wn", RED,    "[TAB]",    "Close Current Tab",                       "Alt+w"),
-    ("save",    GREEN,  "[SNAP]",   "Save Workspace Snapshot (resurrect)",     "Ctrl+b ^s"),
-    ("restore", YELLOW, "[SNAP]",   "Restore Last Snapshot (resurrect)",       "Ctrl+b ^r"),
-    ("taskmgr", GREEN,  "[SYS]",    "System Monitor (CPU / RAM / Disk)",       "Ctrl+b i"),
-    ("doctor",  GREEN,  "[SYS]",    "System Doctor & Mouse Check",             "Ctrl+b g"),
-    ("errors",  RED,    "[LOG]",    "View Error Log (~/.local/state/tmux-ai)", "Self-diagnose"),
-    ("reload",  PURPLE, "[SYS]",    "Reload tmux Config",                      "Ctrl+b r"),
-    ("detach",  D,      "[SYS]",    "Detach Client (Keep Running)",            "Ctrl+b d"),
-    ("help",    YELLOW, "[HELP]",   "AI Workbench Shortcuts Reference",        "Alt+?"),
+    ("memory",  MAUVE, "[CHIEF]", "✦ Chief Tasks & Memory",          "Ctrl+b m"),
+    ("usage",   SKY,   "[INSIGHT]", "✦ Usage 習慣分析 (7d)",          "usage 7"),
+    ("fleet",   TEAL,  "[INSIGHT]", "✦ Fleet 本機巡檢",               "fleet"),
+    ("proj_lp", LAV,   "[PROJ]",  "→ 切換 livepilot (core)",          "Session"),
+    ("proj_jn", TEAL,  "[PROJ]",  "→ 切換 janenut (dev / marketing)", "Session"),
+    ("assist",  MAUVE, "[CHIEF]", "✦ Chief of Staff (Full)",          "Ctrl+b o"),
+    ("ws",      LAV,   "[HUB]",   "✦ AI Hub & Workspaces",            "Alt+s"),
+    ("new_ai",  SKY,   "[AI]",    "✦ New AI Window",                  "Current"),
+    ("dual_ai", SKY,   "[AI]",    "✦ Dual AI Split",                  "Split"),
+    ("files",   LAV,   "[TOOLS]", "◈ File Explorer",                  "Ctrl+b f"),
+    ("grab",    MAUVE, "[TOOLS]", "◈ Grab Path / Text (extrakto)",    "Ctrl+b Tab"),
+    ("urls",    MAUVE, "[TOOLS]", "◈ Grab & Copy URL",                "Ctrl+b u"),
+    ("zoom",    SKY,   "[PANE]",  zoom_lbl,                           "Ctrl+b z"),
+    ("sync",    PINK,  "[PANE]",  sync_lbl,                           "Ctrl+b S"),
+    ("taskmgr", TEAL,  "[SYS]",   "System Monitor",                   "Ctrl+b i"),
+    ("errors",  PINK,  "[SYS]",   "Error Log",                        "errors"),
+    ("reload",  MAUVE, "[SYS]",   "Reload tmux Config",               "Ctrl+b r"),
+    ("detach",  MUTED, "[SYS]",   "Detach Client",                    "Ctrl+b d"),
 ]
 for code, col, cat, title, key in rows:
-    print(f"{code}\t{col}{pad(cat, 9)}{R}  {pad(title, 40)}  {D}{key}{R}")
+    print(f"{code}\t{col}{pad(cat, 10)}{R}  {pad(title, 36)}  {D}{key}{R}")
 PY
 )"
 
@@ -704,8 +745,8 @@ PY
       "${FZF_THEME[@]}" \
       --delimiter=$'\t' \
       --with-nth=2 \
-      --prompt='⌘ Palette > ' \
-      --header='Type to filter commands  │  Enter Run  │  Esc Close'
+      --prompt='✦ Tools > ' \
+      --header='Enter 執行 │ Esc 關閉'
   )" || exit 0
 
   act="${sel%%$'\t'*}"
@@ -713,48 +754,31 @@ PY
   win_id="$(tmux display-message -p '#{window_id}' 2>/dev/null || true)"
   pane_id="$(tmux display-message -p '#{pane_id}' 2>/dev/null || true)"
   case "$act" in
-    assist) cmd_assistant ;;
     memory) exec bash "$self" --memory ;;
+    usage) exec bash "$self" --usage 7 ;;
+    fleet) exec bash "$self" --fleet ;;
     proj_lp)
       cmd_init_projects
       tmux switch-client -t "=livepilot"
+      tmux display-message -d 2500 "✦ 切換至 livepilot" 2>/dev/null || true
       ;;
     proj_jn)
       cmd_init_projects
       tmux switch-client -t "=janenut"
+      tmux display-message -d 2500 "✦ 切換至 janenut" 2>/dev/null || true
       ;;
-    init_pj) cmd_init_projects ;;
+    assist) cmd_assistant ;;
     ws) exec bash "$self" --workspace --popup ;;
-    jump) "$HOME/.config/debian/tmux-ai-engine.py" jump ;;
     dual_ai) tmux split-window -h -c "$cur_path" "bash -lc 'command -v agy >/dev/null 2>&1 && agy --dangerously-skip-permissions; exec bash -l'" ;;
     new_ai) tmux new-window -c "$cur_path" -n "ai" "bash -lc 'command -v agy >/dev/null 2>&1 && agy --dangerously-skip-permissions; exec bash -l'" ;;
     taskmgr) exec bash "$self" --taskmgr ;;
-    doctor) exec bash "$self" --doctor ;;
     errors) exec bash "$self" --errors ;;
     files) exec bash "$self" --files "$cur_path" ;;
     grab) tmux run-shell -b "\"$HOME/.tmux/plugins/extrakto/scripts/open.sh\" \"$pane_id\"" ;;
     urls) tmux run-shell -b "$HOME/.tmux/plugins/tmux-fzf-url/fzf-url.sh 2000 '$HOME/.config/debian/tmux-copy-url' 'tmux load-buffer -w -'" ;;
-    save) tmux run-shell "$HOME/.tmux/plugins/tmux-resurrect/scripts/save.sh" ;;
-    restore) tmux run-shell "$HOME/.tmux/plugins/tmux-resurrect/scripts/restore.sh" ;;
-    help) exec bash "$self" --help ;;
-    split_h) tmux split-window -h -c "$cur_path" ;;
-    split_v) tmux split-window -v -c "$cur_path" ;;
-    dev_2)
-      if [[ "$(tmux display-message -p '#{window_panes}')" -eq 1 ]]; then
-        tmux split-window -h -l 32% -c "$cur_path" \; select-pane -t :.1
-      else
-        tmux select-layout main-vertical \; resize-pane -t :.1 -x 68%
-      fi
-      ;;
     zoom) tmux resize-pane -Z ;;
-    even) tmux select-layout -E ;;
-    sync) tmux setw synchronize-panes \; display-message "#{?pane_synchronized,⚡ Sync Input ON,✓ Sync Input OFF}" ;;
-    new_win) tmux new-window -c "$cur_path" ;;
-    ren_win) tmux command-prompt -F -I "#W" "rename-window -t '${win_id}' '%%'" ;;
-    ren_ses) tmux command-prompt -I "#S" "rename-session '%%'" ;;
-    kill_pn) tmux confirm-before -p "Close current pane? (y/n)" kill-pane ;;
-    kill_wn) tmux confirm-before -p "Close tab #I:#W? (y/n)" "kill-window -t '${win_id}'" ;;
-    reload) tmux source-file "$HOME/.tmux.conf" \; display-message "✓ tmux config reloaded" ;;
+    sync) tmux setw synchronize-panes \; display-message "#{?pane_synchronized,✦ 同步輸入已開啟,✦ 同步輸入已關閉}" ;;
+    reload) tmux source-file "$HOME/.tmux.conf" \; display-message "✦ tmux 設定已重載" ;;
     detach) tmux detach-client ;;
   esac
 }
@@ -845,7 +869,7 @@ d_pct = int(d_pct_s.rstrip("%"))
 
 W = 76
 print("")
-print(f"  {TITLE_BAR}{pad(f' ❖ Windows XP 工作管理員 — {host}', W - 1)}{R}\033[48;2;209;52;56m\033[38;2;255;255;255m\033[1m ✕ {R}")
+print(f"  {TITLE_BAR}{pad(f' ✦ 系統監控 — {host}', W - 1)}{R}")
 menu_left = " 檔案(F)   選項(O)   檢視(V)   說明(H)"
 menu_right = f"已開機：{up_zh} "
 menu_gap = max(1, (W + 2) - dw(menu_left) - dw(menu_right))
@@ -1111,7 +1135,7 @@ if is_check:
 
 W = 76
 print("")
-print(f"  {TITLE_BAR}{pad(' 🩺 Windows XP tmux 系統自我健檢', W - 1)}{R}\033[48;2;209;52;56m\033[38;2;255;255;255m\033[1m ✕ {R}")
+print(f"  {TITLE_BAR}{pad(' ✦ tmux 系統自我健檢', W - 1)}{R}")
 summary_col = RED if fails else (YELLOW if warns else GREEN)
 print(f"  {summary_col}{B}  健檢結果：通過 {passes} 項  ·  警告 {warns} 項  ·  失敗 {fails} 項{R}\n")
 print(f"  {BLUE}┌{'─' * W}┐{R}")
@@ -1272,6 +1296,15 @@ case "${1:-}" in
     cmd_palette
     exit 0
     ;;
+  --usage)
+    shift
+    cmd_usage "${1:-7}"
+    exit 0
+    ;;
+  --fleet)
+    cmd_fleet_view
+    exit 0
+    ;;
   --taskmgr|--sysinfo)
     shift
     cmd_taskmgr "${1:-0}"
@@ -1305,7 +1338,7 @@ case "${1:-}" in
     url="${1:-}"
     if [[ -n "$url" ]]; then
       printf '%s' "$url" | tmux load-buffer -w - 2>/dev/null || tmux set-buffer -- "$url"
-      tmux display-message "✓ Copied URL: $url"
+      tmux display-message "✦ 已複製網址"
     fi
     exit 0
     ;;
