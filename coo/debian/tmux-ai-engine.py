@@ -1642,23 +1642,23 @@ def _probe_netlog():
             return {"ok": False, "summary": f"nl unavailable (rc={r.returncode})"}
         ver_m = re.search(r"版本\s+([\w.\-]+)", txt)
         ver = f"v{ver_m.group(1)}" if ver_m else "v?"
-        age_m = re.search(r"最後上傳\s+(\S+\s*秒前)", txt)
-        age = age_m.group(1) if age_m else ""
+        age_m = re.search(r"最後上傳\s+(\S+)\s*秒前", txt)
+        age = f"{age_m.group(1)}s ago" if age_m else ""
 
-        live_state = "狀態未知"
+        live_state = "unknown"
         for ln in txt.splitlines():
             if "最近一分鐘" in ln:
                 if "沒在直播" in ln or "offline" in ln.lower():
-                    live_state = "未播"
+                    live_state = "offline"
                 elif "在播" in ln or "直播中" in ln or "online" in ln.lower():
-                    live_state = "在播"
+                    live_state = "live"
                 else:
                     live_state = ln.split("：", 1)[-1].strip()[:40]
                 break
 
         parts = [live_state, ver]
         if age:
-            parts.append(f"最後上傳 {age}")
+            parts.append(f"last upload {age}")
         summary = PUBLIC_IPV4_RE.sub("[redacted]", " | ".join(parts))
         return {"ok": True, "summary": summary}
     except subprocess.TimeoutExpired:
@@ -1828,7 +1828,7 @@ def cmd_usage(days=7, as_json=False):
                 )
             )
         else:
-            print(f"ℹ 過去 {days} 天尚無使用紀錄（{USAGE_LOG}）。")
+            print(f"No usage events in the last {days}d ({USAGE_LOG}).")
         return
 
     events.sort(key=lambda x: x[0])

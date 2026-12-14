@@ -138,9 +138,9 @@ attach_or_switch() {
       tmux select-window -t "=$target"
       local wname=""
       wname="$(tmux display-message -t "=$target" -p '#{window_name}' 2>/dev/null || true)"
-      toast_msg "✦ 切換至 ${sess}:${wname:-${target#*:}}" 1600
+      toast_msg "✦ switched -> ${sess}:${wname:-${target#*:}}" 1600
     else
-      toast_msg "✦ 切換至 ${sess}" 1600
+      toast_msg "✦ switched -> ${sess}" 1600
     fi
   elif [[ -n "$cmd_file" ]]; then
     printf 'attach\t%s\n' "$target" >"$cmd_file"
@@ -347,7 +347,7 @@ for ln in sys.argv[1].splitlines():
         })
     elif kind == "proj":
         _, target, pname, pdesc, gs = cols
-        row = f"  {MUTED}＋{R} {pad(pname, 13, MUTED)} {pad('open', 4, MUTED)}"
+        row = f"  {MUTED}+{R} {pad(pname, 13, MUTED)} {pad('open', 4, MUTED)}"
         proj_rows.append(f"proj\t{target}\t{row}")
 
 def make_win_row(w, urgent=False):
@@ -422,7 +422,7 @@ for idx, s in enumerate(sessions):
     else:
         h_icon = f"{MAUVE}✦{R}"
 
-    meta = "總控" if name == "assistant" else (f"{s['wins']}w {s['gs']}" if s["gs"] else f"{s['wins']}w")
+    meta = "chief" if name == "assistant" else (f"{s['wins']}w {s['gs']}" if s["gs"] else f"{s['wins']}w")
     hdr_col = LAV + B if s["is_cur"] else (MAUVE + B if name == "assistant" else TEXT + B)
     hdr_row = f"  {h_icon} {pad(name, 11, hdr_col)} {pad(meta, 7, MUTED)}"
     out_rows.append(f"sess\t{name}|{ai_pane}\t{hdr_row}")
@@ -686,7 +686,7 @@ try:
     if g5 or gw:
         gp = []
         if g5: gp.append(f"5h {g5}")
-        if gw: gp.append(f"週 {gw}")
+        if gw: gp.append(f"7d {gw}")
         parts.append("Gemini " + " · ".join(gp))
     if c5 or cw:
         if c5 and cw and c5 == cw:
@@ -694,7 +694,7 @@ try:
         else:
             cp = []
             if c5: cp.append(f"5h {c5}")
-            if cw: cp.append(f"週 {cw}")
+            if cw: cp.append(f"7d {cw}")
             parts.append("Claude/GPT " + " · ".join(cp))
     if parts:
         with open(tmp, "w", encoding="utf-8") as f:
@@ -718,7 +718,7 @@ except Exception:
         except Exception:
             pass
 
-    return cached_txt or "更新中…"
+    return cached_txt or "updating..."
 
 home = os.environ.get("TMUX_HUB_HOME", os.path.expanduser("~"))
 kind = sys.argv[1] if len(sys.argv) > 1 else "sess"
@@ -784,11 +784,11 @@ def resolve_selected_pane():
 # =============================================================================
 now = time.time()
 if kind == "sep":
-    print(f"{LAV}{B}✦ AI Hub{R}  {MUTED}上下移動選取專案或視窗（j/k）{R}")
+    print(f"{LAV}{B}✦ AI Hub{R}  {MUTED}Navigate projects & windows (j/k){R}")
 elif kind == "proj":
     pname, _, pdir = target.partition("|")
     gi = git_info(pdir)
-    print(f"{LAV}{B}✦ 專案：{pname}{R}  {MUTED}[尚未開啟 · Enter 啟動]{R}")
+    print(f"{LAV}{B}✦ Project: {pname}{R}  {MUTED}[stopped · Enter to launch]{R}")
     if gi:
         d_col = TEAL if gi["dirty"] > 0 else MAUVE
         d_txt = f"{gi['dirty']} modified" if gi["dirty"] > 0 else "clean"
@@ -796,12 +796,12 @@ elif kind == "proj":
         print()
         _, log3 = run_cmd(["git", "-C", pdir, "log", "-n", "3", "--format=%h %s"], 0.8)
         if log3.strip():
-            print(f"{MAUVE}最近提交{R}")
+            print(f"{MAUVE}Recent Commits{R}")
             for cl in log3.strip().splitlines():
                 print(f"{SUB}{cl}{R}")
         if gi["dirty_lines"]:
             print()
-            print(f"{TEAL}工作目錄變動{R}")
+            print(f"{TEAL}Working Tree{R}")
             for dl in gi["dirty_lines"][:5]:
                 print(f"{MUTED}{dl}{R}")
     else:
@@ -809,7 +809,7 @@ elif kind == "proj":
 else:
     sel = resolve_selected_pane()
     if sel is None:
-        print(f"{MUTED}✦ 無法讀取目標：{target}{R}")
+        print(f"{MUTED}✦ Target unavailable: {target}{R}")
     else:
         pid = sel["pane_id"]
         rc_c, cap = run_cmd(["tmux", "capture-pane", "-e", "-p", "-J", "-t", pid, "-S", "-200"], 1.2)
@@ -830,12 +830,12 @@ else:
             since = float(st_rec.get("since", now)) if st_rec else now
             el_s = fmt_elapsed(now - since) if st_rec else ""
             st_meta = {
-                "waiting": (PINK + B, f"{ai_cli} · 等待確認" + (f" · {el_s}" if el_s else "")),
-                "working": (SKY,      f"{ai_cli} · 執行中"   + (f" · {el_s}" if el_s else "")),
-                "done":    (MAUVE,    f"{ai_cli} · 待驗收"   + (f" · {el_s}" if el_s else "")),
-                "idle":    (LAV,      f"{ai_cli} · 待命"     + (f" · {el_s}" if el_s else "")),
+                "waiting": (PINK + B, f"{ai_cli} · waiting" + (f" · {el_s}" if el_s else "")),
+                "working": (SKY,      f"{ai_cli} · running" + (f" · {el_s}" if el_s else "")),
+                "done":    (MAUVE,    f"{ai_cli} · ready"   + (f" · {el_s}" if el_s else "")),
+                "idle":    (LAV,      f"{ai_cli} · idle"    + (f" · {el_s}" if el_s else "")),
             }
-            st_col, st_lbl = st_meta.get(live_st, (LAV, f"{ai_cli} · 待命"))
+            st_col, st_lbl = st_meta.get(live_st, (LAV, f"{ai_cli} · idle"))
         else:
             st_col, st_lbl = MUTED, sel["cmd"] or "shell"
 
@@ -862,14 +862,14 @@ else:
                 else:
                     print(f"{ln}{R}")
         else:
-            print(f"{MUTED}(尚無實質輸出){R}")
+            print(f"{MUTED}(no output yet){R}")
 
 # =============================================================================
 # SECTION 3: Single-line Cached agy Quota Strip (flush-left)
 # =============================================================================
 print()
 quota = get_agy_quota_line()
-print(f"{MAUVE}✦ 額度{R}  {SUB}{quota}{R}")
+print(f"{MAUVE}✦ Quota{R}  {SUB}{quota}{R}")
 PY
 }
 
@@ -1038,8 +1038,8 @@ cmd_workspace() {
       i|s|ctrl-s)
         [[ "$kind" == "sess" || "$kind" == "win" ]] || continue
         printf '\033[2J\033[H'
-        printf '\n  %s%s✦ Insert → [%s]%s\n' "$C_BOLD" "$C_PURPLE" "$disp_lbl" "$C_RESET"
-        printf '  %s輸入指令按 Enter 立即送出（留空返回 Alt+s 即時監看）:%s\n\n  %s❯%s ' "$C_DIM" "$C_RESET" "$C_CYAN" "$C_RESET"
+        printf '\n  %s%s✦ Insert -> [%s]%s\n' "$C_BOLD" "$C_PURPLE" "$disp_lbl" "$C_RESET"
+        printf '  %sEnter prompt to send (blank to cancel):%s\n\n  %s❯%s ' "$C_DIM" "$C_RESET" "$C_CYAN" "$C_RESET"
         local msg=""
         IFS= read -r msg || continue
         [[ -z "$msg" ]] && continue
@@ -1060,9 +1060,9 @@ cmd_workspace() {
         [[ "$kind" == "sess" || "$kind" == "win" ]] || continue
         local new_name=""
         if [[ "$kind" == "win" ]]; then
-          printf '\n  重新命名視窗 %s%s%s 為 (留空取消): ' "$C_PURPLE" "$win_ref" "$C_RESET"
+          printf '\n  Rename window %s%s%s to (blank to cancel): ' "$C_PURPLE" "$win_ref" "$C_RESET"
         else
-          printf '\n  重新命名工作區 %s%s%s 為 (留空取消): ' "$C_PURPLE" "$sname" "$C_RESET"
+          printf '\n  Rename workspace %s%s%s to (blank to cancel): ' "$C_PURPLE" "$sname" "$C_RESET"
         fi
         IFS= read -r new_name || continue
         new_name="${new_name#"${new_name%%[![:space:]]*}"}"
@@ -1075,7 +1075,7 @@ cmd_workspace() {
             tmux rename-session -t "=$sname" "$new_name" 2>/dev/null || true
           fi
         else
-          printf '  %s名稱僅限英數字、_ 或 -%s\n' "$C_RED" "$C_RESET"
+          printf '  %sInvalid name (letters, digits, _ or - only)%s\n' "$C_RED" "$C_RESET"
           sleep 1
         fi
         ;;
@@ -1083,18 +1083,18 @@ cmd_workspace() {
         [[ "$kind" == "sess" || "$kind" == "win" ]] || continue
         if [[ "$kind" == "win" ]]; then
           if [[ "$win_ref" == "assistant:1" ]]; then
-            printf '\n  %s✦ 不可關閉總管主視窗 (assistant:1)%s\n' "$C_RED" "$C_RESET"
+            printf '\n  %s✦ Chief of Staff (assistant:1) is protected%s\n' "$C_RED" "$C_RESET"
             sleep 1
             continue
           fi
-          printf '\n  %s關閉視窗 "%s"? [y/N]: %s' "$C_RED" "$win_ref" "$C_RESET"
+          printf '\n  %sClose window "%s"? [y/N]: %s' "$C_RED" "$win_ref" "$C_RESET"
           local ans=""
           IFS= read -r ans || continue
           if [[ "$ans" == "y" || "$ans" == "Y" ]]; then
             "$HOME/.config/debian/tmux-ai-engine.py" dismiss "$win_ref" >/dev/null 2>&1 || true
           fi
         else
-          printf '\n  %s關閉整個工作區 "%s"? 內部所有視窗都會停止 [y/N]: %s' "$C_RED" "$sname" "$C_RESET"
+          printf '\n  %sClose workspace "%s"? All windows inside will stop [y/N]: %s' "$C_RED" "$sname" "$C_RESET"
           local ans=""
           IFS= read -r ans || continue
           if [[ "$ans" == "y" || "$ans" == "Y" ]]; then
@@ -1175,7 +1175,7 @@ cmd_assistant() {
   tmux switch-client -t "=assistant"
   tmux select-window -t "=assistant:1" 2>/dev/null || true
   ("$HOME/.config/debian/tmux-ai-engine.py" chief-read &>/dev/null &) || true
-  toast_msg "✦ 切換至 Chief of Staff" 1600
+  toast_msg "✦ switched -> Chief" 1600
 }
 
 cmd_assistant_boot() {
@@ -1218,9 +1218,9 @@ cmd_init_projects() {
     fi
   fi
 
-  local lp_prompt="你是 LivePilot／Taiwan-proxy 專案的專責開發與維運工程師（livepilot:core）。請先讀 AGENTS.md、WORK-STATUS.md（前 80 行）、docs/00-start/BRIEF.md 與 server/netlog/backlog.json，徹底理解本專案架構、鐵律與最新狀態，然後用繁體中文精簡回報現況與待辦並待命。嚴格只讀：未獲指令前不改檔案、不動正式機 Mac VM、不打包發版。"
-  local jn_dev_prompt="你是珍兒堅果專賣店（janenuts.com）的專責開發與維運工程師（janenut:dev）。請先讀 HANDOFF.md、README.md、data/shop.json，並跑 git status -s 與 git log -n 5 --oneline，徹底理解商店架構、金流規則（金鑰專店專用、不顯示個人姓名）與目前未提交改動，然後用繁體中文精簡回報現況並待命。嚴格只讀：未獲指令前不改檔案，也絕不可停止或重啟 janenut-web / janenut-tunnel。"
-  local jn_mkt_prompt="你是珍兒堅果專賣店（janenuts.com）的專責行銷人員（janenut:marketing）。請先讀 HANDOFF.md、data/shop.json、data/products.json 與 docs/marketing/（若已有檔案），徹底理解商品、賣點、語氣與既有行銷進度，然後用繁體中文精簡回報現況並待命。硬邊界：絕不修改網站程式（server/public/data/.env）、絕不停止網站服務、對外文案絕不出現個人姓名且不捏造銷量評價。"
+  local lp_prompt="You are the LivePilot/Taiwan-proxy engineer (livepilot:core). Read AGENTS.md, WORK-STATUS.md (top 80 lines), docs/00-start/BRIEF.md, and server/netlog/backlog.json. Report current status and top items concisely in English and stay ready. Read-only until instructed: do not modify files, touch Mac VM, or build installers."
+  local jn_dev_prompt="You are the Janenut Store engineer (janenut:dev). Read HANDOFF.md, README.md, data/shop.json, and run git status -s && git log -n 5 --oneline. Report current status concisely in English and stay ready. Read-only until instructed; never stop or restart janenut-web or janenut-tunnel."
+  local jn_mkt_prompt="You are the Janenut Store marketing specialist (janenut:marketing). Read HANDOFF.md, data/shop.json, data/products.json, and docs/marketing/ if present. Report current status concisely in English and stay ready. Never touch site code (server/public/data/.env) or services, never include owner personal name, and never fabricate reviews/sales."
 
   if ! has_session "livepilot"; then
     tmux new-session -d -s "livepilot" -c "$lp_dir" -n "core" "$(agy_boot_cmd "$lp_prompt")"
@@ -1233,7 +1233,7 @@ cmd_init_projects() {
       tmux new-window -d -t "=janenut:" -c "$jn_dir" -n "marketing" "$(agy_boot_cmd "$jn_mkt_prompt")"
     fi
   fi
-  toast_msg "✦ 專案工作區已就緒：system · livepilot · janenut" 3200
+  toast_msg "✦ workspaces ready: system · livepilot · janenut" 3200
 }
 
 cmd_memory() {
@@ -1320,7 +1320,7 @@ parts = []
 if g5 or gw:
     gp = []
     if g5: gp.append(f"5h {g5}")
-    if gw: gp.append(f"週 {gw}")
+    if gw: gp.append(f"7d {gw}")
     parts.append("Gemini " + " · ".join(gp))
 if c5 or cw:
     if c5 and cw and c5 == cw:
@@ -1328,7 +1328,7 @@ if c5 or cw:
     else:
         cp = []
         if c5: cp.append(f"5h {c5}")
-        if cw: cp.append(f"週 {cw}")
+        if cw: cp.append(f"7d {cw}")
         parts.append("Claude/GPT " + " · ".join(cp))
 if parts:
     cache = f"/tmp/agy-usage-cache-{os.getuid()}.txt"
@@ -1344,7 +1344,7 @@ cmd_quota_view() {
   raw="$(agy usage 2>&1 || true)"
   _refresh_quota_cache "$raw"
   if [[ -t 1 ]]; then
-    printf '\033[2J\033[H\n  \033[1m\033[38;2;203;166;247m✦ agy 即時額度\033[0m\n\n%s\n\n' "$raw"
+    printf '\033[2J\033[H\n  \033[1m\033[38;2;203;166;247m✦ agy Live Quota\033[0m\n\n%s\n\n' "$raw"
     printf '  \033[2mPress any key to close...\033[0m'
     read -r -n1 -s || true
   else
@@ -1359,7 +1359,7 @@ cmd_usage_quota() {
   q_raw="$(agy usage 2>&1 || true)"
   _refresh_quota_cache "$q_raw"
   if [[ -t 1 ]]; then
-    printf '\033[2J\033[H\n%s\n\n  \033[1m\033[38;2;203;166;247m✦ agy 即時額度\033[0m\n\n%s\n\n' "$u_out" "$q_raw"
+    printf '\033[2J\033[H\n%s\n\n  \033[1m\033[38;2;203;166;247m✦ agy Live Quota\033[0m\n\n%s\n\n' "$u_out" "$q_raw"
     printf '  \033[2mPress any key to return...\033[0m'
     read -r -n1 -s || true
   else
@@ -1451,28 +1451,28 @@ for tool, alts, req in [
     if found:
         if tool == "tmux":
             rc, out = run_out(["tmux", "-V"])
-            results.append(("工具", "PASS", "tmux 核心", out or "已安裝"))
+            results.append(("Tools", "PASS", "tmux core", out or "installed"))
         else:
-            results.append(("工具", "PASS", tool, found))
+            results.append(("Tools", "PASS", tool, found))
     else:
-        results.append(("工具", "FAIL" if req else "WARN", tool, "找不到指令"))
+        results.append(("Tools", "FAIL" if req else "WARN", tool, "not found"))
 
 # 2. Config syntax & permissions
 rc_sh, out_sh = run_out(["bash", "-n", self_path])
-results.append(("腳本", "PASS" if rc_sh == 0 else "FAIL", "tmux-hub 語法", "bash -n 通過" if rc_sh == 0 else out_sh[:42]))
+results.append(("Scripts", "PASS" if rc_sh == 0 else "FAIL", "tmux-hub syntax", "bash -n ok" if rc_sh == 0 else out_sh[:42]))
 cw = os.path.join(home, ".local/bin/chief-watch")
-results.append(("腳本", "PASS" if os.access(cw, os.X_OK) else "WARN", "chief-watch", "可執行" if os.access(cw, os.X_OK) else "缺少執行權限"))
+results.append(("Scripts", "PASS" if os.access(cw, os.X_OK) else "WARN", "chief-watch", "executable" if os.access(cw, os.X_OK) else "missing +x"))
 
 # 3. Live tmux server, mouse, bindings & PTY probe
 rc_srv, _ = run_out(["tmux", "info"])
 if rc_srv == 0:
     _, mouse_val = run_out(["tmux", "show-options", "-gqv", "mouse"])
-    results.append(("滑鼠", "PASS" if mouse_val == "on" else "FAIL", "全域 mouse 選項", f"mouse={mouse_val or 'off'}"))
+    results.append(("Mouse", "PASS" if mouse_val == "on" else "FAIL", "global mouse", f"mouse={mouse_val or 'off'}"))
 
     _, tf_init = run_out(["tmux", "show-options", "-gqv", "@sys_tf_init"])
     _, tf_all = run_out(["tmux", "show-options", "-gs", "terminal-features"])
     tf_cnt = len([ln for ln in tf_all.splitlines() if ln.strip()])
-    results.append(("滑鼠", "PASS" if tf_cnt <= 14 else "WARN", "terminal-features", f"{tf_cnt} 條（guard={tf_init or '0'}）"))
+    results.append(("Mouse", "PASS" if tf_cnt <= 14 else "WARN", "terminal-features", f"{tf_cnt} rules (guard={tf_init or '0'})"))
 
     _, clients = run_out(["tmux", "list-clients", "-F", "#{client_name}|#{client_termname}|#{client_termfeatures}|#{client_flags}"])
     if clients:
@@ -1481,24 +1481,24 @@ if rc_srv == 0:
             if len(parts) >= 3:
                 cname, cterm, cfeat = parts[0], parts[1], parts[2]
                 has_m = "mouse" in cfeat.split(",")
-                results.append(("滑鼠", "PASS" if has_m else "FAIL", f"終端 {cname}", f"{cterm} ({'mouse' if has_m else '無mouse'})"))
+                results.append(("Mouse", "PASS" if has_m else "FAIL", f"client {cname}", f"{cterm} ({'mouse' if has_m else 'no-mouse'})"))
     else:
-        results.append(("滑鼠", "WARN", "連線終端", "目前無 client 連線"))
+        results.append(("Mouse", "WARN", "clients", "no attached client"))
 
     _, keys_root = run_out(["tmux", "list-keys", "-T", "root"])
     needed = ["WheelUpPane", "MouseDown1Pane", "MouseDrag1Pane", "MouseDown1Status", "MouseDown1StatusLeft", "MouseDown1StatusRight"]
     missing = [k for k in needed if k not in keys_root]
-    results.append(("滑鼠", "PASS" if not missing else "FAIL", "滑鼠事件綁定", "全部 6 項核心綁定完整" if not missing else f"缺少：{', '.join(missing)}"))
+    results.append(("Mouse", "PASS" if not missing else "FAIL", "mouse bindings", "all 6 core bindings ok" if not missing else f"missing: {', '.join(missing)}"))
 
     # Architecture checks: top status bar, no X/close_, zero orange, 13 root hotkeys, chief-popup lock
     _, pos_val = run_out(["tmux", "show-options", "-gqv", "status-position"])
-    results.append(("工作列", "PASS" if pos_val == "top" else "FAIL", "狀態列位置", f"status-position={pos_val or 'unset'}"))
+    results.append(("Bar", "PASS" if pos_val == "top" else "FAIL", "status-position", f"status-position={pos_val or 'unset'}"))
 
     _, fmt0 = run_out(["tmux", "show-options", "-gqv", "status-format[0]"])
     _, fmt0_exp = run_out(["tmux", "display-message", "-p", "#{T:status-format[0]}"])
     no_tab_x = ("×" not in fmt0) and ("close_" not in fmt0)
     no_fmt_leak = "bg=#" not in re.sub(r"#\[[^\]]*\]", "", fmt0_exp)
-    results.append(("工作列", "PASS" if (no_tab_x and no_fmt_leak) else "FAIL", "極簡分頁格式", "無 × 且展開無異常" if (no_tab_x and no_fmt_leak) else "格式語法異常或殘留 ×"))
+    results.append(("Bar", "PASS" if (no_tab_x and no_fmt_leak) else "FAIL", "minimal tab format", "no tab X, clean expand" if (no_tab_x and no_fmt_leak) else "format leak or tab X found"))
 
     orange_hex = "#" + "fab387"
     orange_hits = []
@@ -1510,22 +1510,22 @@ if rc_srv == 0:
                     orange_hits.append(fname)
         except OSError:
             pass
-    results.append(("配色", "PASS" if not orange_hits else "FAIL", "冷調 Catppuccin", "零橘色" if not orange_hits else f"殘留橘色：{', '.join(orange_hits)}"))
+    results.append(("Theme", "PASS" if not orange_hits else "FAIL", "Catppuccin cold", "zero orange" if not orange_hits else f"orange in: {', '.join(orange_hits)}"))
 
     non_mouse_root = [
         ln for ln in keys_root.splitlines()
         if ln.strip() and not re.search(r"Mouse|Wheel|Click", ln)
     ]
-    results.append(("熱鍵", "PASS" if len(non_mouse_root) == 13 else "FAIL", "全域非滑鼠熱鍵", f"{len(non_mouse_root)} 條（預期 13）"))
+    results.append(("Keys", "PASS" if len(non_mouse_root) == 13 else "FAIL", "root hotkeys", f"{len(non_mouse_root)} bindings (expected 13)"))
 
     rc_cp, cp_keys = run_out(["tmux", "list-keys", "-T", "chief-popup"])
     cp_cnt = len([ln for ln in cp_keys.splitlines() if ln.strip()]) if rc_cp == 0 else 0
-    results.append(("熱鍵", "PASS" if cp_cnt > 0 else "FAIL", "chief-popup 鎖定表", f"{cp_cnt} 條綁定生效" if cp_cnt > 0 else "找不到 chief-popup 表"))
+    results.append(("Keys", "PASS" if cp_cnt > 0 else "FAIL", "chief-popup table", f"{cp_cnt} bindings active" if cp_cnt > 0 else "missing chief-popup table"))
 
     t0 = time.monotonic()
     rc_st, st_out = run_out([self_path, "--status", home, "190"])
     ms = int((time.monotonic() - t0) * 1000)
-    results.append(("工作列", "PASS" if (rc_st == 0 and ms < 250) else "WARN", "--status 狀態列耗時", f"{ms}ms"))
+    results.append(("Bar", "PASS" if (rc_st == 0 and ms < 250) else "WARN", "--status latency", f"{ms}ms"))
 
     # Real PTY mouse wheel probe on isolated temp session (check existence via list-sessions to avoid command-error)
     probe = "__doctor_probe"
@@ -1553,26 +1553,26 @@ if rc_srv == 0:
             os.close(fd)
             os.waitpid(pid, 0)
             ok_wheel = pm.startswith("1|")
-            results.append(("滑鼠", "PASS" if ok_wheel else "FAIL", "PTY 實測滾輪捲動", f"進入 copy-mode ({pm})" if ok_wheel else f"失敗 ({pm})"))
+            results.append(("Mouse", "PASS" if ok_wheel else "FAIL", "PTY wheel probe", f"copy-mode ({pm})" if ok_wheel else f"failed ({pm})"))
         except Exception as e:
-            results.append(("滑鼠", "FAIL", "PTY 實測滾輪捲動", str(e)[:40]))
+            results.append(("Mouse", "FAIL", "PTY wheel probe", str(e)[:40]))
         finally:
             subprocess.run(["tmux", "kill-session", "-t", f"={probe}"], stderr=subprocess.DEVNULL)
 else:
-    results.append(("滑鼠", "WARN", "tmux 伺服器", "目前未啟動（離線檢查）"))
+    results.append(("Mouse", "WARN", "tmux server", "offline"))
 
 # 4. Plugins & auto-save snapshot
 pdir = os.path.join(home, ".tmux/plugins")
 for pl in ["tpm", "tmux-resurrect", "tmux-continuum"]:
     ok = os.path.isdir(os.path.join(pdir, pl))
-    results.append(("外掛", "PASS" if ok else "WARN", pl, "已安裝" if ok else "尚未安裝"))
+    results.append(("Plugins", "PASS" if ok else "WARN", pl, "installed" if ok else "missing"))
 
 last_snap = os.path.join(home, ".local/share/tmux/resurrect/last")
 if os.path.exists(last_snap):
     age_m = int((time.time() - os.path.getmtime(last_snap)) // 60)
-    results.append(("快照", "PASS", "resurrect 自動備份", f"{age_m} 分鐘前有快照"))
+    results.append(("Backup", "PASS", "resurrect snapshot", f"{age_m}m ago"))
 else:
-    results.append(("快照", "WARN", "resurrect 自動備份", "尚無快照（啟動後 15m 自動存）"))
+    results.append(("Backup", "WARN", "resurrect snapshot", "none yet (auto-saves every 15m)"))
 
 # 5. ~/pure sync check
 pure_deb = os.path.join(home, "pure/coo/debian")
@@ -1582,7 +1582,7 @@ if os.path.isdir(pure_deb):
         "--exclude=.backups", "--exclude=backup-*", "--exclude=gitconfig", "--exclude=__pycache__",
         os.path.join(home, ".config/debian"), pure_deb,
     ])
-    results.append(("同步", "PASS" if rc_d == 0 else "WARN", "~/pure 設定同步", "與本機完全一致" if rc_d == 0 else "本機與 ~/pure 有差異"))
+    results.append(("Sync", "PASS" if rc_d == 0 else "WARN", "~/pure sync", "identical" if rc_d == 0 else "diff detected"))
 
 fails = sum(1 for _, lv, _, _ in results if lv == "FAIL")
 warns = sum(1 for _, lv, _, _ in results if lv == "WARN")
@@ -1597,20 +1597,20 @@ if is_check:
 
 W = 76
 print("")
-print(f"  {TITLE_BAR}{pad(' ✦ tmux 系統自我健檢', W - 1)}{R}")
+print(f"  {TITLE_BAR}{pad(' ✦ tmux System Doctor', W - 1)}{R}")
 summary_col = RED if fails else (YELLOW if warns else GREEN)
-print(f"  {summary_col}{B}  健檢結果：通過 {passes} 項  ·  警告 {warns} 項  ·  失敗 {fails} 項{R}\n")
+print(f"  {summary_col}{B}  Result: {passes} pass · {warns} warn · {fails} fail{R}\n")
 print(f"  {BLUE}┌{'─' * W}┐{R}")
 for grp, lv, lbl, det in results:
-    icon = f"{GREEN}✦ 通過{R}" if lv == "PASS" else (f"{YELLOW}! 警告{R}" if lv == "WARN" else f"{RED}✗ 失敗{R}")
-    line = f"{icon}  {CYAN}{pad(grp, 6)}{R} {pad(lbl, 22)} {D}{det}{R}"
+    icon = f"{GREEN}✦ PASS{R}" if lv == "PASS" else (f"{YELLOW}! WARN{R}" if lv == "WARN" else f"{RED}✗ FAIL{R}")
+    line = f"{icon}  {CYAN}{pad(grp, 7)}{R} {pad(lbl, 21)} {D}{det}{R}"
     if dw(line) > W - 2:
         over = dw(line) - (W - 2)
         det_cut = det[:-max(1, over + 1)] + "…" if len(det) > over + 1 else det
-        line = f"{icon}  {CYAN}{pad(grp, 6)}{R} {pad(lbl, 22)} {D}{det_cut}{R}"
+        line = f"{icon}  {CYAN}{pad(grp, 7)}{R} {pad(lbl, 21)} {D}{det_cut}{R}"
     print(f"  {BLUE}│{R} {pad(line, W - 2)} {BLUE}│{R}")
 print(f"  {BLUE}└{'─' * W}┘{R}")
-print(f"\n  {CYAN}[r]{R} 立即修復並重送終端滑鼠訊號   {D}[q/Esc] 關閉{R}")
+print(f"\n  {CYAN}[r]{R} Fix & reload mouse/config   {D}[q/Esc] Close{R}")
 sys.exit(1 if fails > 0 else 0)
 PY
 }
