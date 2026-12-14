@@ -292,7 +292,7 @@ def show_toast(message, duration_ms=4200):
         return False
     dur = max(500, min(int(duration_ms), 15000))
     width = get_client_width()
-    max_w = min(68, max(16, width - 22)) if width >= 38 else max(8, width - 12)
+    max_w = min(82, max(20, width - 18)) if width >= 42 else max(16, width - 10)
     msg = truncate_display_width(msg, max_w)
     # Escape tmux style tags (#[ -> ##[) while status-format[0] uses literal #{@island_msg} (never #{E:...})
     safe_msg = msg.replace("#[", "##[")
@@ -386,6 +386,12 @@ def cmd_chief_notify(summary, duration_ms=4200):
                 os.unlink(tmp)
         except OSError:
             pass
+    rc_k, cur_k = run_tmux("show-options", "-gqv", "@island_kind")
+    if rc_k == 0 and cur_k.strip() != "waiting":
+        run_tmux(
+            "set-option", "-g", "@island_kind", "chief", ";",
+            "set-option", "-g", "@island_live", "Chief · 有新回報",
+        )
     run_tmux("refresh-client", "-S")
 
 
@@ -395,6 +401,12 @@ def cmd_chief_read():
             os.unlink(CHIEF_UNREAD_FILE)
     except OSError:
         pass
+    rc_k, cur_k = run_tmux("show-options", "-gqv", "@island_kind")
+    if rc_k == 0 and cur_k.strip() == "chief":
+        run_tmux(
+            "set-option", "-gu", "@island_kind", ";",
+            "set-option", "-gu", "@island_live",
+        )
     run_tmux("refresh-client", "-S")
 
 
@@ -802,10 +814,69 @@ def format_status_line(agents, chief_prefix=""):
     return f"{chief_prefix}#[range=user|ai_hub fg=#b4befe,bg=#181825]✦ {total} AI#[norange fg=#6c7086,bg=#181825] "
 
 
+def compute_island_live_state(agents, chief_unread=False):
+    """Compute Dynamic Island resting live-activity state: waiting > chief > working > '' (idle %H:%M)."""
+    def _collect(target_st):
+        names = []
+        seen = set()
+        for a in agents:
+            sess = a.get("session", "")
+            widx = a.get("window_index", "")
+            if sess == "chief-popup" or is_chief_pane(sess, widx):
+                continue
+            if a.get("status") != target_st:
+                continue
+            lbl = (a.get("window_name") or sess or str(widx)).strip()
+            if lbl and lbl not in seen:
+                seen.add(lbl)
+                names.append(lbl)
+        return names
+
+    def _fmt_names(names):
+        shown = ", ".join(names[:2])
+        if len(names) > 2:
+            shown += f" +{len(names) - 2}"
+        return shown
+
+    waiting = _collect("waiting")
+    if waiting:
+        return "waiting", f"{_fmt_names(waiting)} 等你確認"
+    if chief_unread:
+        return "chief", "Chief · 有新回報"
+    working = _collect("working")
+    if working:
+        return "working", f"{_fmt_names(working)} 工作中"
+    return "", ""
+
+
+def sync_island_live_state(kind, live_text):
+    """Update @island_kind / @island_live tmux global options ONLY when changed."""
+    safe_live = re.sub(r"[\r\n]+", " ", (live_text or "").strip()).replace("✓", "✦").replace("#[", "##[")
+    rc_cur, cur_out = run_tmux("display-message", "-p", "#{@island_kind}\t#{@island_live}")
+    prev_k, prev_l = "", ""
+    if rc_cur == 0 and cur_out:
+        parts = cur_out.rstrip("\n").split("\t", 1)
+        prev_k = parts[0]
+        prev_l = parts[1] if len(parts) > 1 else ""
+    if prev_k == kind and prev_l == safe_live:
+        return
+    if kind:
+        run_tmux(
+            "set-option", "-g", "@island_kind", kind, ";",
+            "set-option", "-g", "@island_live", safe_live,
+        )
+    else:
+        run_tmux(
+            "set-option", "-gu", "@island_kind", ";",
+            "set-option", "-gu", "@island_live",
+        )
+
+
 def cmd_status():
     agents = scan_all(notify=True)
 
     chief_prefix = ""
+    chief_unread = False
     if os.path.isfile(CHIEF_UNREAD_FILE):
         if is_viewing_chief():
             try:
@@ -813,7 +884,11 @@ def cmd_status():
             except OSError:
                 pass
         else:
+            chief_unread = True
             chief_prefix = "#[range=user|chief_open fg=#f38ba8,bg=#181825]● #[fg=#cba6f7]Chief#[norange fg=#6c7086,bg=#181825]  "
+
+    island_kind, island_live = compute_island_live_state(agents, chief_unread=chief_unread)
+    sync_island_live_state(island_kind, island_live)
 
     out = format_status_line(agents, chief_prefix=chief_prefix)
     if out:
@@ -864,6 +939,9 @@ def cmd_send(pane_id, text):
     if not pane_id or not text:
         return
     label = resolve_target_label(pane_id)
+    rc_m, m_out = run_tmux("display-message", "-p", "-t", pane_id, "#{pane_in_mode}")
+    if rc_m == 0 and m_out.strip() == "1":
+        run_tmux("send-keys", "-t", pane_id, "-X", "cancel")
     if "\n" in text:
         buf_name = f"__ai_send_{os.getpid()}"
         try:
@@ -876,6 +954,8 @@ def cmd_send(pane_id, text):
             rc1 = 1
         if rc1 == 0:
             rc1, _ = run_tmux("paste-buffer", "-p", "-d", "-b", buf_name, "-t", pane_id, log_fail=True)
+            if rc1 == 0:
+                time.sleep(0.15)
     else:
         rc1, _ = run_tmux("send-keys", "-t", pane_id, "-l", text, log_fail=True)
     rc2, _ = run_tmux("send-keys", "-t", pane_id, "Enter", log_fail=True)
