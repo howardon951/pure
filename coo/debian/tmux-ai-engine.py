@@ -12,6 +12,7 @@ Features:
 import collections
 import concurrent.futures
 from datetime import datetime, timedelta
+import hashlib
 import json
 import os
 import re
@@ -100,7 +101,9 @@ ERROR_DETECT_RE = re.compile(
     r"(?<![\"'])\bcommand not found\b(?![\"'])|"
     r"(?<![\"'])\bSegmentation fault\b(?![\"']))"
 )
-STALLED_SECONDS = 300
+STALLED_SECONDS = 180
+DYNAMIC_TIMER_RE = re.compile(r"\b\d+(?:\.\d+)?s\b|\b\d+m\d{2}s\b|\b\d+h\d{2}m\b|\b\d{1,2}:\d{2}(?::\d{2})?\b")
+ANSI_STRIP_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
 
 FLEET_REPOS = [
     ("hermes", "~/hermes"),
@@ -295,6 +298,27 @@ def build_descendant_ai_map(pane_pids):
     return result
 
 
+def compute_output_hash(text):
+    """Hash latest 15 substantive lines after stripping spinners & dynamic elapsed timers."""
+    norm = []
+    for raw in (text or "").splitlines():
+        ln = ANSI_STRIP_RE.sub("", raw).strip()
+        if not ln or set(ln) <= SEPARATOR_CHARS:
+            continue
+        low = ln.lower()
+        if low.startswith("? for shortcuts") or low.startswith("esc to cancel") or low.startswith("ctrl+c to interrupt"):
+            continue
+        if "gemini " in low and "·" in ln and len(ln) < 64:
+            continue
+        ln = SPINNER_RE.sub("", ln)
+        ln = DYNAMIC_TIMER_RE.sub("<T>", ln)
+        ln = re.sub(r"\s+", " ", ln).strip()
+        if ln:
+            norm.append(ln)
+    payload = "\n".join(norm[-15:])
+    return hashlib.sha1(payload.encode("utf-8", errors="replace")).hexdigest()[:16]
+
+
 def is_chief_pane(sess, win_idx):
     return sess == "assistant" and str(win_idx) == "1"
 
@@ -401,6 +425,7 @@ def scan_all(notify=False):
 
         raw_status = classify_pane_output(cap)
         snippet = extract_snippet(cap)
+        out_hash = compute_output_hash(cap)
 
         chief_self = is_chief_pane(sess, win_idx)
         prev_known = bool(prev)
@@ -409,6 +434,10 @@ def scan_all(notify=False):
         notified = bool(prev.get("notified", False))
         since = float(prev.get("since", now))
         last_err = prev.get("last_err", "")
+        prev_hash = prev.get("output_hash", "")
+        last_change_t = float(prev.get("last_change_t", since))
+        if not prev_known or out_hash != prev_hash:
+            last_change_t = now
         win_label = f"{sess}:{win_name}" if win_name else f"{sess}:{win_idx}"
         is_bg = (pane_id not in active_panes) and (not chief_self)
 
@@ -464,12 +493,15 @@ def scan_all(notify=False):
             last_err = ""
 
         elapsed = now - since
+        idle_output_sec = max(0, int(now - last_change_t))
         new_panes[pane_id] = {
             "status": final_status,
             "raw": raw_status,
             "unread_done": unread_done,
             "notified": notified,
             "since": since,
+            "output_hash": out_hash,
+            "last_change_t": last_change_t,
             "last_err": last_err,
             "updated": now,
         }
@@ -494,6 +526,8 @@ def scan_all(notify=False):
                 "active": pane_id in active_panes,
                 "elapsed": int(elapsed),
                 "elapsed_str": fmt_elapsed(elapsed),
+                "last_change_t": last_change_t,
+                "idle_output_sec": idle_output_sec,
                 "snippet": snippet,
             }
         )
@@ -586,7 +620,20 @@ def cmd_send(pane_id, text):
     if not pane_id or not text:
         return
     label = resolve_target_label(pane_id)
-    rc1, _ = run_tmux("send-keys", "-t", pane_id, "-l", text, log_fail=True)
+    if "\n" in text:
+        buf_name = f"__ai_send_{os.getpid()}"
+        try:
+            p = subprocess.run(
+                ["tmux", "load-buffer", "-b", buf_name, "-"],
+                input=text, text=True, capture_output=True, timeout=2.0,
+            )
+            rc1 = p.returncode
+        except Exception:
+            rc1 = 1
+        if rc1 == 0:
+            rc1, _ = run_tmux("paste-buffer", "-p", "-d", "-b", buf_name, "-t", pane_id, log_fail=True)
+    else:
+        rc1, _ = run_tmux("send-keys", "-t", pane_id, "-l", text, log_fail=True)
     rc2, _ = run_tmux("send-keys", "-t", pane_id, "Enter", log_fail=True)
     if rc1 == 0 and rc2 == 0:
         show_toast(f"✦ 已傳送指令 → {label}", 3200)
@@ -631,6 +678,34 @@ def cmd_clear_errors():
         log_error("tmux-ai-engine", f"Failed to clear error log: {e}")
 
 
+def build_dispatch_inner(cli_l, prompt_s):
+    if cli_l == "agy":
+        return (
+            f"command -v agy >/dev/null 2>&1 && agy --dangerously-skip-permissions -i {shlex.quote(prompt_s)}; exec bash -l"
+            if prompt_s
+            else "command -v agy >/dev/null 2>&1 && agy --dangerously-skip-permissions; exec bash -l"
+        )
+    if cli_l == "claude":
+        return (
+            f"command -v claude >/dev/null 2>&1 && claude --dangerously-skip-permissions {shlex.quote(prompt_s)}; exec bash -l"
+            if prompt_s
+            else "command -v claude >/dev/null 2>&1 && claude --dangerously-skip-permissions; exec bash -l"
+        )
+    if cli_l == "codex":
+        return (
+            f"command -v codex >/dev/null 2>&1 && codex {shlex.quote(prompt_s)}; exec bash -l"
+            if prompt_s
+            else "command -v codex >/dev/null 2>&1 && codex; exec bash -l"
+        )
+    if cli_l == "gemini":
+        return (
+            f"command -v gemini >/dev/null 2>&1 && gemini -i {shlex.quote(prompt_s)}; exec bash -l"
+            if prompt_s
+            else "command -v gemini >/dev/null 2>&1 && gemini; exec bash -l"
+        )
+    return f"{prompt_s}; exec bash -l" if prompt_s else "exec bash -l"
+
+
 def cmd_dispatch(session, name, directory, cli, prompt):
     """Spawn a scoped worker window inside a project session (auto-creating the session if needed)."""
     sess = re.sub(r"[^a-zA-Z0-9_-]", "-", (session or "").strip()).strip("-")[:24]
@@ -655,32 +730,7 @@ def cmd_dispatch(session, name, directory, cli, prompt):
         sys.exit(1)
 
     prompt_s = (prompt or "").strip()
-    if cli_l == "agy":
-        inner = (
-            f"command -v agy >/dev/null 2>&1 && agy --dangerously-skip-permissions -i {shlex.quote(prompt_s)}; exec bash -l"
-            if prompt_s
-            else "command -v agy >/dev/null 2>&1 && agy --dangerously-skip-permissions; exec bash -l"
-        )
-    elif cli_l == "claude":
-        inner = (
-            f"command -v claude >/dev/null 2>&1 && claude --dangerously-skip-permissions {shlex.quote(prompt_s)}; exec bash -l"
-            if prompt_s
-            else "command -v claude >/dev/null 2>&1 && claude --dangerously-skip-permissions; exec bash -l"
-        )
-    elif cli_l == "codex":
-        inner = (
-            f"command -v codex >/dev/null 2>&1 && codex {shlex.quote(prompt_s)}; exec bash -l"
-            if prompt_s
-            else "command -v codex >/dev/null 2>&1 && codex; exec bash -l"
-        )
-    elif cli_l == "gemini":
-        inner = (
-            f"command -v gemini >/dev/null 2>&1 && gemini -i {shlex.quote(prompt_s)}; exec bash -l"
-            if prompt_s
-            else "command -v gemini >/dev/null 2>&1 && gemini; exec bash -l"
-        )
-    else:
-        inner = f"{prompt_s}; exec bash -l" if prompt_s else "exec bash -l"
+    inner = build_dispatch_inner(cli_l, prompt_s)
 
     cmd_str = f"bash -lc {shlex.quote(inner)}"
     fmt = "#{session_name}:#{window_index}.#{pane_index}\t#{pane_id}\t#{window_id}\t#{window_name}"
@@ -1024,10 +1074,16 @@ def collect_audit():
             findings["WAITING"].append({**base, "detail": snippet or "waiting for confirmation"})
         elif ai_status == "done":
             findings["DONE"].append({**base, "detail": snippet or "finished, awaiting review"})
-        elif ai_status == "working" and elapsed >= STALLED_SECONDS:
-            findings["STALLED"].append(
-                {**base, "detail": f"working for {elapsed_str} (>= {STALLED_SECONDS}s): {snippet}".strip()}
-            )
+        elif ai_status == "working":
+            idle_out = int(ai.get("idle_output_sec", 0)) if ai else 0
+            if idle_out >= STALLED_SECONDS:
+                findings["STALLED"].append(
+                    {
+                        **base,
+                        "idle_output_sec": idle_out,
+                        "detail": f"screen unchanged for {fmt_elapsed(idle_out)} (>= {STALLED_SECONDS}s): {snippet}".strip(),
+                    }
+                )
 
         rc_cap, cap = run_tmux("capture-pane", "-p", "-J", "-t", p["pane_id"], "-S", "-45", timeout=2.0)
         if rc_cap == 0 and cap:
@@ -1474,7 +1530,10 @@ def cmd_usage(days=7, as_json=False):
 
 
 def _detect_watch_event(baseline, current_agents, cap_by_pane, now):
-    """Evaluate worker transitions against baseline; returns (event_dict_or_None, updated_baseline)."""
+    """Evaluate worker transitions against baseline; returns (event_dict_or_None, updated_baseline).
+    STALLED requires status == working AND screen unchanged (now - last_change_t) >= STALLED_SECONDS (180s).
+    Anti-repeat: panes already WAITING or STALLED at baseline do not re-trigger on re-arm.
+    """
     next_base = dict(baseline)
     for a in current_agents:
         sess = a.get("session", "")
@@ -1484,6 +1543,8 @@ def _detect_watch_event(baseline, current_agents, cap_by_pane, now):
         pid = a["pane_id"]
         st = a.get("status", "idle")
         el = int(a.get("elapsed", 0))
+        last_change_t = float(a.get("last_change_t", now - int(a.get("idle_output_sec", 0))))
+        idle_out = max(0.0, now - last_change_t)
         cap = cap_by_pane.get(pid, "")
         err_line = detect_error_line(cap) if cap else ""
         recent = clean_substantive_lines(cap, 12) if cap else []
@@ -1494,8 +1555,10 @@ def _detect_watch_event(baseline, current_agents, cap_by_pane, now):
             next_base[pid] = {
                 "status": st,
                 "work_start": work_start,
+                "last_change_t": last_change_t,
                 "last_err": err_line,
-                "stalled_reported": (st == "working" and el >= STALLED_SECONDS),
+                "stalled_reported": (st == "working" and idle_out >= STALLED_SECONDS),
+                "waiting_reported": (st == "waiting"),
             }
             if st == "waiting":
                 return (
@@ -1519,9 +1582,11 @@ def _detect_watch_event(baseline, current_agents, cap_by_pane, now):
             work_start = now
         prev_err = prev.get("last_err", "")
         stalled_rep = bool(prev.get("stalled_reported", False))
+        waiting_rep = bool(prev.get("waiting_reported", False))
 
         event_payload = None
-        if st == "waiting" and prev_st != "waiting":
+        if st == "waiting" and not waiting_rep:
+            waiting_rep = True
             event_payload = {
                 "event": "WAITING",
                 "target": a["target"],
@@ -1554,7 +1619,7 @@ def _detect_watch_event(baseline, current_agents, cap_by_pane, now):
                 "detail": a.get("snippet") or "worker finished",
                 "recent_lines": recent,
             }
-        elif st == "working" and (now - work_start) >= STALLED_SECONDS and not stalled_rep:
+        elif st == "working" and idle_out >= STALLED_SECONDS and not stalled_rep:
             stalled_rep = True
             event_payload = {
                 "event": "STALLED",
@@ -1562,16 +1627,18 @@ def _detect_watch_event(baseline, current_agents, cap_by_pane, now):
                 "window_name": a["window_name"],
                 "session": sess,
                 "pane_id": pid,
-                "elapsed_str": fmt_elapsed(now - work_start),
-                "detail": f"working >= {STALLED_SECONDS}s",
+                "elapsed_str": fmt_elapsed(idle_out),
+                "detail": f"screen unchanged >= {STALLED_SECONDS}s",
                 "recent_lines": recent,
             }
 
         next_base[pid] = {
             "status": st,
             "work_start": work_start,
+            "last_change_t": last_change_t,
             "last_err": err_line,
-            "stalled_reported": stalled_rep if st == "working" else False,
+            "stalled_reported": stalled_rep if (st == "working" and idle_out >= STALLED_SECONDS) else False,
+            "waiting_reported": waiting_rep if st == "waiting" else False,
         }
         if event_payload is not None:
             return event_payload, next_base
@@ -1626,12 +1693,16 @@ def cmd_wait_event(args):
         pid = a["pane_id"]
         st = a.get("status", "idle")
         el = int(a.get("elapsed", 0))
+        last_change_t = float(a.get("last_change_t", now0))
+        idle_out = max(0.0, now0 - last_change_t)
         cap = init_caps.get(pid, "")
         baseline[pid] = {
             "status": st,
             "work_start": (now0 - el) if st == "working" else now0,
+            "last_change_t": last_change_t,
             "last_err": detect_error_line(cap) if cap else "",
-            "stalled_reported": (st == "working" and el >= STALLED_SECONDS),
+            "stalled_reported": (st == "working" and idle_out >= STALLED_SECONDS),
+            "waiting_reported": (st == "waiting"),
         }
 
     while True:
@@ -1693,13 +1764,21 @@ def main():
     elif sub == "mark-read" and len(sys.argv) > 2:
         cmd_mark_read(sys.argv[2])
     elif sub == "send" and len(sys.argv) > 3:
-        cmd_send(sys.argv[2], " ".join(sys.argv[3:]))
+        if sys.argv[3] == "--stdin":
+            text = sys.stdin.read().rstrip("\r\n")
+        else:
+            text = " ".join(sys.argv[3:])
+        cmd_send(sys.argv[2], text)
     elif sub == "approve" and len(sys.argv) > 2:
         cmd_approve(sys.argv[2])
     elif sub == "cancel" and len(sys.argv) > 2:
         cmd_cancel(sys.argv[2])
     elif sub == "dispatch" and len(sys.argv) >= 6:
-        cmd_dispatch(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], " ".join(sys.argv[6:]))
+        if len(sys.argv) >= 7 and sys.argv[6] == "--stdin":
+            prompt_text = sys.stdin.read()
+        else:
+            prompt_text = " ".join(sys.argv[6:])
+        cmd_dispatch(sys.argv[2], sys.argv[3], sys.argv[4], sys.argv[5], prompt_text)
     elif sub == "capture" and len(sys.argv) >= 3:
         n = int(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[3].isdigit() else 80
         cmd_capture(sys.argv[2], n)

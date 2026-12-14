@@ -5,7 +5,8 @@
 #   ./launch.sh --dotfiles                  只同步 dotfiles、Windows XP tmux 工作台與 TPM 外掛（免 sudo）
 #   ./launch.sh --desktop                   額外安裝桌面工具（alacritty、fcitx5、字型、NvChad）
 #   ./launch.sh --recorder [--bundle FILE]  同時建置／還原錄影主機服務（gs3、gs3-web、netlogd、invariants）
-#   ./launch.sh --pack [OUT.tar.gz]         打包目前這台的機密與本機狀態（供換機 --bundle 還原）
+#   ./launch.sh --pack [OUT.tar.gz]         打包目前這台的機密與本機狀態（供換機 --bundle 還原，並同步備份 Chief 永久記憶）
+#   ./launch.sh --pack-memory [OUT.tar.gz]  只安全備份 Chief 永久記憶（~/.local/state/assistant + usage.log，權限 600，不進 git）
 set -euo pipefail
 
 PURE_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
@@ -14,6 +15,7 @@ WITH_DESKTOP=0
 WITH_RECORDER=0
 DOTFILES_ONLY=0
 PACK_MODE=0
+PACK_MEM_MODE=0
 PACK_OUT=""
 BUNDLE_FILE=""
 
@@ -24,13 +26,38 @@ while [ $# -gt 0 ]; do
     --recorder) WITH_RECORDER=1 ;;
     --bundle) shift; BUNDLE_FILE="${1:-}" ;;
     --pack) PACK_MODE=1; shift; PACK_OUT="${1:-}"; break ;;
-    -h|--help) sed -n '2,9p' "$0"; exit 0 ;;
+    --pack-memory) PACK_MEM_MODE=1; shift; PACK_OUT="${1:-}"; break ;;
+    -h|--help) sed -n '2,10p' "$0"; exit 0 ;;
     *) echo "未知參數：$1" >&2; exit 2 ;;
   esac
   shift || true
 done
 
+pack_assistant_memory() {
+  local out_file="${1:-$HOME/assistant-memory-backup-$(date +%Y%m%d-%H%M%S).tar.gz}"
+  local items=()
+  [ -d "$HOME/.local/state/assistant" ] && items+=(".local/state/assistant")
+  [ -f "$HOME/.local/state/tmux-ai/usage.log" ] && items+=(".local/state/tmux-ai/usage.log")
+  if [ "${#items[@]}" -eq 0 ]; then
+    echo "[pure] 找不到可備份的記憶檔（~/.local/state/assistant 或 usage.log）。" >&2
+    return 1
+  fi
+  mkdir -p "$(dirname "$out_file")"
+  (
+    umask 077
+    tar -C "$HOME" -czf "$out_file" "${items[@]}"
+  )
+  chmod 600 "$out_file"
+  echo "[pure] 已安全備份 Chief 永久記憶與使用紀錄（權限 600，絕不進 git）：$out_file"
+}
+
+if [ "$PACK_MEM_MODE" -eq 1 ]; then
+  pack_assistant_memory ${PACK_OUT:+"$PACK_OUT"}
+  exit 0
+fi
+
 if [ "$PACK_MODE" -eq 1 ]; then
+  pack_assistant_memory || true
   [ -x "$TAIWAN_PROXY_DIR/server/scripts/recorder-host-bootstrap.sh" ] || { echo "找不到 $TAIWAN_PROXY_DIR/server/scripts/recorder-host-bootstrap.sh" >&2; exit 1; }
   exec "$TAIWAN_PROXY_DIR/server/scripts/recorder-host-bootstrap.sh" pack ${PACK_OUT:+"$PACK_OUT"}
 fi

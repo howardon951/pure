@@ -1233,8 +1233,13 @@ cmd_usage() {
 }
 
 cmd_fleet_view() {
+  local mode="${1:-local}"
   local out=""
-  out="$("$HOME/.config/debian/tmux-ai-engine.py" fleet 2>&1 || true)"
+  if [[ "$mode" == "remote" ]]; then
+    out="$("$HOME/.config/debian/tmux-ai-engine.py" fleet --remote 2>&1 || true)"
+  else
+    out="$("$HOME/.config/debian/tmux-ai-engine.py" fleet 2>&1 || true)"
+  fi
   if [[ -t 1 ]]; then
     clear
     printf '\n%s\n\n' "$out"
@@ -1242,6 +1247,58 @@ cmd_fleet_view() {
     read -r -n1 -s || true
   else
     printf '%s\n' "$out"
+  fi
+}
+
+cmd_quota_view() {
+  local raw=""
+  raw="$(agy usage 2>&1 || true)"
+  # Also refresh /tmp/agy-usage-cache-$UID.txt atomically so Alt+s stays fresh
+  python3 - "$raw" <<'PY' >/dev/null 2>&1 || true
+import os, re, sys
+out = re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", sys.argv[1] if len(sys.argv) > 1 else "")
+g5 = gw = c5 = cw = None
+for ln in out.splitlines():
+    if "Gemini" in ln and "Five Hour" in ln:
+        m = re.search(r"(\d+%)", ln)
+        if m: g5 = m.group(1)
+    elif "Gemini" in ln and "Weekly" in ln:
+        m = re.search(r"(\d+%)", ln)
+        if m: gw = m.group(1)
+    elif ("Claude" in ln or "GPT" in ln) and "Five Hour" in ln:
+        m = re.search(r"(\d+%)", ln)
+        if m: c5 = m.group(1)
+    elif ("Claude" in ln or "GPT" in ln) and "Weekly" in ln:
+        m = re.search(r"(\d+%)", ln)
+        if m: cw = m.group(1)
+parts = []
+if g5 or gw:
+    gp = []
+    if g5: gp.append(f"5h {g5}")
+    if gw: gp.append(f"週 {gw}")
+    parts.append("Gemini " + " · ".join(gp))
+if c5 or cw:
+    if c5 and cw and c5 == cw:
+        parts.append(f"Claude/GPT {c5}")
+    else:
+        cp = []
+        if c5: cp.append(f"5h {c5}")
+        if cw: cp.append(f"週 {cw}")
+        parts.append("Claude/GPT " + " · ".join(cp))
+if parts:
+    cache = f"/tmp/agy-usage-cache-{os.getuid()}.txt"
+    tmp = f"{cache}.{os.getpid()}.tmp"
+    with open(tmp, "w", encoding="utf-8") as f:
+        f.write("  │  ".join(parts) + "\n")
+    os.replace(tmp, cache)
+PY
+  if [[ -t 1 ]]; then
+    clear
+    printf '\n  \033[1m\033[38;2;203;166;247m✦ agy 即時額度\033[0m\n\n%s\n\n' "$raw"
+    printf '  \033[2mPress any key to close...\033[0m'
+    read -r -n1 -s || true
+  else
+    printf '%s\n' "$raw"
   fi
 }
 
@@ -1271,10 +1328,11 @@ def pad(s, w):
 
 sync_lbl, zoom_lbl = sys.argv[1], sys.argv[2]
 rows = [
-    ("memory",  MAUVE, "[CHIEF]", "✦ Chief Tasks & Memory",          "Ctrl+b m"),
-    ("usage",   SKY,   "[INSIGHT]", "✦ Usage 習慣分析 (7d)",          "usage 7"),
-    ("fleet",   TEAL,  "[INSIGHT]", "✦ Fleet 本機巡檢",               "fleet"),
-    ("proj_lp", LAV,   "[PROJ]",  "→ 切換 livepilot (core)",          "Session"),
+    ("memory",  MAUVE, "[CHIEF]",   "✦ Chief Tasks & Memory",          "Ctrl+b m"),
+    ("fleet_r", TEAL,  "[INSIGHT]", "✦ Fleet Health（本機＋5 機體檢）", "fleet --remote"),
+    ("quota",   LAV,   "[INSIGHT]", "✦ Quota（即時 agy usage 額度）",   "agy usage"),
+    ("usage",   SKY,   "[INSIGHT]", "✦ Usage 習慣分析 (7d)",            "usage 7"),
+    ("proj_lp", LAV,   "[PROJ]",    "→ 切換 livepilot (core)",          "Session"),
     ("proj_jn", TEAL,  "[PROJ]",  "→ 切換 janenut (dev / marketing)", "Session"),
     ("assist",  MAUVE, "[CHIEF]", "✦ Chief of Staff (Full)",          "Ctrl+b o"),
     ("ws",      LAV,   "[HUB]",   "✦ AI Hub & Workspaces",            "Alt+s"),
@@ -1311,8 +1369,9 @@ PY
   pane_id="$(tmux display-message -p '#{pane_id}' 2>/dev/null || true)"
   case "$act" in
     memory) exec bash "$self" --memory ;;
+    fleet_r) exec bash "$self" --fleet-remote ;;
+    quota) exec bash "$self" --quota ;;
     usage) exec bash "$self" --usage 7 ;;
-    fleet) exec bash "$self" --fleet ;;
     proj_lp)
       cmd_init_projects
       tmux switch-client -t "=livepilot"
@@ -1893,7 +1952,15 @@ case "${1:-}" in
     exit 0
     ;;
   --fleet)
-    cmd_fleet_view
+    cmd_fleet_view local
+    exit 0
+    ;;
+  --fleet-remote)
+    cmd_fleet_view remote
+    exit 0
+    ;;
+  --quota)
+    cmd_quota_view
     exit 0
     ;;
   --taskmgr|--sysinfo)

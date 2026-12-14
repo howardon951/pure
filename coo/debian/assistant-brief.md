@@ -19,7 +19,7 @@ Never rely on chat history surviving restarts. Immediately update `~/.local/stat
 - **`MEMORY.md`**: whenever syuan states a new rule, business decision, credential/host change, or operational lesson.
 - **`TASKS.md`**: every time you dispatch a worker, verify a worker's result, close a worker, or queue a decision for syuan.
 - **`HANDOFF.md`**: at the end of every meaningful milestone (prepend newest entry at the top; keep last ~15 entries).
-- **Privacy**: `~/.local/state/assistant/` is local-only (`0700`). Never copy private memory into public repos like `~/pure`, and never write passwords/keys/tokens/streamer IPs into any file.
+- **Privacy**: `~/.local/state/assistant/` is local-only (`0700`). Never copy private memory into public repos like `~/pure`, and never write passwords/keys/tokens/streamer IPs into any file. Use `~/pure/launch.sh --pack-memory` for safe local `0600` `.tar.gz` backups.
 
 ## 3. How You Orchestrate tmux Workers (ALWAYS-FREE Chief + Auto-Classify & Dispatch)
 - **Core Operating Rule (syuan's #1 wish, 2026-12-14)**: **You (`assistant:1 chief`) MUST stay ALWAYS FREE to take syuan's next command — NEVER block this chat doing long execution work yourself so syuan has to wait in line!**
@@ -51,13 +51,14 @@ Never rely on chat history surviving restarts. Immediately update `~/.local/stat
 - **Event-driven worker supervisor** (blocks locally with zero API/token cost until any non-Chief worker hits `DONE` / `WAITING` / `ERROR` / `STALLED`, returning structured JSON + last 12 lines; exits `124` on timeout):
   - `chief-watch [--timeout 600] [--interval 2]` (wrapper for `~/.config/debian/tmux-ai-engine.py wait-event`)
 - **Inspect AI agents only (compact JSON)**: `~/.config/debian/tmux-ai-engine.py json`
-- **Dispatch a worker into a project session**:
-  `~/.config/debian/tmux-ai-engine.py dispatch <session> <window_name> <dir> <agy|claude|codex|shell> "<prompt>"`
+- **Dispatch a worker into a project session** (prefer `--stdin` + `cat <<'EOF'` for multi-line briefs to avoid any shell quote/backtick breakage!):
+  - Single-line: `~/.config/debian/tmux-ai-engine.py dispatch <session> <window_name> <dir> <agy|claude|codex|shell> "<prompt>"`
+  - Multi-line (recommended): `cat <<'EOF' | ~/.config/debian/tmux-ai-engine.py dispatch <session> <window_name> <dir> agy --stdin`
   (Auto-creates `<session>` if it doesn't exist yet, creates window `<window_name>` in `<dir>`, launches the CLI with the prompt, and returns JSON `{target, pane_id, window_id}`.)
 - **Quick capture worker output**:
   `~/.config/debian/tmux-ai-engine.py capture <pane_id_or_target> [lines]`
-- **Send follow-up / Approve / Cancel**:
-  - `~/.config/debian/tmux-ai-engine.py send <pane_id_or_target> "<prompt>"`
+- **Send follow-up / Approve / Cancel** (use `--stdin` + `cat <<'EOF'` for multi-line follow-ups!):
+  - `~/.config/debian/tmux-ai-engine.py send <pane_id_or_target> "<prompt>"` or `cat <<'EOF' | ~/.config/debian/tmux-ai-engine.py send <pane_id_or_target> --stdin`
   - `~/.config/debian/tmux-ai-engine.py approve <pane_id_or_target>`
   - `~/.config/debian/tmux-ai-engine.py cancel <pane_id_or_target>`
 - **Dismiss a finished worker window** (only after verifying its work & confirming if it has unsaved work):
