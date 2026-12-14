@@ -11,6 +11,7 @@ Ubuntu 24.04 / 26.04 個人工具、Suckless Catppuccin Mocha AI tmux 工作台�
   - `Alt+1`–`Alt+9`：直接切換分頁。
   - 內建自動安裝 TPM 外掛：`tpm`、`tmux-resurrect`、`tmux-continuum`（每 15 分鐘自動存快照與重開機還原）。
 - `coo/`：其餘個人終端、alacritty、`.gitconfig`、NvChad 與字型設定檔。
+- `coo/windows/`：Windows 11 桌面必備工具（`install-altsnap.ps1`：免管理員安裝官方 `RamonUnch/AltSnap`，搭配無邊框 Alacritty）。
 
 ## 用法
 
@@ -27,12 +28,24 @@ cd ~/pure
 # 3. 只同步 Catppuccin AI tmux 工作台、bashrc 與 TPM 外掛（免 sudo）
 ./launch.sh --dotfiles
 
-# 3. 新 Ubuntu 電腦一鍵安裝工具＋系統調校＋dotfiles（僅 CLI／伺服器）
+# 4. 新 Ubuntu 電腦一鍵安裝工具＋系統調校＋dotfiles（僅 CLI／伺服器）
 ./launch.sh
 
-# 4. 含桌面工具（alacritty、fcitx5、字型、NvChad）
+# 5. 含桌面工具（alacritty、fcitx5、字型、NvChad）
 ./launch.sh --desktop
 
-# 5. 連同錄影主機（gs3 / gs3-web / netlogd / invariants）一起重建並還原狀態包
+# 6. 連同錄影主機（gs3 / gs3-web / netlogd / invariants）一起重建並還原狀態包
 ./launch.sh --recorder --bundle ~/comrouter-state-YYYYMMDD-HHMMSS.tar.gz
 ```
+
+## Windows 11 桌面工具（無邊框終端必備）
+
+- **AltSnap**（[`RamonUnch/AltSnap`](https://github.com/RamonUnch/AltSnap)）：搭配無邊框 Alacritty（`alacritty.toml` `[window]` 設 `decorations = "None"`），在視窗任何位置按 **`Alt + 左鍵`** 直接拖曳、**`Alt + 右鍵`** 縮放、**`Win + 方向鍵`** 貼齊螢幕。
+  - **方式 A（免管理員、自動建開機自啟，推薦）**：
+    ```powershell
+    powershell -NoProfile -ExecutionPolicy Bypass -File .\coo\windows\install-altsnap.ps1
+    ```
+  - **方式 B（winget）**：
+    ```powershell
+    winget install --id RamonUnch.AltSnap --accept-package-agreements --accept-source-agreements
+    ```
