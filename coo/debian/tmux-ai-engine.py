@@ -212,6 +212,35 @@ def get_current_client_pane():
     return out.strip() if rc == 0 else ""
 
 
+def resolve_target_label(target):
+    if not target:
+        return ""
+    rc, out = run_tmux("display-message", "-p", "-t", target, "#{session_name}\t#{window_index}\t#{window_name}")
+    if rc == 0 and out.strip():
+        parts = out.strip().splitlines()[0].split("\t")
+        if len(parts) >= 3 and parts[0]:
+            return f"{parts[0]}:{parts[2] or parts[1]}"
+    return target
+
+
+def show_toast(message, duration_ms=3500):
+    msg = re.sub(r"[\r\n]+", " ", (message or "").strip())
+    if not msg:
+        return False
+    dur = max(500, min(int(duration_ms), 15000))
+    rc, _ = run_tmux("display-message", "-d", str(dur), msg)
+    return rc == 0
+
+
+def cmd_toast(message, duration_ms=3500):
+    if not (message or "").strip():
+        print("Error: message required", file=sys.stderr)
+        sys.exit(1)
+    if not show_toast(message, duration_ms):
+        print("Error: failed to display toast", file=sys.stderr)
+        sys.exit(1)
+
+
 def is_ai_pane_fast(cmd, title, prev_known):
     c = (cmd or "").strip().lower()
     if c in AI_CMDS:
@@ -303,7 +332,7 @@ def scan_all(notify=False):
         if not is_ai_pane_fast(cmd, title, bool(prev)):
             continue
 
-        rc_cap, cap = run_tmux("capture-pane", "-p", "-t", pane_id, "-S", "-18")
+        rc_cap, cap = run_tmux("capture-pane", "-p", "-J", "-t", pane_id, "-S", "-25")
         if rc_cap != 0:
             continue
 
@@ -314,44 +343,65 @@ def scan_all(notify=False):
         raw_status = classify_pane_output(cap)
         snippet = extract_snippet(cap)
 
+        prev_known = bool(prev)
         prev_status = prev.get("status", "idle")
         unread_done = bool(prev.get("unread_done", False))
         notified = bool(prev.get("notified", False))
         since = float(prev.get("since", now))
+        last_err = prev.get("last_err", "")
+        win_label = f"{sess}:{win_name}" if win_name else f"{sess}:{win_idx}"
+        is_bg = pane_id not in active_panes
 
         if raw_status == "working":
             unread_done = False
-            notified = False
             final_status = "working"
             if prev_status != "working":
                 since = now
+                notified = False
+                if notify and is_bg and prev_known and prev_status in ("idle", "done"):
+                    alerts.append(f"✦ {win_label} 開始執行")
         elif raw_status == "waiting":
             unread_done = False
             final_status = "waiting"
             if prev_status != "waiting":
                 since = now
                 notified = False
-            if notify and pane_id not in active_panes and not notified:
-                alerts.append(f"▲ [{sess}] AI needs input (F4 to jump)")
+            if notify and is_bg and not notified:
+                alerts.append(f"✦ {win_label} 等待確認")
                 notified = True
         else:
-            if pane_id in active_panes:
+            if not is_bg:
                 unread_done = False
                 notified = False
                 final_status = "idle"
                 if prev_status != "idle":
                     since = now
             elif prev_status == "working":
-                unread_done = True
-                final_status = "done"
-                since = now
-                if notify and not notified:
-                    alerts.append(f"✓ [{sess}] AI finished (F4 to jump)")
-                    notified = True
+                work_dur = now - since
+                if work_dur >= 2.0:
+                    unread_done = True
+                    final_status = "done"
+                    since = now
+                    if notify and not notified:
+                        alerts.append(f"✦ {win_label} 已完成工作")
+                        notified = True
+                else:
+                    unread_done = False
+                    notified = False
+                    final_status = "idle"
+                    since = now
             else:
                 final_status = "done" if unread_done else "idle"
                 if prev_status != final_status:
                     since = now
+
+        err_line = detect_error_line(cap)
+        if err_line:
+            if notify and is_bg and err_line != last_err:
+                alerts.append(f"✦ {win_label} 偵測到異常")
+            last_err = err_line
+        else:
+            last_err = ""
 
         elapsed = now - since
         new_panes[pane_id] = {
@@ -360,6 +410,7 @@ def scan_all(notify=False):
             "unread_done": unread_done,
             "notified": notified,
             "since": since,
+            "last_err": last_err,
             "updated": now,
         }
 
@@ -401,7 +452,7 @@ def scan_all(notify=False):
     save_state({"panes": new_panes, "windows": new_windows, "updated": now})
 
     if notify and alerts and active_panes:
-        run_tmux("display-message", "-d", "3500", "  │  ".join(alerts[:2]))
+        show_toast("  │  ".join(alerts[:2]), 3500)
 
     return results
 
@@ -449,23 +500,17 @@ def cmd_jump():
         if not others:
             others = [a for a in agents if a["pane_id"] != cur_pane]
         if not others:
-            run_tmux("display-message", "✓ All AI agents checked")
+            show_toast("✦ 所有 AI 皆已檢視", 2500)
             return
         others.sort(key=lambda a: (priority[a["status"]], a["session"], a["window_index"]))
         pick = others[0]
 
     cmd_mark_read(pick["pane_id"])
 
-    labels = {
-        "waiting": "▲ WAIT",
-        "done": "✓ DONE",
-        "working": f"◐ RUN {pick['elapsed_str']}",
-        "idle": f"{pick['icon']} READY",
-    }
     run_tmux("switch-client", "-t", f"={pick['session']}")
     run_tmux("select-window", "-t", f"={pick['session']}:{pick['window_index']}")
     run_tmux("select-pane", "-t", pick["pane_id"])
-    run_tmux("display-message", f"→ {pick['session']}  [{labels.get(pick['status'], '')}]")
+    show_toast(f"✦ 切換至 {pick['session']}:{pick['window_name']}", 2500)
 
 
 def cmd_mark_read(pane_id):
@@ -480,27 +525,30 @@ def cmd_mark_read(pane_id):
 def cmd_send(pane_id, text):
     if not pane_id or not text:
         return
+    label = resolve_target_label(pane_id)
     rc1, _ = run_tmux("send-keys", "-t", pane_id, "-l", text, log_fail=True)
     rc2, _ = run_tmux("send-keys", "-t", pane_id, "Enter", log_fail=True)
     if rc1 == 0 and rc2 == 0:
-        run_tmux("display-message", f"→ Sent prompt to {pane_id}")
+        show_toast(f"✦ 已傳送指令 → {label}", 3200)
 
 
 def cmd_approve(pane_id):
     if not pane_id:
         return
+    label = resolve_target_label(pane_id)
     rc, _ = run_tmux("send-keys", "-t", pane_id, "Enter", log_fail=True)
     cmd_mark_read(pane_id)
     if rc == 0:
-        run_tmux("display-message", f"✓ Approved {pane_id}")
+        show_toast(f"✦ 已放行 → {label}", 3200)
 
 
 def cmd_cancel(pane_id):
     if not pane_id:
         return
+    label = resolve_target_label(pane_id)
     rc, _ = run_tmux("send-keys", "-t", pane_id, "Escape", log_fail=True)
     if rc == 0:
-        run_tmux("display-message", f"■ Sent Esc to {pane_id}")
+        show_toast(f"✦ 已取消 → {label}", 3200)
 
 
 def cmd_errors(limit=40):
@@ -518,7 +566,7 @@ def cmd_clear_errors():
         os.makedirs(LOG_DIR, mode=0o700, exist_ok=True)
         with open(ERROR_LOG, "w", encoding="utf-8") as f:
             f.write("")
-        run_tmux("display-message", "✓ Error log cleared")
+        show_toast("✦ 已清除錯誤紀錄", 2500)
     except Exception as e:
         log_error("tmux-ai-engine", f"Failed to clear error log: {e}")
 
@@ -596,7 +644,7 @@ def cmd_dispatch(session, name, directory, cli, prompt):
         "dir": target_dir,
         "cli": cli_l,
     }
-    run_tmux("display-message", "-d", "2500", f"✦ Dispatched {sess}:{result['window_name']} ({cli_l})")
+    show_toast(f"✦ 已派工 → {sess}:{result['window_name']}", 3500)
     print(json.dumps(result, ensure_ascii=False))
 
 
@@ -1386,7 +1434,7 @@ def cmd_dismiss(target):
     if rc_k != 0:
         print(f"Error: failed to dismiss {target}", file=sys.stderr)
         sys.exit(1)
-    run_tmux("display-message", "-d", "2000", f"✓ Dismissed {sess}:{widx} ({wname})")
+    show_toast(f"✦ 已關閉視窗 → {sess}:{wname or widx}", 3000)
     print(json.dumps({"ok": True, "dismissed": f"{sess}:{widx}", "window_name": wname}, ensure_ascii=False))
 
 
@@ -1430,6 +1478,14 @@ def main():
             elif tok.isdigit():
                 days = int(tok)
         cmd_usage(days=days, as_json=as_json)
+    elif sub == "toast" and len(sys.argv) >= 3:
+        dur = 3500
+        if len(sys.argv) >= 4 and sys.argv[-1].isdigit():
+            dur = int(sys.argv[-1])
+            msg = " ".join(sys.argv[2:-1])
+        else:
+            msg = " ".join(sys.argv[2:])
+        cmd_toast(msg, dur)
     elif sub == "dismiss" and len(sys.argv) >= 3:
         cmd_dismiss(sys.argv[2])
     elif sub == "log" and len(sys.argv) >= 4:
@@ -1443,7 +1499,7 @@ def main():
         print(
             "Usage: tmux-ai-engine.py [status|jump|json|inspect [session] [--lines N] [--json]|"
             "read <target> [lines]|audit [--json]|fleet [--remote] [--json]|track <event> [detail]|"
-            "usage [days] [--json]|mark-read|send|approve|cancel|"
+            "usage [days] [--json]|toast <msg> [ms]|mark-read|send|approve|cancel|"
             "dispatch <session> <window> <dir> <cli> [prompt]|capture <target> [lines]|dismiss <target>|"
             "log|errors|clear-errors]",
             file=sys.stderr,

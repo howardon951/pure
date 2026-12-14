@@ -449,6 +449,20 @@ def tool_fleet(args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
         return {"output": out}, False
 
 
+def tool_toast(args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    message = str(args.get("message") or "").strip()
+    if not message:
+        return {"error": "message is required"}, True
+    try:
+        duration_ms = max(500, min(int(args.get("duration_ms") or 3500), 15000))
+    except (TypeError, ValueError):
+        return {"error": "duration_ms must be an integer"}, True
+    rc, _, err = run_engine(["toast", message, str(duration_ms)], timeout=5.0)
+    if rc != 0:
+        return {"error": err.strip() or f"toast failed (rc={rc})"}, True
+    return {"ok": True, "message": message, "duration_ms": duration_ms}, False
+
+
 TOOLS = [
     {
         "name": "tmux_status",
@@ -639,6 +653,18 @@ TOOLS = [
             },
         },
     },
+    {
+        "name": "tmux_toast",
+        "description": "Display a clean Catppuccin top-bar notification banner (tmux display-message) for key updates.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "message": {"type": "string", "description": "Short notification message (e.g. '✦ 任務已完成')."},
+                "duration_ms": {"type": "integer", "description": "Display duration in milliseconds (default 3500, 500..15000)."},
+            },
+            "required": ["message"],
+        },
+    },
 ]
 
 DISPATCH = {
@@ -655,6 +681,7 @@ DISPATCH = {
     "tmux_dispatch": tool_dispatch,
     "tmux_dismiss": tool_dismiss,
     "tmux_fleet": tool_fleet,
+    "tmux_toast": tool_toast,
 }
 
 

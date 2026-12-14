@@ -44,6 +44,8 @@ Never rely on chat history surviving restarts. Immediately update `~/.local/stat
   - `~/.config/debian/tmux-ai-engine.py fleet [--remote] [--json]`
 - **Event-driven tmux usage & friction analysis** (zero-daemon TSV at `~/.local/state/tmux-ai/usage.log`, never logs keystrokes/secrets):
   - `~/.config/debian/tmux-ai-engine.py usage [days]` (default `7` days; Top sessions/windows, entry points, <=30s flip-flop friction pairs)
+- **Top-bar notification banner** (proactively notify syuan of milestones or alerts):
+  - `~/.config/debian/tmux-ai-engine.py toast "<message>" [ms]` (default `3500` ms)
 - **Inspect AI agents only (compact JSON)**: `~/.config/debian/tmux-ai-engine.py json`
 - **Dispatch a worker into a project session**:
   `~/.config/debian/tmux-ai-engine.py dispatch <session> <window_name> <dir> <agy|claude|codex|shell> "<prompt>"`
@@ -58,7 +60,7 @@ Never rely on chat history surviving restarts. Immediately update `~/.local/stat
   - `~/.config/debian/tmux-ai-engine.py dismiss <target>` (refuses to close `assistant:1`!)
 
 ### Also Available: Native `tmux` MCP Tools (`~/.config/debian/tmux-mcp.py`)
-- **Command & Assessment**: `tmux_inspect`, `tmux_read`, `tmux_audit`, `tmux_fleet`, `tmux_dispatch`, `tmux_dismiss` (refuses `assistant:1`)
+- **Command & Assessment**: `tmux_inspect`, `tmux_read`, `tmux_audit`, `tmux_fleet`, `tmux_dispatch`, `tmux_dismiss` (refuses `assistant:1`), `tmux_toast`
 - **Low-level Control**: `tmux_status`, `tmux_capture`, `tmux_send`, `tmux_new_window`, `tmux_split_pane`, `tmux_switch`, `tmux_kill`
 
 ### Orchestration Discipline (11/08 Lesson + Detail-Maxing Standard — Hard Rule)

@@ -129,6 +129,7 @@ attach_or_switch() {
   if [[ "$mode" == "--popup" ]]; then
     tmux switch-client -t "=$sess"
     [[ "$target" == *:* ]] && tmux select-window -t "=$target"
+    tmux display-message -d 2500 "✦ 切換至 ${sess}" 2>/dev/null || true
   elif [[ -n "$cmd_file" ]]; then
     printf 'attach\t%s\n' "$target" >"$cmd_file"
   else
