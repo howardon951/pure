@@ -441,7 +441,7 @@ PY
 cmd_live_board() {
   local kind="${1:-sess}" target="${2:-}"
   TMUX_HUB_HOME="$HOME" python3 - "$kind" "$target" <<'PY'
-import json, os, re, subprocess, sys, unicodedata
+import json, os, re, subprocess, sys, time
 
 R, B = "\033[0m", "\033[1m"
 PINK  = "\033[38;2;243;139;168m"  # #f38ba8
@@ -453,28 +453,58 @@ TEXT  = "\033[38;2;205;214;244m"  # #cdd6f4
 SUB   = "\033[38;2;166;173;200m"  # #a6adc8
 MUTED = "\033[38;2;108;112;134m"  # #6c7086
 
+AI_CMDS = {"agy", "claude", "codex", "gemini", "opencode", "aider"}
 SEP_CHARS = set("─━═-=_~·•╭╮╰╯┌┐└┘├┤┬┴┼│┃║ ")
 ANSI_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
+SPINNER_RE = re.compile(r"[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣷⣯⣟⡿⢿⣻⣽⣾]")
+WORKING_RE = re.compile(
+    r"(esc to cancel|ctrl\+c to interrupt|Running command\.\.\.|"
+    r"Thinking\.\.\.|Working\.\.\.|Generating\.\.\.|Searching\.\.\.|"
+    r"Reading\.\.\.|Editing\.\.\.|Planning\.\.\.|Running \()",
+    re.IGNORECASE,
+)
+WAITING_RE = re.compile(
+    r"(Allow once|Allow always|Do you want to proceed|Approve this|"
+    r"Enter to select|↑/↓ to navigate|Select an option|Choose an option|"
+    r"Press Enter to confirm|\[Y/n\]|\[y/N\]|\(y/n\))",
+    re.IGNORECASE,
+)
+AI_CHROME_RE = re.compile(
+    r"(\? for shortcuts|esc to cancel|Gemini \d|Claude Code|OpenAI Codex|"
+    r"Press Shift\+Tab|Press up to edit|press esc again to rewind|└ Tip:|"
+    r"Model Selection|ctrl\+o to expand|alt\+m to send)",
+    re.IGNORECASE,
+)
+NOISE_LINE_RE = re.compile(
+    r"(^\?\s*for shortcuts|"
+    r"^esc to cancel|"
+    r"^ctrl\+c to interrupt|"
+    r"^Press up to edit|"
+    r"^press esc again to rewind|"
+    r"^└\s*Tip:|"
+    r"^Tip:|"
+    r"Gemini \d+.*·\s*(high|medium|low|flash|pro)|"
+    r"[▄▀█]{3,}|"
+    r"^❯\s*$|^>\s*$|^\$\s*$|^▸\s*$)",
+    re.IGNORECASE,
+)
 
-def trunc(s, width):
-    s = re.sub(r"\s+", " ", (s or "").replace("✓", "").replace("▲", "")).strip()
-    cut, cur = "", 0
-    for ch in s:
-        cw = 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
-        if cur + cw > width:
-            if width >= 2:
-                cut += "…"
-            break
-        cut += ch
-        cur += cw
-    return cut
-
-def run_cmd(cmd, timeout=2.0):
+def run_cmd(cmd, timeout=1.5):
     try:
         r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
         return r.returncode, r.stdout
     except Exception:
         return 1, ""
+
+def fmt_elapsed(seconds):
+    s = max(0, int(seconds))
+    if s < 60:
+        return f"{s}s"
+    m, s = divmod(s, 60)
+    if m < 60:
+        return f"{m}m{s:02d}s"
+    h, m = divmod(m, 60)
+    return f"{h}h{m:02d}m"
 
 def short_path(p, home):
     if not p:
@@ -485,215 +515,326 @@ def short_path(p, home):
         return "~" + p[len(home):]
     return p
 
-def git_branch(path):
-    if not path or not os.path.isdir(path):
+def detect_child_ai(pane_pid):
+    """Fast /proc scan (0 subprocesses) to detect agy/claude/codex running inside bash -lc."""
+    if not pane_pid or not pane_pid.isdigit():
         return ""
-    rc, br = run_cmd(["git", "-C", path, "branch", "--show-current"], 1.0)
-    br = br.strip()
-    if rc != 0 or not br:
-        return ""
-    _, st = run_cmd(["git", "-C", path, "status", "--porcelain"], 1.0)
-    return br + ("*" if st.strip() else "")
-
-def last_substantive_line(cap_tgt):
-    rc, out = run_cmd(["tmux", "capture-pane", "-p", "-J", "-t", cap_tgt, "-S", "-30"], 1.2)
-    if rc != 0 or not out:
-        return ""
-    for raw in reversed(out.splitlines()):
-        ln = ANSI_RE.sub("", raw).strip()
-        if not ln or set(ln) <= SEP_CHARS:
-            continue
-        if ln in (">", "❯", "$") or ln.startswith("? for shortcuts") or ln.startswith("esc to cancel"):
-            continue
-        if "Gemini " in ln and "·" in ln and len(ln) < 60:
-            continue
-        return trunc(ln, 76)
+    try:
+        children = []
+        stack = [pane_pid]
+        seen = {pane_pid}
+        while stack:
+            cur = stack.pop()
+            tpath = f"/proc/{cur}/task/{cur}/children"
+            if os.path.isfile(tpath):
+                with open(tpath, "r") as f:
+                    for ch in f.read().split():
+                        if ch not in seen:
+                            seen.add(ch)
+                            children.append(ch)
+                            stack.append(ch)
+        for pid in children:
+            try:
+                with open(f"/proc/{pid}/comm", "r") as f:
+                    comm = f.read().strip().lower()
+                if comm in AI_CMDS:
+                    return comm
+                with open(f"/proc/{pid}/cmdline", "rb") as f:
+                    cmdline = f.read().replace(b"\x00", b" ").decode("utf-8", "ignore").lower()
+                for name in ("agy", "claude", "codex", "gemini", "opencode", "aider"):
+                    if re.search(rf"(?:^|/|\s){name}(?:\s|$)", cmdline):
+                        return name
+            except OSError:
+                continue
+    except Exception:
+        pass
     return ""
 
+def classify_cap(text):
+    lines = [ANSI_RE.sub("", ln).rstrip() for ln in text.splitlines() if ANSI_RE.sub("", ln).strip()]
+    tail = "\n".join(lines[-10:])
+    last_few = "\n".join(lines[-5:])
+    if WORKING_RE.search(last_few) or SPINNER_RE.search(tail):
+        return "working"
+    if WAITING_RE.search(tail):
+        return "waiting"
+    return "idle"
+
+def clean_progress_lines(text, limit=10):
+    out = []
+    for raw in text.splitlines():
+        ln = ANSI_RE.sub("", raw).rstrip().replace("✓", "✦")
+        s = ln.strip()
+        if not s:
+            continue
+        if set(s) <= SEP_CHARS:
+            continue
+        if NOISE_LINE_RE.search(s):
+            continue
+        if "alt+m to send immediately" in s:
+            continue
+        out.append(ln)
+    return out[-limit:]
+
+def git_info(path):
+    if not path or not os.path.isdir(path):
+        return None
+    rc, br = run_cmd(["git", "-C", path, "branch", "--show-current"], 0.8)
+    if rc != 0:
+        return None
+    br = br.strip()
+    if not br:
+        _, br = run_cmd(["git", "-C", path, "rev-parse", "--short", "HEAD"], 0.8)
+        br = br.strip() or "detached"
+    _, st = run_cmd(["git", "-C", path, "status", "--porcelain"], 0.8)
+    dirty_lines = [l for l in st.splitlines() if l.strip()]
+    _, lg = run_cmd(["git", "-C", path, "log", "-n", "1", "--format=%h %s"], 0.8)
+    last_commit = lg.strip()
+    return {"branch": br, "dirty": len(dirty_lines), "dirty_lines": dirty_lines, "last_commit": last_commit}
+
+def get_agy_quota_line():
+    cache = f"/tmp/agy-usage-cache-{os.getuid()}.txt"
+    stale = True
+    cached_txt = ""
+    try:
+        if os.path.isfile(cache):
+            age = time.time() - os.path.getmtime(cache)
+            with open(cache, "r", encoding="utf-8", errors="replace") as f:
+                cached_txt = f.read().strip()
+            if cached_txt and age < 60:
+                stale = False
+    except OSError:
+        pass
+
+    if stale:
+        refresh_py = r"""
+import os, re, subprocess
+cache = f"/tmp/agy-usage-cache-{os.getuid()}.txt"
+tmp = f"{cache}.{os.getpid()}.tmp"
+try:
+    r = subprocess.run(["agy", "usage"], capture_output=True, text=True, timeout=12)
+    out = re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", r.stdout or "")
+    g5 = gw = c5 = cw = None
+    for ln in out.splitlines():
+        if "Gemini" in ln and "Five Hour" in ln:
+            m = re.search(r"(\d+%)", ln)
+            if m: g5 = m.group(1)
+        elif "Gemini" in ln and "Weekly" in ln:
+            m = re.search(r"(\d+%)", ln)
+            if m: gw = m.group(1)
+        elif ("Claude" in ln or "GPT" in ln) and "Five Hour" in ln:
+            m = re.search(r"(\d+%)", ln)
+            if m: c5 = m.group(1)
+        elif ("Claude" in ln or "GPT" in ln) and "Weekly" in ln:
+            m = re.search(r"(\d+%)", ln)
+            if m: cw = m.group(1)
+    parts = []
+    if g5 or gw:
+        gp = []
+        if g5: gp.append(f"5h {g5}")
+        if gw: gp.append(f"週 {gw}")
+        parts.append("Gemini " + " · ".join(gp))
+    if c5 or cw:
+        if c5 and cw and c5 == cw:
+            parts.append(f"Claude/GPT {c5}")
+        else:
+            cp = []
+            if c5: cp.append(f"5h {c5}")
+            if cw: cp.append(f"週 {cw}")
+            parts.append("Claude/GPT " + " · ".join(cp))
+    if parts:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write("  │  ".join(parts) + "\n")
+        os.replace(tmp, cache)
+except Exception:
+    try:
+        if os.path.exists(tmp): os.unlink(tmp)
+    except OSError:
+        pass
+"""
+        try:
+            subprocess.Popen(
+                [sys.executable, "-c", refresh_py],
+                stdin=subprocess.DEVNULL,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                start_new_session=True,
+                close_fds=True,
+            )
+        except Exception:
+            pass
+
+    return cached_txt or "更新中…"
+
 home = os.environ.get("TMUX_HUB_HOME", os.path.expanduser("~"))
-engine = os.path.join(home, ".config", "debian", "tmux-ai-engine.py")
 kind = sys.argv[1] if len(sys.argv) > 1 else "sess"
 target = sys.argv[2] if len(sys.argv) > 2 else ""
 
-agents = []
-rc_j, out_j = run_cmd([engine, "json"], 2.0)
-if rc_j == 0 and out_j.strip():
-    try:
-        agents = [a for a in json.loads(out_j) if a.get("session") != "chief-popup"]
-    except Exception:
-        agents = []
+# Load cached engine state (0ms, no subprocess!)
+state_file = f"/tmp/tmux-ai-state-{os.getuid()}.json"
+state_panes = {}
+try:
+    with open(state_file, "r", encoding="utf-8") as f:
+        state_panes = json.load(f).get("panes", {})
+except Exception:
+    state_panes = {}
 
-audit_data = {"findings": {}}
-rc_a, out_a = run_cmd([engine, "audit", "--json"], 2.0)
-if rc_a == 0 and out_a.strip():
-    try:
-        audit_data = json.loads(out_a)
-    except Exception:
-        audit_data = {"findings": {}}
+# Single fast list-panes call for both target lookup & global working/waiting strip
+rc_lp, lp_out = run_cmd([
+    "tmux", "list-panes", "-a", "-F",
+    "#{pane_id}\t#{session_name}\t#{window_index}\t#{window_name}\t#{pane_index}\t"
+    "#{pane_current_command}\t#{pane_current_path}\t#{pane_pid}\t#{window_active}\t#{pane_active}"
+], 1.2)
+all_panes = []
+pane_by_id = {}
+for ln in lp_out.splitlines():
+    ps = ln.split("\t")
+    if len(ps) < 10 or ps[1] == "chief-popup":
+        continue
+    obj = {
+        "pane_id": ps[0], "session": ps[1], "window_index": ps[2], "window_name": ps[3],
+        "pane_index": ps[4], "cmd": ps[5], "path": ps[6], "pane_pid": ps[7],
+        "win_active": ps[8] == "1", "pane_active": ps[9] == "1",
+    }
+    all_panes.append(obj)
+    pane_by_id[ps[0]] = obj
 
-ai_by_pane = {a.get("pane_id"): a for a in agents if a.get("pane_id")}
-prio = {"waiting": 0, "working": 1, "done": 2, "idle": 3}
-ai_by_sess = {}
-for a in agents:
-    s = a.get("session", "")
-    st = a.get("status", "idle")
-    if s and (s not in ai_by_sess or prio.get(st, 9) < prio.get(ai_by_sess[s]["status"], 9)):
-        ai_by_sess[s] = a
+def resolve_selected_pane():
+    if "|" in target:
+        ref, pid = target.split("|", 1)
+    else:
+        ref, pid = target, ""
+    if pid and pid in pane_by_id:
+        return pane_by_id[pid]
+    if ref:
+        # Match session:win.pane or session:win or session
+        if ":" in ref:
+            s_part, w_part = ref.split(":", 1)
+            w_idx, _, p_idx = w_part.partition(".")
+            for p in all_panes:
+                if p["session"] == s_part and (p["window_index"] == w_idx or p["window_name"] == w_idx):
+                    if not p_idx or p["pane_index"] == p_idx:
+                        return p
+        else:
+            # Prefer active pane of session
+            for p in all_panes:
+                if p["session"] == ref and p["win_active"] and p["pane_active"]:
+                    return p
+            for p in all_panes:
+                if p["session"] == ref:
+                    return p
+    return None
 
-# --- Section 1: Selected Item One-Line Focus Summary (2-3 lines max, zero raw noise) ---
-print()
+# =============================================================================
+# SECTION 1: Top Info Bar (2 lines) + SECTION 2: Core Substantive Detail (8-10 lines)
+# =============================================================================
+now = time.time()
 if kind == "proj":
     pname, _, pdir = target.partition("|")
-    gs = git_branch(pdir)
-    br_s = f"  {TEAL}({gs}){R}" if gs else ""
-    print(f"  {LAV}{B}＋ 專案：{pname}{R}{br_s}  {MUTED}{short_path(pdir, home)}{R}")
-    print(f"  {SUB}Enter 建立獨立工作區並啟動 AI{R}")
+    gi = git_info(pdir)
+    print(f"  {LAV}{B}✦ 專案：{pname}{R}  {MUTED}[尚未開啟 · Enter 啟動]{R}")
+    if gi:
+        d_col = TEAL if gi["dirty"] > 0 else MAUVE
+        d_txt = f"{gi['dirty']} modified" if gi["dirty"] > 0 else "clean"
+        print(f"  {d_col}⎇ {gi['branch']}{R}  {MUTED}·{R}  {d_col}{d_txt}{R}  {MUTED}·  {short_path(pdir, home)}{R}")
+        print()
+        _, log3 = run_cmd(["git", "-C", pdir, "log", "-n", "3", "--format=%h %s"], 0.8)
+        if log3.strip():
+            print(f"  {MAUVE}最近提交{R}")
+            for cl in log3.strip().splitlines():
+                print(f"    {SUB}{cl}{R}")
+        if gi["dirty_lines"]:
+            print(f"  {TEAL}工作目錄變動{R}")
+            for dl in gi["dirty_lines"][:5]:
+                print(f"    {MUTED}{dl}{R}")
+    else:
+        print(f"  {MUTED}{short_path(pdir, home)}{R}")
 else:
-    if "|" in target:
-        ref, pane_id = target.split("|", 1)
+    sel = resolve_selected_pane()
+    if sel is None:
+        print(f"  {MUTED}✦ 無法讀取目標：{target}{R}")
     else:
-        ref, pane_id = target, ""
-    if kind == "sess":
-        cap_tgt = pane_id or (f"={ref}:" if ref else "")
-    else:
-        cap_tgt = pane_id or (f"={ref}" if ref else "")
+        pid = sel["pane_id"]
+        rc_c, cap = run_cmd(["tmux", "capture-pane", "-p", "-J", "-t", pid, "-S", "-80"], 1.2)
+        cap = cap if rc_c == 0 else ""
 
-    rc_m, meta = run_cmd([
-        "tmux", "display-message", "-t", cap_tgt, "-p",
-        "#{session_name}\t#{window_index}\t#{window_name}\t#{pane_id}\t#{pane_current_command}\t#{pane_current_path}"
-    ], 1.2)
-    parts = meta.strip().splitlines()[0].split("\t") if (rc_m == 0 and meta.strip()) else []
-    sname = parts[0] if len(parts) > 0 else ""
+        st_rec = state_panes.get(pid)
+        cmd_l = sel["cmd"].strip().lower()
+        child_ai = "" if cmd_l in AI_CMDS else detect_child_ai(sel["pane_pid"])
+        has_ai_chrome = bool(cap and AI_CHROME_RE.search(cap))
+        is_ai = (cmd_l in AI_CMDS) or bool(child_ai) or bool(st_rec) or has_ai_chrome
+        ai_cli = cmd_l if cmd_l in AI_CMDS else (child_ai or ("agy" if is_ai else sel["cmd"]))
 
-    if not sname or sname == "chief-popup":
-        print(f"  {MUTED}✦ 選中：{ref or '(none)'}  (無法讀取){R}")
-    else:
-        widx = parts[1] if len(parts) > 1 else ""
-        wname = parts[2] if len(parts) > 2 else ""
-        pid = parts[3] if len(parts) > 3 else ""
-        wcmd = parts[4] if len(parts) > 4 else ""
-        wpath = parts[5] if len(parts) > 5 else ""
+        if is_ai:
+            live_st = classify_cap(cap) if cap else (st_rec.get("status", "idle") if st_rec else "idle")
+            if live_st == "idle" and st_rec and st_rec.get("status") == "done":
+                live_st = "done"
+            since = float(st_rec.get("since", now)) if st_rec else now
+            el_s = fmt_elapsed(now - since) if st_rec else ""
+            st_meta = {
+                "waiting": (PINK + B, f"{ai_cli} · 等待確認" + (f" · {el_s}" if el_s else "")),
+                "working": (SKY,      f"{ai_cli} · 執行中"   + (f" · {el_s}" if el_s else "")),
+                "done":    (MAUVE,    f"{ai_cli} · 待驗收"   + (f" · {el_s}" if el_s else "")),
+                "idle":    (LAV,      f"{ai_cli} · 待命"     + (f" · {el_s}" if el_s else "")),
+            }
+            st_col, st_lbl = st_meta.get(live_st, (LAV, f"{ai_cli} · 待命"))
+        else:
+            st_col, st_lbl = MUTED, sel["cmd"] or "shell"
 
-        ai = ai_by_pane.get(pid) if kind == "win" else (ai_by_pane.get(pid) or ai_by_sess.get(sname))
-        st = ai["status"] if ai else "shell"
-        el = ai.get("elapsed_str", "") if ai else ""
-        gs = git_branch(wpath)
+        # Line 1: Session:idx window_name + accurate AI status + elapsed
+        print(f"  {LAV}{B}✦ {sel['session']}:{sel['window_index']} {sel['window_name']}{R}  {st_col}[{st_lbl}]{R}")
 
-        st_map = {
-            "waiting": (PINK + B, f"等待確認 · {el}" if el else "等待確認"),
-            "working": (SKY,      f"執行中 · {el}" if el else "執行中"),
-            "done":    (MAUVE,    f"待驗收 · {el}" if el else "待驗收"),
-            "idle":    (MUTED,    f"待命 · {el}" if el else "待命"),
-            "shell":   (MUTED,    wcmd or "shell"),
-        }
-        st_col, st_lbl = st_map.get(st, (MUTED, st))
-        title = f"{sname}:{widx} {wname}" if kind == "win" else f"{sname} ({widx}:{wname})"
-        br_s = f"  {TEAL}({gs}){R}" if gs else ""
-        print(f"  {LAV}{B}✦ 選中：{title}{R}  {st_col}[{st_lbl}]{R}{br_s}")
+        # Line 2: Git branch + dirty count + latest commit (or compact path)
+        gi = git_info(sel["path"])
+        if gi:
+            d_col = TEAL if gi["dirty"] > 0 else MAUVE
+            d_txt = f"{gi['dirty']} modified" if gi["dirty"] > 0 else "clean"
+            cm = f"  {MUTED}·  {SUB}{gi['last_commit']}{R}" if gi["last_commit"] else ""
+            print(f"  {d_col}⎇ {gi['branch']}{R}  {MUTED}·{R}  {d_col}{d_txt}{R}{cm}")
+        else:
+            print(f"  {MUTED}{short_path(sel['path'], home)}{R}")
 
-        snip = trunc(ai.get("snippet", ""), 76) if ai else ""
-        if not snip:
-            snip = last_substantive_line(pid or cap_tgt) or short_path(wpath, home)
-        print(f"  {MUTED}進度：{R}{SUB}{snip}{R}")
+        # Section 2: Core Substantive Progress (latest 10 real lines, -J joined, zero hard truncation!)
+        print()
+        real_lines = clean_progress_lines(cap, limit=10)
+        if real_lines:
+            for ln in real_lines:
+                print(f"  {TEXT}{ln}{R}")
+        else:
+            print(f"  {MUTED}(尚無實質輸出){R}")
 
-# --- Section 2: Global Live Status & Active Worker Board ---
+# =============================================================================
+# SECTION 3: Compact Bottom Global Strip (2 lines max: Quota + Active/Alerts only)
+# =============================================================================
 print()
-print(f"  {MAUVE}{B}✦ 即時動態板{R}")
+quota = get_agy_quota_line()
+print(f"  {MAUVE}✦ 額度{R}  {SUB}{quota}{R}")
 
-findings = audit_data.get("findings") or {}
-live_rows = []
-seen_panes = set()
-
-for it in findings.get("WAITING", []):
-    if it.get("session") == "chief-popup":
+working_list = []
+waiting_list = []
+error_list = []
+for p in all_panes:
+    rec = state_panes.get(p["pane_id"])
+    if not rec:
         continue
-    seen_panes.add(it.get("pane_id"))
-    live_rows.append(
-        f"  {PINK}●{R} {TEXT}{it['target']}{R} {MUTED}({it['window_name']}){R}  "
-        f"{PINK}等待確認 {it.get('elapsed_str','')}{R}  {SUB}{trunc(it.get('detail',''), 44)}{R}"
-    )
+    lbl = f"{p['session']}:{p['window_index']}({p['window_name']})"
+    st = rec.get("status", "idle")
+    if st == "waiting":
+        waiting_list.append(lbl)
+    elif st == "working":
+        working_list.append(lbl)
+    if rec.get("last_err"):
+        error_list.append(lbl)
 
-for it in findings.get("ERROR", []):
-    if it.get("session") == "chief-popup":
-        continue
-    seen_panes.add(it.get("pane_id"))
-    live_rows.append(
-        f"  {PINK}●{R} {TEXT}{it['target']}{R} {MUTED}({it['window_name']}){R}  "
-        f"{PINK}異常{R}  {SUB}{trunc(it.get('detail',''), 46)}{R}"
-    )
-
-for it in findings.get("STALLED", []):
-    if it.get("session") == "chief-popup" or it.get("pane_id") in seen_panes:
-        continue
-    seen_panes.add(it.get("pane_id"))
-    live_rows.append(
-        f"  {SKY}◐{R} {TEXT}{it['target']}{R} {MUTED}({it['window_name']}){R}  "
-        f"{SKY}執行偏久 {it.get('elapsed_str','')}{R}  {SUB}{trunc(it.get('detail',''), 40)}{R}"
-    )
-
-for a in agents:
-    if a.get("status") == "working" and a.get("pane_id") not in seen_panes:
-        seen_panes.add(a.get("pane_id"))
-        live_rows.append(
-            f"  {SKY}◐{R} {TEXT}{a['target']}{R} {MUTED}({a['window_name']}){R}  "
-            f"{SKY}執行中 {a.get('elapsed_str','')}{R}  {SUB}{trunc(a.get('snippet',''), 42)}{R}"
-        )
-
-for it in findings.get("DONE", []):
-    if it.get("session") == "chief-popup" or it.get("pane_id") in seen_panes:
-        continue
-    seen_panes.add(it.get("pane_id"))
-    live_rows.append(
-        f"  {MAUVE}✦{R} {TEXT}{it['target']}{R} {MUTED}({it['window_name']}){R}  "
-        f"{MAUVE}剛完成待驗{R}  {SUB}{trunc(it.get('detail',''), 42)}{R}"
-    )
-
-if live_rows:
-    for row in live_rows[:5]:
-        print(row)
-else:
-    print(f"  {TEAL}✦ 全場平靜待命中{R}")
-
-# Parse TASKS.md "## 進行中的 tmux Workers" (runtime read-only)
-tasks_file = os.path.join(home, ".local", "state", "assistant", "TASKS.md")
-if os.path.isfile(tasks_file):
-    try:
-        in_sec = False
-        task_rows = []
-        with open(tasks_file, "r", encoding="utf-8", errors="replace") as f:
-            for raw in f:
-                s = raw.strip()
-                if s.startswith("## "):
-                    if "進行中的 tmux Workers" in s:
-                        in_sec = True
-                        continue
-                    elif in_sec:
-                        break
-                if not in_sec or not s.startswith("|"):
-                    continue
-                cols = [c.strip().strip("`") for c in s.strip("|").split("|")]
-                if len(cols) < 6 or cols[0] == "ID" or set(cols[0]) <= {"-", " "}:
-                    continue
-                tid, ttgt, _, _, tdesc, tst = cols[:6]
-                if "chief-popup" in ttgt or "closed" in tst.lower() or "已關閉" in tst:
-                    continue
-                short_tgt = ttgt.split()[0].strip("`") if ttgt else ""
-                tst_l = tst.lower()
-                if any(k in tst_l for k in ("work", "run", "progress", "執行")):
-                    tcol, tlbl = SKY, "執行中"
-                elif any(k in tst_l for k in ("wait", "block", "卡")):
-                    tcol, tlbl = PINK, "等待"
-                elif any(k in tst_l for k in ("done", "完成", "待拍板")):
-                    tcol, tlbl = MAUVE, "待驗"
-                else:
-                    tcol, tlbl = MUTED, trunc(tst, 10)
-                task_rows.append(
-                    f"  {MUTED}· [派工] {tid} ({short_tgt}){R}  {tcol}{tlbl}{R}  {MUTED}{trunc(tdesc, 44)}{R}"
-                )
-        for tr in task_rows[:3]:
-            print(tr)
-    except OSError:
-        pass
+global_parts = []
+if working_list:
+    global_parts.append(f"{SKY}◐ 執行中：{', '.join(working_list)}{R}")
+if waiting_list:
+    global_parts.append(f"{PINK}● 等待確認：{', '.join(waiting_list)}{R}")
+if error_list:
+    global_parts.append(f"{PINK}● 異常：{', '.join(error_list)}{R}")
+if global_parts:
+    print("  " + f"  {MUTED}│{R}  ".join(global_parts))
 PY
 }
 
@@ -808,7 +949,7 @@ cmd_workspace() {
         --prompt='✦ AI Hub > ' \
         --header="$hint" \
         --preview="bash $(printf '%q' "$self") --live-board {1} {2}" \
-        --preview-window='bottom,30%,border-top,wrap' \
+        --preview-window='bottom,38%,border-top,wrap' \
         --expect="$expect_keys"
     )" || exit 0
 
