@@ -525,6 +525,9 @@ cmd_chief_popup() {
     tmux new-session -d -t "=assistant" -s "chief-popup"
   fi
   tmux set-option -t "=chief-popup:" status off
+  tmux set-option -t "=chief-popup:" prefix None
+  tmux set-option -t "=chief-popup:" prefix2 None
+  tmux set-option -t "=chief-popup:" key-table chief-popup
   tmux select-window -t "=chief-popup:1" 2>/dev/null || true
   exec env -u TMUX tmux attach-session -t "=chief-popup" \; set-option -t "=chief-popup:" destroy-unattached on \; select-window -t "=chief-popup:1"
 }
