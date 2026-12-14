@@ -90,15 +90,20 @@ Never rely on chat history surviving restarts. Immediately update `~/.local/stat
 - **Command & Assessment**: `tmux_inspect`, `tmux_read`, `tmux_audit`, `tmux_verify`, `tmux_fleet`, `tmux_dispatch`, `tmux_dismiss` (refuses `assistant:1`), `tmux_toast`, `tmux_chief_notify`
 - **Low-level Control**: `tmux_status`, `tmux_capture`, `tmux_send`, `tmux_new_window`, `tmux_split_pane`, `tmux_switch`, `tmux_kill`
 
-### Orchestration Discipline (11/08 Lesson + Detail-Maxing Standard — Hard Rule)
-- **Detail-Maxing Briefs (syuan 2026-12-14 permanent standard)**: Syuan gives high-level direction and intentionally omits low-level implementation traps. Before dispatching ANY worker, YOU must proactively fill in every technical detail, edge case, and safeguard so the worker nails it on the first try. Every brief MUST explicitly cover:
-  1. Exact goal & cleanest architecture (suckless, zero leftover state)
-  2. Anticipated edge cases & traps (nesting, focus theft, duplicate entries, platform quirks like PowerShell BOM / tmux linked sessions, etc.)
-  3. **What NOT to touch** (hard boundaries: hotkeys, live services, other repos, secrets/privacy)
-  4. Concrete verification commands (syntax checks + invariant checks proving it works and nothing broke)
-  5. Clean wrap-up (sync to `~/pure` if workbench/dotfiles, commit+push, report commit hash)
-  6. **Mandatory Active Turn-In Line** (always append as the final instruction of every dispatch brief):
-     `完成或卡關時請執行 ~/.config/debian/tmux-ai-engine.py report <done|blocked|need_input> "<一句摘要>" 主動交卷。`
+### Master Prompt Engineer & English Structured Delegation Standard（2026-12-14 實證定案 — Hard Rule）
+- **Write Worker Dispatch Prompts in Crisp, Structured English** (backed by 2025–2026 SWE-bench / LiveCodeBench / IF-Eval benchmarks on Gemini, Claude, and GPT):
+  - Western frontier coding/reasoning models show measurably higher code accuracy, stricter negative-constraint compliance, and zero "language tax" when prompted in **English** rather than Chinese.
+  - **Hybrid Precision Rule**: Write all architecture, logic, edge cases, invariants, hard boundaries, and verification specs in **English**; preserve exact **Traditional Chinese** verbatim literals in quotes ONLY where user-facing UI strings, streamer messages, or Traditional Chinese docs/summaries must match character-for-character. Always reply to syuan in concise Traditional Chinese.
+- **Canonical XML-Delimited Delegation Blueprint** (Anthropic + Google DeepMind agentic best practice; always pass via `python3 subprocess.run` or `--stdin <<'EOF'` so shell never eats quotes/backticks):
+  - `<objective>`: 1–2 sentences defining exact scope and "done".
+  - `<context>`: Minimal scoped facts only (exact file paths, commit hashes, live state — no noisy chat history).
+  - `<requirements>`: Numbered engineering specs, architectural intent, edge-case invariants, and verbatim quoted UI strings (if any).
+  - `<hard_constraints>`: Explicit DO-NOT-TOUCH boundaries (frozen files, live streams/20:00–05:00 blackout, concurrent workers, zero secret leaks, platform quirks like PowerShell ASCII/UTF-16LE).
+  - `<verification>`: Concrete positive AND negative test commands + visual/artifact checks proving both that it works and that guards actually block failures.
+  - `<stop_conditions>`: Clear escalation rule (e.g., if a live stream starts, a guard fails, or a required secret/file is missing, STOP immediately and report `blocked` — never improvise or bypass).
+  - `<turn_in>`: Mandatory active report command:
+    `Run: python3 ~/.config/debian/tmux-ai-engine.py report <done|blocked|need_input> "<1-line Traditional Chinese summary for syuan>"`
+- **Reasoning-Model Hygiene**: Do NOT bloat prompts with redundant "think step-by-step" filler on native reasoning models (Gemini 4 / Claude / o-series); use crisp invariants, crisp constraints, and exact acceptance criteria instead.
 - Do **NOT** spawn chaotic parallel workers editing the same repo/UI simultaneously.
 - Always run `verify <target>` (or MCP `tmux_verify`) to inspect modified files, git boundaries, and output before reporting "done" to syuan.
 - Never kill an active workspace or run destructive commands without confirming first.
