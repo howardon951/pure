@@ -11,7 +11,7 @@ Ubuntu 24.04 / 26.04 個人工具、Suckless Catppuccin Mocha AI tmux 工作台�
   - `Alt+1`–`Alt+9`：直接切換分頁。
   - 內建自動安裝 TPM 外掛：`tpm`、`tmux-resurrect`、`tmux-continuum`（每 15 分鐘自動存快照與重開機還原）。
 - `coo/`：其餘個人終端、alacritty、`.gitconfig`、NvChad 與字型設定檔。
-- `coo/windows/`：Windows 11 桌面必備工具（`install-altsnap.ps1`：免管理員安裝官方 `RamonUnch/AltSnap`，搭配無邊框 Alacritty）。
+- `coo/windows/`：Windows 11 桌面必備配置與腳本（`alacritty.toml` Catppuccin Mocha 無邊框設定、`install-altsnap.ps1` 免管理員安裝官方 `RamonUnch/AltSnap`）。
 
 ## 用法
 
