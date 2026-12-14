@@ -356,6 +356,9 @@ print("\n".join("  "+l for l in lines[-12:]))' || true
 
 cmd_workspace() {
   local mode="$1" cmd_file="$2"
+  if [[ "$mode" == "--popup" ]]; then
+    ("$HOME/.config/debian/tmux-ai-engine.py" track hub_open &>/dev/null &) || true
+  fi
   local self
   self="$(realpath "$0" 2>/dev/null || printf '%s' "$0")"
   # Disable XON/XOFF flow control so Ctrl+S works cleanly in fzf
@@ -520,6 +523,7 @@ cmd_assistant_boot() {
 }
 
 cmd_chief_popup() {
+  ("$HOME/.config/debian/tmux-ai-engine.py" track chief_popup &>/dev/null &) || true
   ensure_assistant_session
   if ! has_session "chief-popup"; then
     tmux new-session -d -t "=assistant" -s "chief-popup"
@@ -633,6 +637,7 @@ cmd_files() {
 }
 
 cmd_palette() {
+  ("$HOME/.config/debian/tmux-ai-engine.py" track palette_open &>/dev/null &) || true
   local self
   self="$(realpath "$0" 2>/dev/null || printf '%s' "$0")"
   local sync_state zoom_state

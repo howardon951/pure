@@ -42,6 +42,8 @@ Never rely on chat history surviving restarts. Immediately update `~/.local/stat
   - `~/.config/debian/tmux-ai-engine.py audit [--json]`
 - **Full local / remote fleet assessment** (concurrent < 4s: tmux audit + 6 repos + 5 local services + root disk; add `--remote` for read-only 5-host reachability + 1-line `nl` summary):
   - `~/.config/debian/tmux-ai-engine.py fleet [--remote] [--json]`
+- **Event-driven tmux usage & friction analysis** (zero-daemon TSV at `~/.local/state/tmux-ai/usage.log`, never logs keystrokes/secrets):
+  - `~/.config/debian/tmux-ai-engine.py usage [days]` (default `7` days; Top sessions/windows, entry points, <=30s flip-flop friction pairs)
 - **Inspect AI agents only (compact JSON)**: `~/.config/debian/tmux-ai-engine.py json`
 - **Dispatch a worker into a project session**:
   `~/.config/debian/tmux-ai-engine.py dispatch <session> <window_name> <dir> <agy|claude|codex|shell> "<prompt>"`

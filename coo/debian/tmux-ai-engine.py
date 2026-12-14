@@ -9,7 +9,9 @@ Features:
   - Remote actions without switching panes: send / approve / cancel / jump
 """
 
+import collections
 import concurrent.futures
+from datetime import datetime, timedelta
 import json
 import os
 import re
@@ -24,6 +26,7 @@ AI_CMDS = {"agy", "claude", "codex", "gemini", "opencode", "aider"}
 STATE_FILE = f"/tmp/tmux-ai-state-{os.getuid()}.json"
 LOG_DIR = os.path.join(os.path.expanduser("~"), ".local", "state", "tmux-ai")
 ERROR_LOG = os.path.join(LOG_DIR, "errors.log")
+USAGE_LOG = os.path.join(LOG_DIR, "usage.log")
 MAX_LOG_BYTES = 1024 * 1024  # 1 MiB auto-rotation
 
 
@@ -1169,6 +1172,195 @@ def cmd_fleet(remote=False, as_json=False):
         print(f"[NETLOG] {netlog['summary']}")
 
 
+def cmd_track(event, detail=""):
+    """Ultra-fast, silent append-only TSV usage event logger (never blocks or fails tmux)."""
+    try:
+        ev = re.sub(r"[\t\r\n]+", " ", (event or "").strip())[:40]
+        if not ev:
+            return
+        det = re.sub(r"[\t\r\n]+", " ", (detail or "").strip())[:120]
+        if ev in ("session", "window", "attach") and (det == "chief-popup" or det.startswith("chief-popup:")):
+            return
+
+        os.makedirs(LOG_DIR, mode=0o700, exist_ok=True)
+        try:
+            os.chmod(LOG_DIR, 0o700)
+        except OSError:
+            pass
+
+        if os.path.exists(USAGE_LOG) and os.path.getsize(USAGE_LOG) >= MAX_LOG_BYTES:
+            try:
+                os.replace(USAGE_LOG, USAGE_LOG + ".1")
+            except OSError:
+                pass
+
+        ts = datetime.now().astimezone().isoformat(timespec="seconds")
+        line = f"{ts}\t{ev}\t{det}\n".encode("utf-8")
+        fd = os.open(USAGE_LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            os.write(fd, line)
+        finally:
+            os.close(fd)
+    except Exception:
+        pass
+
+
+def cmd_usage(days=7, as_json=False):
+    """Analyze append-only tmux usage.log over the last N days and highlight high-friction pairs."""
+    days = max(1, min(int(days), 365))
+    now = datetime.now().astimezone()
+    cutoff = now - timedelta(days=days)
+
+    events = []
+    for path in (USAGE_LOG + ".1", USAGE_LOG):
+        if not os.path.isfile(path):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                for raw in f:
+                    parts = raw.rstrip("\r\n").split("\t")
+                    if len(parts) < 2:
+                        continue
+                    ts_s, ev = parts[0], parts[1].strip()
+                    det = parts[2].strip() if len(parts) > 2 else ""
+                    if not ev:
+                        continue
+                    try:
+                        ts = datetime.fromisoformat(ts_s)
+                        if ts.tzinfo is None:
+                            ts = ts.replace(tzinfo=now.tzinfo)
+                    except ValueError:
+                        continue
+                    if ts >= cutoff:
+                        events.append((ts, ev, det))
+        except OSError:
+            continue
+
+    if not events:
+        if as_json:
+            print(
+                json.dumps(
+                    {
+                        "days": days,
+                        "total_events": 0,
+                        "top_sessions": [],
+                        "top_windows": [],
+                        "entries": {},
+                        "friction_pairs": [],
+                    },
+                    ensure_ascii=False,
+                    indent=2,
+                )
+            )
+        else:
+            print(f"ℹ 過去 {days} 天尚無使用紀錄（{USAGE_LOG}）。")
+        return
+
+    events.sort(key=lambda x: x[0])
+
+    sess_counts = collections.Counter()
+    win_counts = collections.Counter()
+    entry_counts = collections.Counter()
+    rapid_win_pairs = collections.Counter()
+    rapid_sess_pairs = collections.Counter()
+
+    prev_win = None
+    prev_sess = None
+
+    for ts, ev, det in events:
+        entry_counts[ev] += 1
+        if ev == "window" and det:
+            win_counts[det] += 1
+            if ":" in det:
+                sess_counts[det.split(":", 1)[0]] += 1
+            if prev_win is not None:
+                p_ts, p_det = prev_win
+                if det != p_det and 0 <= (ts - p_ts).total_seconds() <= 30:
+                    rapid_win_pairs[tuple(sorted((p_det, det)))] += 1
+            prev_win = (ts, det)
+        elif ev == "session" and det:
+            sess_counts[det] += 1
+            if prev_sess is not None:
+                p_ts, p_det = prev_sess
+                if det != p_det and 0 <= (ts - p_ts).total_seconds() <= 30:
+                    rapid_sess_pairs[tuple(sorted((p_det, det)))] += 1
+            prev_sess = (ts, det)
+        elif ev == "attach" and det:
+            sess_counts[det] += 1
+
+    top_sessions = sess_counts.most_common(5)
+    top_windows = win_counts.most_common(8)
+
+    friction = []
+    for pair, cnt in rapid_win_pairs.items():
+        if cnt >= 2:
+            friction.append({"kind": "window", "a": pair[0], "b": pair[1], "count": cnt})
+    for pair, cnt in rapid_sess_pairs.items():
+        if cnt >= 2:
+            friction.append({"kind": "session", "a": pair[0], "b": pair[1], "count": cnt})
+    friction.sort(key=lambda x: (-x["count"], x["kind"], x["a"]))
+    friction = friction[:5]
+
+    if as_json:
+        print(
+            json.dumps(
+                {
+                    "days": days,
+                    "total_events": len(events),
+                    "top_sessions": [{"session": s, "count": c} for s, c in top_sessions],
+                    "top_windows": [{"window": w, "count": c} for w, c in top_windows],
+                    "entries": dict(entry_counts),
+                    "friction_pairs": friction,
+                },
+                ensure_ascii=False,
+                indent=2,
+            )
+        )
+        return
+
+    print(f"=== TMUX USAGE ANALYSIS (last {days}d · {len(events)} events) ===")
+
+    print("[TOP SESSIONS]")
+    if top_sessions:
+        for s, c in top_sessions:
+            print(f"  - {s:20s} {c}")
+    else:
+        print("  (none)")
+
+    print("[TOP WINDOWS]")
+    if top_windows:
+        for w, c in top_windows:
+            print(f"  - {w:30s} {c}")
+    else:
+        print("  (none)")
+
+    entry_labels = [
+        ("hub_open", "Alt+s Hub"),
+        ("chief_popup", "Alt+a Chief popup"),
+        ("palette_open", "Command Palette"),
+        ("session", "Session switch"),
+        ("window", "Window switch"),
+        ("attach", "Attach / Login"),
+    ]
+    print("[ENTRY POINTS]")
+    seen = set()
+    for key, lbl in entry_labels:
+        seen.add(key)
+        if entry_counts.get(key, 0) > 0:
+            print(f"  - {lbl:20s} {entry_counts[key]}")
+    for key, cnt in entry_counts.most_common():
+        if key not in seen:
+            print(f"  - {key:20s} {cnt}")
+
+    print("[HIGH-FRICTION PAIRS (<=30s flip-flop)]")
+    if friction:
+        for item in friction:
+            print(f"  ! [{item['kind']}] {item['a']} ↔ {item['b']} ({item['count']}x)")
+    else:
+        print("  ✓ None detected")
+
+
 def cmd_dismiss(target):
     """Close a finished worker tab; refuses to close Chief of Staff (assistant:1)."""
     if not target:
@@ -1226,6 +1418,17 @@ def main():
         cmd_audit(as_json="--json" in sys.argv[2:])
     elif sub == "fleet":
         cmd_fleet(remote="--remote" in sys.argv[2:], as_json="--json" in sys.argv[2:])
+    elif sub == "track" and len(sys.argv) >= 3:
+        cmd_track(sys.argv[2], " ".join(sys.argv[3:]) if len(sys.argv) > 3 else "")
+    elif sub == "usage":
+        days = 7
+        as_json = False
+        for tok in sys.argv[2:]:
+            if tok == "--json":
+                as_json = True
+            elif tok.isdigit():
+                days = int(tok)
+        cmd_usage(days=days, as_json=as_json)
     elif sub == "dismiss" and len(sys.argv) >= 3:
         cmd_dismiss(sys.argv[2])
     elif sub == "log" and len(sys.argv) >= 4:
@@ -1238,7 +1441,8 @@ def main():
     else:
         print(
             "Usage: tmux-ai-engine.py [status|jump|json|inspect [session] [--lines N] [--json]|"
-            "read <target> [lines]|audit [--json]|fleet [--remote] [--json]|mark-read|send|approve|cancel|"
+            "read <target> [lines]|audit [--json]|fleet [--remote] [--json]|track <event> [detail]|"
+            "usage [days] [--json]|mark-read|send|approve|cancel|"
             "dispatch <session> <window> <dir> <cli> [prompt]|capture <target> [lines]|dismiss <target>|"
             "log|errors|clear-errors]",
             file=sys.stderr,
