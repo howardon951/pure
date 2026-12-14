@@ -198,7 +198,7 @@ build_workspace_rows() {
   local name wins attached path gs
 
   while IFS='|' read -r name wins attached path; do
-    [[ -z "$name" ]] && continue
+    [[ -z "$name" || "$name" == "chief-popup" ]] && continue
     gs="$(git_summary "$path")"
     raw_lines+="sess	${name}	${wins}	${attached}	${current}	${gs}	${path}"$'\n'
   done < <(
@@ -450,7 +450,7 @@ cmd_workspace() {
           [[ -n "${TMUX:-}" ]] && cur_s="$(tmux display-message -p '#S' 2>/dev/null || true)"
           if [[ "$mode" == "--popup" && "$sname" == "$cur_s" ]]; then
             local alt
-            alt="$(tmux list-sessions -F '#S' | grep -vxF "$sname" | head -n 1 || true)"
+            alt="$(tmux list-sessions -F '#S' | grep -vxF "$sname" | grep -vxF "chief-popup" | head -n 1 || true)"
             [[ -n "$alt" ]] && tmux switch-client -t "=$alt"
           fi
           tmux kill-session -t "=$sname" 2>/dev/null || true
@@ -517,6 +517,16 @@ cmd_assistant_boot() {
   ensure_assistant_session
   clear
   exec tmux attach-session -t "=assistant" \; select-window -t "=assistant:1"
+}
+
+cmd_chief_popup() {
+  ensure_assistant_session
+  if ! has_session "chief-popup"; then
+    tmux new-session -d -t "=assistant" -s "chief-popup"
+  fi
+  tmux set-option -t "=chief-popup:" status off
+  tmux select-window -t "=chief-popup:1" 2>/dev/null || true
+  exec env -u TMUX tmux attach-session -t "=chief-popup" \; set-option -t "=chief-popup:" destroy-unattached on \; select-window -t "=chief-popup:1"
 }
 
 cmd_init_projects() {
@@ -1225,6 +1235,10 @@ case "${1:-}" in
     ;;
   --assistant-boot)
     cmd_assistant_boot
+    exit 0
+    ;;
+  --chief-popup)
+    cmd_chief_popup
     exit 0
     ;;
   --memory)

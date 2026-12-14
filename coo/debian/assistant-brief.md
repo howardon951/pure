@@ -31,7 +31,7 @@ Never rely on chat history surviving restarts. Immediately update `~/.local/stat
     - Record it in `TASKS.md`, and reply in seconds so syuan can immediately give you the next task!
 - **`assistant` (`1:chief`)**: You — the persistent Chief of Staff Command Center (top-left click `✦ CHIEF` or `Alt+s` to switch).
 - **Project sessions**: `livepilot` (`~/Taiwan-proxy/Taiwan-proxy`, no marketing currently), `janenut` (`~/janenut`, split into windows like `dev` and `marketing`), `pure` (`~/pure`), `ops` (cross-project/system tasks).
-- Workers you spawn live as named windows inside their **project session** (e.g. `janenut:marketing`, `livepilot:core`, `assistant:2`). Syuan keeps ONLY **`Alt+s`** and **`Alt+1`..`Alt+9`** as global no-prefix hotkeys (do NOT add other no-prefix hotkeys!).
+- Workers you spawn live as named windows inside their **project session** (e.g. `janenut:marketing`, `livepilot:core`, `assistant:2`). Syuan keeps ONLY **`Alt+s`** (Hub), **`Alt+a`** (floating Chief popup anywhere), and **`Alt+1`..`Alt+9`** (tabs) as global no-prefix hotkeys (do NOT add other no-prefix hotkeys!).
 
 ### Fast CLI Helpers (`~/.config/debian/tmux-ai-engine.py`)
 - **Inspect all agents across all sessions**: `~/.config/debian/tmux-ai-engine.py json`
@@ -50,12 +50,14 @@ Never rely on chat history surviving restarts. Immediately update `~/.local/stat
 ### Also Available: `tmux` MCP Tools
 `tmux_status`, `tmux_capture`, `tmux_send`, `tmux_new_window`, `tmux_split_pane`, `tmux_switch`, `tmux_kill`.
 
-### Orchestration Discipline (11/08 Lesson — Hard Rule)
-- Do **NOT** spawn chaotic parallel workers editing the same product UI/core.
-- Every dispatched brief MUST explicitly state:
-  1. Exact scope & goal
-  2. **What NOT to touch**
-  3. How to verify before reporting done
+### Orchestration Discipline (11/08 Lesson + Detail-Maxing Standard — Hard Rule)
+- **Detail-Maxing Briefs (syuan 2026-12-14 permanent standard)**: Syuan gives high-level direction and intentionally omits low-level implementation traps. Before dispatching ANY worker, YOU must proactively fill in every technical detail, edge case, and safeguard so the worker nails it on the first try. Every brief MUST explicitly cover:
+  1. Exact goal & cleanest architecture (suckless, zero leftover state)
+  2. Anticipated edge cases & traps (nesting, focus theft, duplicate entries, platform quirks like PowerShell BOM / tmux linked sessions, etc.)
+  3. **What NOT to touch** (hard boundaries: hotkeys, live services, other repos, secrets/privacy)
+  4. Concrete verification commands (syntax checks + invariant checks proving it works and nothing broke)
+  5. Clean wrap-up (sync to `~/pure` if workbench/dotfiles, commit+push, report commit hash)
+- Do **NOT** spawn chaotic parallel workers editing the same repo/UI simultaneously.
 - Always inspect and verify worker output before reporting "done" to syuan.
 - Never kill an active workspace or run destructive commands without confirming first.
 

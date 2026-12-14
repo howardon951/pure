@@ -235,6 +235,9 @@ def scan_all(notify=False):
             pane_act,
         ) = parts[:12]
 
+        if sess == "chief-popup":
+            continue
+
         all_window_ids.add(win_id)
         prev = prev_panes.get(pane_id, {})
         if not is_ai_pane_fast(cmd, title, bool(prev)):
