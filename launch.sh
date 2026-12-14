@@ -1,8 +1,8 @@
 #!/usr/bin/env bash
 # Ubuntu 一鍵環境建置與系統優化（由原本 Arch 版更新為 Ubuntu 24.04/26.04 通用）
 # 用法：
-#   ./launch.sh                             安裝個人 CLI／開發工具 + SSD/I/O/CPU 系統優化 + Windows XP tmux 工作台（不動現有錄影服務）
-#   ./launch.sh --dotfiles                  只同步 dotfiles、Windows XP tmux 工作台與 TPM 外掛（免 sudo）
+#   ./launch.sh                             安裝個人 CLI／開發工具 + SSD/I/O/CPU 系統優化 + Catppuccin AI tmux 工作台（不動現有錄影服務）
+#   ./launch.sh --dotfiles                  只同步 dotfiles、Catppuccin AI tmux 工作台與 TPM 外掛（免 sudo）
 #   ./launch.sh --desktop                   額外安裝桌面工具（alacritty、fcitx5、字型、NvChad）
 #   ./launch.sh --recorder [--bundle FILE]  同時建置／還原錄影主機服務（gs3、gs3-web、netlogd、invariants）
 #   ./launch.sh --pack [OUT.tar.gz]         打包目前這台的機密與本機狀態（供換機 --bundle 還原，並同步備份 Chief 永久記憶）
@@ -86,23 +86,22 @@ install_tmux_plugin() {
 }
 
 install_dotfiles_and_tmux() {
-  echo "[pure] 同步基礎 dotfiles 與 Windows XP tmux 工作台..."
+  echo "[pure] 同步基礎 dotfiles 與 Catppuccin AI tmux 工作台..."
   mkdir -p "$HOME/.local/bin" "$HOME/.config/debian"
   [ -x /usr/bin/fdfind ] && ln -sf /usr/bin/fdfind "$HOME/.local/bin/fd"
   [ -x /usr/bin/batcat ] && ln -sf /usr/bin/batcat "$HOME/.local/bin/bat"
 
   if [ -d "$PURE_DIR/coo/debian" ]; then
     local f
-    for f in tmux.conf bashrc dialogrc assistant-brief.md; do
+    for f in tmux.conf bashrc assistant-brief.md; do
       [ -f "$PURE_DIR/coo/debian/$f" ] && install_dotfile "$PURE_DIR/coo/debian/$f" "$HOME/.config/debian/$f" 644
     done
-    for f in tmux-hub tmux-ai-engine.py tmux-mcp.py tmux-session-picker tmux-help tmux-status-git tmux-copy-url; do
+    for f in tmux-hub tmux-ai-engine.py tmux-mcp.py; do
       [ -f "$PURE_DIR/coo/debian/$f" ] && install_dotfile "$PURE_DIR/coo/debian/$f" "$HOME/.config/debian/$f" 755
     done
   fi
   mkdir -p -m 700 "$HOME/.local/state/assistant" "$HOME/.local/state/tmux-ai"
 
-  [ -f "$PURE_DIR/coo/bin/tmux-net-speed" ] && install_dotfile "$PURE_DIR/coo/bin/tmux-net-speed" "$HOME/.local/bin/tmux-net-speed" 755
   [ -f "$PURE_DIR/coo/bin/chief-watch" ] && install_dotfile "$PURE_DIR/coo/bin/chief-watch" "$HOME/.local/bin/chief-watch" 755
   [ -f "$PURE_DIR/coo/.tmux.conf" ] && install_dotfile "$PURE_DIR/coo/.tmux.conf" "$HOME/.tmux.conf" 644
   [ -f "$PURE_DIR/coo/.gitconfig" ] && [ ! -e "$HOME/.gitconfig" ] && install_dotfile "$PURE_DIR/coo/.gitconfig" "$HOME/.gitconfig" 644
@@ -116,8 +115,6 @@ install_dotfiles_and_tmux() {
   install_tmux_plugin tpm "https://github.com/tmux-plugins/tpm.git"
   install_tmux_plugin tmux-resurrect "https://github.com/tmux-plugins/tmux-resurrect.git"
   install_tmux_plugin tmux-continuum "https://github.com/tmux-plugins/tmux-continuum.git"
-  install_tmux_plugin extrakto "https://github.com/laktak/extrakto.git"
-  install_tmux_plugin tmux-fzf-url "https://github.com/wfxr/tmux-fzf-url.git"
 
   if command -v tmux >/dev/null 2>&1 && tmux info >/dev/null 2>&1; then
     tmux source-file "$HOME/.tmux.conf" >/dev/null 2>&1 || true
@@ -130,7 +127,7 @@ install_dotfiles_and_tmux() {
 
 if [ "$DOTFILES_ONLY" -eq 1 ]; then
   install_dotfiles_and_tmux
-  echo "[pure] 完成（dotfiles + Windows XP tmux 工作台）！"
+  echo "[pure] 完成（dotfiles + Catppuccin AI tmux 工作台）！"
   exit 0
 fi
 

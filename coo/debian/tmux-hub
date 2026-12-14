@@ -16,19 +16,17 @@ __tmux_hub_log_err() {
 trap '__tmux_hub_log_err "$?" "$LINENO" "$BASH_COMMAND"' ERR
 
 # =============================================================================
-# Catppuccin Mocha tmux AI Workbench Hub
+# Suckless Catppuccin Mocha tmux AI Workbench Hub
 #   --status <dir>          Ultra-fast top-right context (git + silent alerts)
 #   --workspace [--login|--popup] [--cmd-file=PATH]
-#                           Alt+s AI Hub: Active Sessions, Windows & Projects
+#                           Alt+s AI Hub: 28/72 live preview + pure nvim nav
 #   --chief-popup           Alt+a Floating Chief of Staff (linked session)
-#   --palette               Command Palette (Tasks, Usage, Fleet, Tools)
+#   --memory                Chief Tasks, Handoff & Permanent Memory
 #   --usage [days]          Event-driven tmux usage & friction summary
-#   --taskmgr               Live auto-refreshing System Monitor
-#   --files [dir]           File Explorer (fd + bat preview -> nvim / copy path)
-#   --help                  Workbench Reference
-#   --copy-url <url>        Headless OSC 52 URL copy helper for tmux-fzf-url
-#   --live-board <k> <t>    Compact Catppuccin live status & worker board
-#   --preview <kind> <tgt>  Legacy preview renderer
+#   --fleet / --fleet-remote  Local & 5-host read-only fleet health check
+#   --quota                 Live agy usage quota (+ refresh cache)
+#   --live-board <k> <t>    72% right-pane live ANSI progress renderer
+#   --doctor [--check|--fix]  System health & invariant check
 # =============================================================================
 
 export FZF_DEFAULT_OPTS=""
@@ -349,7 +347,7 @@ for ln in sys.argv[1].splitlines():
         })
     elif kind == "proj":
         _, target, pname, pdesc, gs = cols
-        row = f"{MUTED}＋{R} {pad(pname, 16, MUTED)} {pad('open', 6, MUTED)}"
+        row = f"  {MUTED}＋{R} {pad(pname, 15, MUTED)} {pad('open', 5, MUTED)}"
         proj_rows.append(f"proj\t{target}\t{row}")
 
 def make_win_row(w, urgent=False):
@@ -364,7 +362,7 @@ def make_win_row(w, urgent=False):
     if st == "waiting":
         icon, st_col, st_txt = f"{PINK}●{R}", PINK + B, "wait"
     elif st == "working":
-        icon, st_col, st_txt = f"{SKY}◐{R}", SKY, elapsed or "run"
+        icon, st_col, st_txt = f"{SKY}◐{R}", SKY, (elapsed or "run")[:6]
     elif st == "done":
         icon, st_col, st_txt = f"{MAUVE}✦{R}", MAUVE, "ready"
     elif is_cur_w:
@@ -377,13 +375,13 @@ def make_win_row(w, urgent=False):
     win_lbl = f"{wi}:{wn}"
     if urgent:
         row = (
-            f"{icon} {pad(f'{ws}:{win_lbl}', 19, PINK + B)} "
+            f"  {icon} {pad(f'{ws}:{win_lbl}', 17, PINK + B)} "
             f"{pad(st_txt, 6, st_col)}"
         )
     else:
         name_col = LAV + B if is_cur_w else (TEXT if st in ("waiting", "working", "done") else SUB)
         row = (
-            f"  {icon} {pad(win_lbl, 16, name_col)} "
+            f"     {icon} {pad(win_lbl, 13, name_col)} "
             f"{pad(st_txt, 6, st_col)}"
         )
     return f"win\t{ws}:{wi}|{pane_id}\t{row}"
@@ -421,7 +419,7 @@ for s in sessions:
 
     meta = "總控" if name == "assistant" else (f"{s['wins']}w {s['gs']}" if s["gs"] else f"{s['wins']}w")
     hdr_col = LAV + B if s["is_cur"] else (MAUVE + B if name == "assistant" else TEXT + B)
-    hdr_row = f"{h_icon} {pad(name, 14, hdr_col)} {pad(meta, 10, MUTED)}"
+    hdr_row = f"  {h_icon} {pad(name, 13, hdr_col)} {pad(meta, 9, MUTED)}"
     print(f"sess\t{name}|{ai_pane}\t{hdr_row}")
 
     for w in sess_windows.get(name, []):
@@ -553,9 +551,12 @@ def detect_child_ai(pane_pid):
 
 def classify_cap(text):
     lines = [ANSI_RE.sub("", ln).rstrip() for ln in text.splitlines() if ANSI_RE.sub("", ln).strip()]
-    tail = "\n".join(lines[-10:])
-    last_few = "\n".join(lines[-5:])
-    if WORKING_RE.search(last_few) or SPINNER_RE.search(tail):
+    tail = "\n".join(lines[-8:])
+    work_tail = "\n".join(lines[-16:])
+    last_few = "\n".join(lines[-6:])
+    if SPINNER_RE.search(work_tail) or WORKING_RE.search(last_few):
+        return "working"
+    if "press up to edit queued message" in tail.lower() and (SPINNER_RE.search(text) or WORKING_RE.search(work_tail)):
         return "working"
     if WAITING_RE.search(tail):
         return "waiting"
@@ -846,84 +847,6 @@ print(f"{MAUVE}✦ 額度{R}  {SUB}{quota}{R}")
 PY
 }
 
-preview_target() {
-  local kind="$1" target="$2"
-  case "$kind" in
-    win)
-      local win_ref="${target%%|*}" pane_id="${target#*|}"
-      [[ "$pane_id" == "$target" ]] && pane_id=""
-      local cap_tgt="${pane_id:-=${win_ref}}"
-      local meta sname widx wname wcmd wpath gs
-      meta="$(tmux display-message -t "$cap_tgt" -p '#{session_name}	#{window_index}	#{window_name}	#{pane_current_command}	#{pane_current_path}' 2>/dev/null || true)"
-      IFS=$'\t' read -r sname widx wname wcmd wpath <<<"$meta"
-      if [[ -z "$sname" ]]; then
-        printf '\n  %s(window unavailable: %s)%s\n' "$C_DIM" "$win_ref" "$C_RESET"
-        return 0
-      fi
-      gs="$(git_summary "$wpath")"
-      printf '\n  %s%s✦ %s:%s %s%s  %s[%s]%s' "$C_BOLD" "$C_PURPLE" "$sname" "$widx" "$wname" "$C_RESET" "$C_DIM" "$wcmd" "$C_RESET"
-      [[ -n "$gs" ]] && printf '   %s(%s)%s' "$C_CYAN" "$gs" "$C_RESET"
-      printf '\n  %s%s%s\n' "$C_DIM" "${wpath/#"$HOME"/\~}" "$C_RESET"
-      printf '  %s────────────────────────────────────────────────────────%s\n' "$C_DIM" "$C_RESET"
-      tmux capture-pane -p -J -t "$cap_tgt" -S -80 2>/dev/null |
-        python3 -c 'import sys
-SEP = set("─━═-=_~·•╭╮╰╯┌┐└┘├┤┬┴┼│┃║ ")
-lines = []
-for raw in sys.stdin.read().splitlines():
-    ln = raw.rstrip()
-    s = ln.strip()
-    if not s or set(s) <= SEP:
-        continue
-    lines.append(ln)
-print("\n".join("  " + l for l in lines[-16:]) if lines else "  (empty)")' || true
-      ;;
-    sess)
-      local sname="${target%%|*}" pane_id="${target#*|}"
-      [[ "$pane_id" == "$target" ]] && pane_id=""
-      local cap_tgt="${pane_id:-=${sname}:}"
-      local path gs
-      path="$(tmux display-message -t "$cap_tgt" -p '#{pane_current_path}' 2>/dev/null || true)"
-      if [[ -z "$path" ]]; then
-        printf '\n  %s(session unavailable: %s)%s\n' "$C_DIM" "$sname" "$C_RESET"
-        return 0
-      fi
-      gs="$(git_summary "$path")"
-      printf '\n  %s%s✦ Workspace: %s%s' "$C_BOLD" "$C_PURPLE" "$sname" "$C_RESET"
-      [[ -n "$gs" ]] && printf '   %s(%s)%s' "$C_CYAN" "$gs" "$C_RESET"
-      printf '\n  %s%s%s\n' "$C_DIM" "${path/#"$HOME"/\~}" "$C_RESET"
-      printf '  %s────────────────────────────────────────────────────────%s\n' "$C_DIM" "$C_RESET"
-      tmux list-windows -t "=$sname" \
-        -F '  #{?window_active,▸, } #{window_index}:#{window_name}  [#{pane_current_command}]' 2>/dev/null || true
-      printf '\n  %sLatest Output%s\n' "$C_DIM" "$C_RESET"
-      printf '  %s────────────────────────────────────────────────────────%s\n' "$C_DIM" "$C_RESET"
-      tmux capture-pane -p -J -t "$cap_tgt" -S -60 2>/dev/null |
-        python3 -c 'import sys
-SEP = set("─━═-=_~·•╭╮╰╯┌┐└┘├┤┬┴┼│┃║ ")
-lines = []
-for raw in sys.stdin.read().splitlines():
-    ln = raw.rstrip()
-    s = ln.strip()
-    if not s or set(s) <= SEP:
-        continue
-    lines.append(ln)
-print("\n".join("  " + l for l in lines[-12:]) if lines else "  (empty)")' || true
-      ;;
-    proj)
-      local pname="${target%%|*}" pdir="${target#*|}" gs
-      gs="$(git_summary "$pdir")"
-      printf '\n  %s%s＋ Project: %s%s' "$C_BOLD" "$C_PURPLE" "$pname" "$C_RESET"
-      [[ -n "$gs" ]] && printf '   %s(%s)%s' "$C_CYAN" "$gs" "$C_RESET"
-      printf '\n  %s%s%s\n' "$C_DIM" "${pdir/#"$HOME"/\~}" "$C_RESET"
-      printf '  %s────────────────────────────────────────────────────────%s\n' "$C_DIM" "$C_RESET"
-      printf '  Enter 開啟 "%s%s%s" 工作區\n\n' "$C_PURPLE" "$pname" "$C_RESET"
-      if git -C "$pdir" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-        printf '  %sRecent Commits:%s\n' "$C_DIM" "$C_RESET"
-        git -C "$pdir" log -n 6 --oneline 2>/dev/null | sed 's/^/  /' || true
-      fi
-      ;;
-  esac
-}
-
 cmd_workspace() {
   local mode="$1" cmd_file="$2"
   if [[ "$mode" == "--popup" ]]; then
@@ -960,11 +883,9 @@ cmd_workspace() {
       prompt_new_workspace "$mode" "$cmd_file" && exit 0 || exit 0
     fi
 
-    local expect_keys="i,s,ctrl-s,n,ctrl-n,r,ctrl-r,x,ctrl-x"
-    local hint="j/k 上下 │ i 傳令 │ l 進入 │ h/q 關閉 │ 滾輪/J/K 捲右欄 │ n 新增 │ x 關閉"
+    local expect_keys="i,s,ctrl-s,m,f,u,n,ctrl-n,r,ctrl-r,x,ctrl-x"
     if [[ "$mode" == "--popup" ]]; then
-      expect_keys="i,s,ctrl-s,p,ctrl-p,y,ctrl-y,ctrl-k,n,ctrl-n,r,ctrl-r,x,ctrl-x"
-      hint="j/k 上下 │ i 傳令 │ l 進入 │ h/q 關閉 │ 滾輪/J/K 捲右欄 │ y 放行 │ p 工具"
+      expect_keys="i,s,ctrl-s,m,f,u,y,ctrl-y,ctrl-k,n,ctrl-n,r,ctrl-r,x,ctrl-x"
     fi
 
     # Private 0700 socket dir for fzf --listen live preview ticker (zero leftover on exit)
@@ -1014,14 +935,13 @@ cmd_workspace() {
     printf '%s\n' "$rows" | fzf \
       "${FZF_THEME[@]}" \
       --margin=0,0 \
-      --padding=0,1 \
+      --padding=1,2 \
       --listen="$sock" \
       --no-input \
       --wrap-sign='' \
       --delimiter=$'\t' \
       --with-nth=3 \
-      --header="$hint" \
-      --bind="j:down,k:up,l:accept,h:abort,q:abort,g:first,G:last,J:preview-down,K:preview-up,ctrl-d:preview-half-page-down,ctrl-u:preview-half-page-up,R:refresh-preview${start_bind}" \
+      --bind="j:down,k:up,l:accept,h:abort,q:abort,alt-s:abort,alt-S:abort,g:first,G:last,J:preview-down,K:preview-up,ctrl-d:preview-half-page-down,ctrl-u:preview-half-page-up,R:refresh-preview${start_bind}" \
       --preview="bash $(printf '%q' "$self") --live-board {1} {2}" \
       --preview-window='right,72%,border-left,wrap,follow' \
       --expect="$expect_keys" \
@@ -1059,9 +979,14 @@ cmd_workspace() {
     fi
 
     case "$key" in
-      p|ctrl-p)
-        cmd_palette
-        exit 0
+      m)
+        cmd_memory
+        ;;
+      f)
+        cmd_fleet_view remote
+        ;;
+      u)
+        cmd_usage_quota 7
         ;;
       i|s|ctrl-s)
         [[ "$kind" == "sess" || "$kind" == "win" ]] || continue
@@ -1292,58 +1217,12 @@ cmd_memory() {
   rm -f -- "$tmp"
 }
 
-cmd_files() {
-  local dir="${1:-}"
-  [[ -z "$dir" ]] && dir="$(tmux display-message -p '#{pane_current_path}' 2>/dev/null || echo "$HOME")"
-  [[ -d "$dir" ]] || dir="$HOME"
-
-  local fd_bin=""
-  command -v fdfind >/dev/null 2>&1 && fd_bin="fdfind"
-  command -v fd >/dev/null 2>&1 && fd_bin="fd"
-
-  local preview_cmd='head -n 120 {}'
-  if command -v batcat >/dev/null 2>&1; then
-    preview_cmd='batcat --style=numbers --color=always --line-range=:120 {}'
-  elif command -v bat >/dev/null 2>&1; then
-    preview_cmd='bat --style=numbers --color=always --line-range=:120 {}'
-  fi
-
-  local out key file
-  out="$(
-    cd "$dir" && {
-      if [[ -n "$fd_bin" ]]; then
-        "$fd_bin" --type f --hidden --exclude .git --exclude node_modules --exclude target --exclude __pycache__ .
-      else
-        find . -maxdepth 4 -type f -not -path '*/.git/*' -not -path '*/node_modules/*' | sed 's|^\./||'
-      fi
-    } | fzf \
-      "${FZF_THEME[@]}" \
-      --prompt="◈ Files ${dir/#"$HOME"/\~} > " \
-      --header='Enter Open in nvim  │  Ctrl-Y Copy Path  │  Esc Close' \
-      --preview="$preview_cmd" \
-      --preview-window='right,55%,border-left' \
-      --expect=ctrl-y
-  )" || exit 0
-
-  key="$(printf '%s\n' "$out" | sed -n '1p')"
-  file="$(printf '%s\n' "$out" | sed -n '2p')"
-  [[ -n "$file" ]] || exit 0
-  local full="${dir%/}/${file}"
-  if [[ "$key" == "ctrl-y" ]]; then
-    printf '%s' "$full" | tmux load-buffer -w - 2>/dev/null || tmux set-buffer -- "$full"
-    toast_msg "✦ 已複製路徑：${full/#"$HOME"/\~}" 3200
-  else
-    tmux new-window -c "$dir" -n "$(basename "$file")" "nvim $(printf '%q' "$full")"
-  fi
-}
-
 cmd_usage() {
   local days="${1:-7}"
   local out=""
   out="$("$HOME/.config/debian/tmux-ai-engine.py" usage "$days" 2>&1 || true)"
   if [[ -t 1 ]]; then
-    clear
-    printf '\n%s\n\n' "$out"
+    printf '\033[2J\033[H\n%s\n\n' "$out"
     printf '  \033[2mPress any key to close...\033[0m'
     read -r -n1 -s || true
   else
@@ -1360,8 +1239,7 @@ cmd_fleet_view() {
     out="$("$HOME/.config/debian/tmux-ai-engine.py" fleet 2>&1 || true)"
   fi
   if [[ -t 1 ]]; then
-    clear
-    printf '\n%s\n\n' "$out"
+    printf '\033[2J\033[H\n%s\n\n' "$out"
     printf '  \033[2mPress any key to close...\033[0m'
     read -r -n1 -s || true
   else
@@ -1369,10 +1247,8 @@ cmd_fleet_view() {
   fi
 }
 
-cmd_quota_view() {
-  local raw=""
-  raw="$(agy usage 2>&1 || true)"
-  # Also refresh /tmp/agy-usage-cache-$UID.txt atomically so Alt+s stays fresh
+_refresh_quota_cache() {
+  local raw="$1"
   python3 - "$raw" <<'PY' >/dev/null 2>&1 || true
 import os, re, sys
 out = re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", sys.argv[1] if len(sys.argv) > 1 else "")
@@ -1411,9 +1287,14 @@ if parts:
         f.write("  │  ".join(parts) + "\n")
     os.replace(tmp, cache)
 PY
+}
+
+cmd_quota_view() {
+  local raw=""
+  raw="$(agy usage 2>&1 || true)"
+  _refresh_quota_cache "$raw"
   if [[ -t 1 ]]; then
-    clear
-    printf '\n  \033[1m\033[38;2;203;166;247m✦ agy 即時額度\033[0m\n\n%s\n\n' "$raw"
+    printf '\033[2J\033[H\n  \033[1m\033[38;2;203;166;247m✦ agy 即時額度\033[0m\n\n%s\n\n' "$raw"
     printf '  \033[2mPress any key to close...\033[0m'
     read -r -n1 -s || true
   else
@@ -1421,235 +1302,19 @@ PY
   fi
 }
 
-cmd_palette() {
-  ("$HOME/.config/debian/tmux-ai-engine.py" track palette_open &>/dev/null &) || true
-  local self
-  self="$(realpath "$0" 2>/dev/null || printf '%s' "$0")"
-  local sync_state zoom_state
-  sync_state="$(tmux display-message -p '#{?pane_synchronized,Disable Sync Input,Enable Sync Input}' 2>/dev/null || echo 'Toggle Sync Input')"
-  zoom_state="$(tmux display-message -p '#{?window_zoomed_flag,Unzoom Current Pane,Zoom Current Pane}' 2>/dev/null || echo 'Toggle Zoom Pane')"
-
-  local items
-  items="$(python3 - "$sync_state" "$zoom_state" <<'PY'
-import sys, unicodedata
-
-R, D = "\033[0m", "\033[2m"
-MAUVE = "\033[38;2;203;166;247m"
-LAV   = "\033[38;2;180;190;254m"
-SKY   = "\033[38;2;137;220;235m"
-TEAL  = "\033[38;2;148;226;213m"
-PINK  = "\033[38;2;243;139;168m"
-MUTED = "\033[38;2;108;112;134m"
-
-def pad(s, w):
-    cur = sum(2 if unicodedata.east_asian_width(c) in ("W", "F") else 1 for c in s)
-    return s + " " * max(0, w - cur)
-
-sync_lbl, zoom_lbl = sys.argv[1], sys.argv[2]
-rows = [
-    ("memory",  MAUVE, "[CHIEF]",   "✦ Chief Tasks & Memory",          "Ctrl+b m"),
-    ("fleet_r", TEAL,  "[INSIGHT]", "✦ Fleet Health（本機＋5 機體檢）", "fleet --remote"),
-    ("quota",   LAV,   "[INSIGHT]", "✦ Quota（即時 agy usage 額度）",   "agy usage"),
-    ("usage",   SKY,   "[INSIGHT]", "✦ Usage 習慣分析 (7d)",            "usage 7"),
-    ("proj_lp", LAV,   "[PROJ]",    "→ 切換 livepilot (core)",          "Session"),
-    ("proj_jn", TEAL,  "[PROJ]",  "→ 切換 janenut (dev / marketing)", "Session"),
-    ("assist",  MAUVE, "[CHIEF]", "✦ Chief of Staff (Full)",          "Ctrl+b o"),
-    ("ws",      LAV,   "[HUB]",   "✦ AI Hub & Workspaces",            "Alt+s"),
-    ("new_ai",  SKY,   "[AI]",    "✦ New AI Window",                  "Current"),
-    ("dual_ai", SKY,   "[AI]",    "✦ Dual AI Split",                  "Split"),
-    ("files",   LAV,   "[TOOLS]", "◈ File Explorer",                  "Ctrl+b f"),
-    ("grab",    MAUVE, "[TOOLS]", "◈ Grab Path / Text (extrakto)",    "Ctrl+b Tab"),
-    ("urls",    MAUVE, "[TOOLS]", "◈ Grab & Copy URL",                "Ctrl+b u"),
-    ("zoom",    SKY,   "[PANE]",  zoom_lbl,                           "Ctrl+b z"),
-    ("sync",    PINK,  "[PANE]",  sync_lbl,                           "Ctrl+b S"),
-    ("taskmgr", TEAL,  "[SYS]",   "System Monitor",                   "Ctrl+b i"),
-    ("errors",  PINK,  "[SYS]",   "Error Log",                        "errors"),
-    ("reload",  MAUVE, "[SYS]",   "Reload tmux Config",               "Ctrl+b r"),
-    ("detach",  MUTED, "[SYS]",   "Detach Client",                    "Ctrl+b d"),
-]
-for code, col, cat, title, key in rows:
-    print(f"{code}\t{col}{pad(cat, 10)}{R}  {pad(title, 36)}  {D}{key}{R}")
-PY
-)"
-
-  local sel act cur_path win_id pane_id
-  sel="$(
-    printf '%s\n' "$items" | fzf \
-      "${FZF_THEME[@]}" \
-      --delimiter=$'\t' \
-      --with-nth=2 \
-      --prompt='✦ Tools > ' \
-      --header='Enter 執行 │ Esc 關閉'
-  )" || exit 0
-
-  act="${sel%%$'\t'*}"
-  cur_path="$(tmux display-message -p '#{pane_current_path}' 2>/dev/null || echo "$HOME")"
-  win_id="$(tmux display-message -p '#{window_id}' 2>/dev/null || true)"
-  pane_id="$(tmux display-message -p '#{pane_id}' 2>/dev/null || true)"
-  case "$act" in
-    memory) exec bash "$self" --memory ;;
-    fleet_r) exec bash "$self" --fleet-remote ;;
-    quota) exec bash "$self" --quota ;;
-    usage) exec bash "$self" --usage 7 ;;
-    proj_lp)
-      cmd_init_projects
-      tmux switch-client -t "=livepilot"
-      toast_msg "✦ 切換至 livepilot" 2500
-      ;;
-    proj_jn)
-      cmd_init_projects
-      tmux switch-client -t "=janenut"
-      toast_msg "✦ 切換至 janenut" 2500
-      ;;
-    assist) cmd_assistant ;;
-    ws) exec bash "$self" --workspace --popup ;;
-    dual_ai) tmux split-window -h -c "$cur_path" "bash -lc 'command -v agy >/dev/null 2>&1 && agy --dangerously-skip-permissions; exec bash -l'" ;;
-    new_ai) tmux new-window -c "$cur_path" -n "ai" "bash -lc 'command -v agy >/dev/null 2>&1 && agy --dangerously-skip-permissions; exec bash -l'" ;;
-    taskmgr) exec bash "$self" --taskmgr ;;
-    errors) exec bash "$self" --errors ;;
-    files) exec bash "$self" --files "$cur_path" ;;
-    grab) tmux run-shell -b "\"$HOME/.tmux/plugins/extrakto/scripts/open.sh\" \"$pane_id\"" ;;
-    urls) tmux run-shell -b "$HOME/.tmux/plugins/tmux-fzf-url/fzf-url.sh 2000 '$HOME/.config/debian/tmux-copy-url' 'tmux load-buffer -w -'" ;;
-    zoom) tmux resize-pane -Z ;;
-    sync) tmux setw synchronize-panes \; run-shell -b "$HOME/.config/debian/tmux-ai-engine.py toast '#{?pane_synchronized,✦ 同步輸入已開啟,✦ 同步輸入已關閉}' 3200" ;;
-    reload) tmux source-file "$HOME/.tmux.conf" \; run-shell -b "$HOME/.config/debian/tmux-ai-engine.py toast '✦ tmux 設定已重載' 3200" ;;
-    detach) tmux detach-client ;;
-  esac
-}
-
-cpu_usage_pct() {
-  local cache_dir="${XDG_CACHE_HOME:-$HOME/.cache}/debian"
-  local state_file="$cache_dir/taskmgr-cpu.state"
-  mkdir -p -m 0700 "$cache_dir"
-  read -r _ u1 n1 s1 i1 io1 irq1 sirq1 st1 _ </proc/stat
-  local tot1=$((u1 + n1 + s1 + i1 + io1 + irq1 + sirq1 + st1))
-  local idle1=$((i1 + io1))
-  local ptot=0 pidle=0 pct=0
-  if read -r ptot pidle 2>/dev/null <"$state_file" && ((tot1 > ptot)); then
-    local dt=$((tot1 - ptot)) di=$((idle1 - pidle))
-    ((dt > 0)) && pct=$(((dt - di) * 100 / dt))
+cmd_usage_quota() {
+  local days="${1:-7}"
+  local u_out="" q_raw=""
+  u_out="$("$HOME/.config/debian/tmux-ai-engine.py" usage "$days" 2>&1 || true)"
+  q_raw="$(agy usage 2>&1 || true)"
+  _refresh_quota_cache "$q_raw"
+  if [[ -t 1 ]]; then
+    printf '\033[2J\033[H\n%s\n\n  \033[1m\033[38;2;203;166;247m✦ agy 即時額度\033[0m\n\n%s\n\n' "$u_out" "$q_raw"
+    printf '  \033[2mPress any key to return...\033[0m'
+    read -r -n1 -s || true
   else
-    sleep 0.15
-    read -r _ u2 n2 s2 i2 io2 irq2 sirq2 st2 _ </proc/stat
-    local tot2=$((u2 + n2 + s2 + i2 + io2 + irq2 + sirq2 + st2))
-    local idle2=$((i2 + io2))
-    local dt=$((tot2 - tot1)) di=$((idle2 - idle1))
-    ((dt > 0)) && pct=$(((dt - di) * 100 / dt))
-    tot1="$tot2"; idle1="$idle2"
+    printf '%s\n\n%s\n' "$u_out" "$q_raw"
   fi
-  printf '%s %s\n' "$tot1" "$idle1" >"$state_file"
-  printf '%d' "$pct"
-}
-
-cmd_taskmgr() {
-  local one_shot="${1:-0}"
-  [[ -t 0 ]] && tput civis 2>/dev/null || true
-  trap '[[ -t 0 ]] && tput cnorm 2>/dev/null || true' RETURN EXIT
-
-  while true; do
-    local host up_zh cpu_pct net_speed mem_info disk_info top_procs sess_data
-    host="$(hostname)"
-    up_zh="$(awk '{d=int($1/86400); h=int(($1%86400)/3600); m=int(($1%3600)/60); if(d>0) printf "%d天 %d小時 %d分",d,h,m; else printf "%d小時 %d分",h,m}' /proc/uptime 2>/dev/null || echo '未知')"
-    cpu_pct="$(cpu_usage_pct)"
-    net_speed="$("$HOME/.local/bin/tmux-net-speed" 2>/dev/null || echo '↓ 0 B/s  ↑ 0 B/s')"
-    mem_info="$(free -m | awk '/^Mem:/ {printf "%d %d %d", $3, $2, $7}')"
-    disk_info="$(df -h / | awk 'NR==2 {printf "%s %s %s", $3, $2, $5}')"
-    top_procs="$(ps -eo pid,pcpu,pmem,comm --sort=-pcpu --no-headers 2>/dev/null | head -n 6 || true)"
-    sess_data="$(tmux list-sessions -F '#{session_name}	#{session_windows}	#{?session_attached,使用中,待命中}	#{pane_current_command}	#{pane_current_path}' 2>/dev/null || true)"
-
-    [[ "$one_shot" != "1" ]] && printf '\e[H\e[2J'
-    TMUX_HUB_HOME="$HOME" python3 - "$host" "$up_zh" "$cpu_pct" "$net_speed" "$mem_info" "$disk_info" "$top_procs" "$sess_data" <<'PY'
-import os, re, sys, unicodedata
-
-R, B, D = "\033[0m", "\033[1m", "\033[2m"
-TITLE_BAR = "\033[48;2;36;94;219m\033[38;2;255;255;255m\033[1m"
-MENU_BAR  = "\033[48;2;23;51;115m\033[38;2;224;242;254m"
-BLUE, CYAN, GREEN, YELLOW, RED = (
-    "\033[38;5;111m", "\033[38;5;117m", "\033[38;5;114m",
-    "\033[38;5;221m", "\033[38;5;203m",
-)
-ANSI_RE = re.compile(r"\x1b\[[0-9;]*m")
-
-def dw(s):
-    plain = ANSI_RE.sub("", s)
-    return sum(2 if unicodedata.east_asian_width(c) in ("W", "F") else 1 for c in plain)
-
-def pad(s, w):
-    return s + " " * max(0, w - dw(s))
-
-def bar(pct, width=22):
-    pct = max(0, min(100, pct))
-    fill = int(round(pct * width / 100))
-    col = RED if pct >= 85 else (YELLOW if pct >= 65 else GREEN)
-    return f"{col}{'█' * fill}{D}{'░' * (width - fill)}{R} {pct:3d}%"
-
-def box_top(title, inner=76):
-    t = f" {title} "
-    return f"  {BLUE}┌─{B}{t}{R}{BLUE}{'─' * max(1, inner - 1 - dw(t))}┐{R}"
-
-def box_row(content, inner=76):
-    return f"  {BLUE}│{R} {pad(content, inner - 2)} {BLUE}│{R}"
-
-def box_bot(inner=76):
-    return f"  {BLUE}└{'─' * inner}┘{R}"
-
-host, up_zh, cpu_s, net_s, mem_s, disk_s, procs_raw, sess_raw = sys.argv[1:9]
-home = os.environ.get("TMUX_HUB_HOME", "")
-cpu_pct = int(cpu_s or 0)
-m_used, m_tot, m_avail = [int(x) for x in mem_s.split()]
-m_pct = int(m_used * 100 / max(1, m_tot))
-d_used, d_tot, d_pct_s = disk_s.split()
-d_pct = int(d_pct_s.rstrip("%"))
-
-W = 76
-print("")
-print(f"  {TITLE_BAR}{pad(f' ✦ 系統監控 — {host}', W - 1)}{R}")
-menu_left = " 檔案(F)   選項(O)   檢視(V)   說明(H)"
-menu_right = f"已開機：{up_zh} "
-menu_gap = max(1, (W + 2) - dw(menu_left) - dw(menu_right))
-print(f"  {MENU_BAR}{menu_left}{' ' * menu_gap}{menu_right}{R}\n")
-
-print(box_top("效能", W))
-print(box_row(f"{pad('CPU 使用率', 12)}{bar(cpu_pct)}  {D}系統處理器{R}", W))
-print(box_row(f"{pad('實體記憶體', 12)}{bar(m_pct)}  {D}({m_used}/{m_tot} MiB · 可用 {m_avail} MiB){R}", W))
-print(box_row(f"{pad('本機磁碟 /', 12)}{bar(d_pct)}  {D}({d_used} / {d_tot}){R}", W))
-print(box_row(f"{pad('網路連線', 12)}{CYAN}{net_s}{R}", W))
-print(box_bot(W))
-
-print(box_top("工作區應用程式", W))
-for ln in sess_raw.splitlines():
-    if not ln.strip():
-        continue
-    sn, wins, st, cmd, path = ln.split("\t")
-    sp = path.replace(home, "~", 1) if home and path.startswith(home) else path
-    if len(sp) > 32:
-        sp = "…" + sp[-31:]
-    col = GREEN if st == "使用中" else D
-    print(box_row(f"● {pad(sn, 12)} {pad(wins + '頁', 5)} {col}{pad(st, 7)}{R} {CYAN}{pad('[' + cmd + ']', 10)}{R} {D}{sp}{R}", W))
-print(box_bot(W))
-
-print(box_top("處理程序（CPU 前 6 名）", W))
-print(box_row(f"{D}{pad('PID', 7)}  {pad('CPU%', 7)}  {pad('記憶體', 7)}  映像名稱{R}", W))
-for ln in procs_raw.splitlines():
-    parts = ln.split(None, 3)
-    if len(parts) == 4:
-        pid, cpu, mem, cmd = parts
-        col = YELLOW if float(cpu) >= 30.0 else R
-        print(box_row(f"{D}{pid:>7}{R}  {col}{cpu:>6}%{R}  {mem:>6}%  {cmd[:34]}", W))
-print(box_bot(W))
-
-print(f"\n  {CYAN}[h]{R} 進階系統監視 (htop)   {CYAN}[w]{R} 開始功能表   {CYAN}[f]{R} 檔案總管   {D}[q/Esc] 關閉{R}")
-PY
-    [[ "$one_shot" == "1" ]] && break
-    local ch=""
-    ch="$(read_key_safe 2 || true)"
-    case "$ch" in
-      h|H) exec htop ;;
-      w|W) exec bash "$0" --workspace --popup ;;
-      f|F) exec bash "$0" --files ;;
-      q|Q|ESC) break ;;
-    esac
-  done
 }
 
 # Read 1 key cleanly while ignoring CSI/SGR mouse escape bursts (so clicking doesn't act like Esc)
@@ -1672,28 +1337,11 @@ read_key_safe() {
   printf '%s' "$ch"
 }
 
-cmd_close_tab() {
-  local range="${1:-}"
-  local idx="${range#close_}"
-  [[ "$idx" =~ ^[0-9]+$ ]] || exit 0
-  local cur_s
-  cur_s="$(tmux display-message -p '#S' 2>/dev/null || true)"
-  if [[ "$cur_s" == "assistant" && "$idx" == "1" ]]; then
-    toast_msg "✦ Chief of Staff (assistant:1) is protected" 3200
-    exit 0
-  fi
-  local wname
-  wname="$(tmux display-message -t ":=${idx}" -p '#W' 2>/dev/null || printf '%s' "$idx")"
-  tmux confirm-before -p "關閉分頁 ${idx}:${wname} ? (y/n)" "kill-window -t ':${idx}'"
-}
-
 doctor_fix() {
   chmod +x "$HOME/.config/debian/tmux-hub" \
-    "$HOME/.config/debian/tmux-session-picker" \
-    "$HOME/.config/debian/tmux-help" \
-    "$HOME/.config/debian/tmux-status-git" \
-    "$HOME/.config/debian/tmux-copy-url" \
-    "$HOME/.local/bin/tmux-net-speed" 2>/dev/null || true
+    "$HOME/.config/debian/tmux-ai-engine.py" \
+    "$HOME/.config/debian/tmux-mcp.py" \
+    "$HOME/.local/bin/chief-watch" 2>/dev/null || true
   if command -v tmux >/dev/null 2>&1 && tmux info >/dev/null 2>&1; then
     tmux source-file "$HOME/.tmux.conf" >/dev/null 2>&1 || true
     tmux set -g mouse off \; set -g mouse on >/dev/null 2>&1 || true
@@ -1762,8 +1410,8 @@ for tool, alts, req in [
 # 2. Config syntax & permissions
 rc_sh, out_sh = run_out(["bash", "-n", self_path])
 results.append(("腳本", "PASS" if rc_sh == 0 else "FAIL", "tmux-hub 語法", "bash -n 通過" if rc_sh == 0 else out_sh[:42]))
-net_sp = os.path.join(home, ".local/bin/tmux-net-speed")
-results.append(("腳本", "PASS" if os.access(net_sp, os.X_OK) else "WARN", "tmux-net-speed", "可執行" if os.access(net_sp, os.X_OK) else "缺少執行權限"))
+cw = os.path.join(home, ".local/bin/chief-watch")
+results.append(("腳本", "PASS" if os.access(cw, os.X_OK) else "WARN", "chief-watch", "可執行" if os.access(cw, os.X_OK) else "缺少執行權限"))
 
 # 3. Live tmux server, mouse, bindings & PTY probe
 rc_srv, _ = run_out(["tmux", "info"])
@@ -1788,9 +1436,9 @@ if rc_srv == 0:
         results.append(("滑鼠", "WARN", "連線終端", "目前無 client 連線"))
 
     _, keys_root = run_out(["tmux", "list-keys", "-T", "root"])
-    needed = ["WheelUpPane", "MouseDown1Pane", "MouseDrag1Pane", "MouseDown1Status", "MouseDown1StatusLeft", "MouseDown1StatusRight", "MouseDown3Pane"]
+    needed = ["WheelUpPane", "MouseDown1Pane", "MouseDrag1Pane", "MouseDown1Status", "MouseDown1StatusLeft", "MouseDown1StatusRight"]
     missing = [k for k in needed if k not in keys_root]
-    results.append(("滑鼠", "PASS" if not missing else "FAIL", "滑鼠事件綁定", "全部 7 項綁定完整" if not missing else f"缺少：{', '.join(missing)}"))
+    results.append(("滑鼠", "PASS" if not missing else "FAIL", "滑鼠事件綁定", "全部 6 項核心綁定完整" if not missing else f"缺少：{', '.join(missing)}"))
 
     # Architecture checks: top status bar, no X/close_, zero orange, 13 root hotkeys, chief-popup lock
     _, pos_val = run_out(["tmux", "show-options", "-gqv", "status-position"])
@@ -1865,7 +1513,7 @@ else:
 
 # 4. Plugins & auto-save snapshot
 pdir = os.path.join(home, ".tmux/plugins")
-for pl in ["tpm", "tmux-resurrect", "tmux-continuum", "extrakto", "tmux-fzf-url"]:
+for pl in ["tpm", "tmux-resurrect", "tmux-continuum"]:
     ok = os.path.isdir(os.path.join(pdir, pl))
     results.append(("外掛", "PASS" if ok else "WARN", pl, "已安裝" if ok else "尚未安裝"))
 
@@ -1912,7 +1560,7 @@ for grp, lv, lbl, det in results:
         line = f"{icon}  {CYAN}{pad(grp, 6)}{R} {pad(lbl, 22)} {D}{det_cut}{R}"
     print(f"  {BLUE}│{R} {pad(line, W - 2)} {BLUE}│{R}")
 print(f"  {BLUE}└{'─' * W}┘{R}")
-print(f"\n  {CYAN}[r]{R} 立即修復並重送終端滑鼠訊號   {CYAN}[t]{R} 工作管理員   {D}[q/Esc] 關閉{R}")
+print(f"\n  {CYAN}[r]{R} 立即修復並重送終端滑鼠訊號   {D}[q/Esc] 關閉{R}")
 sys.exit(1 if fails > 0 else 0)
 PY
 }
@@ -1932,16 +1580,13 @@ cmd_doctor() {
   esac
 
   while true; do
-    clear
+    printf '\033[2J\033[H'
     doctor_run pretty || true
     local ch=""
     ch="$(read_key_safe || true)"
     case "$ch" in
       r|R)
         doctor_fix
-        ;;
-      t|T)
-        exec bash "$0" --taskmgr
         ;;
       q|Q|ESC)
         break
@@ -1952,7 +1597,7 @@ cmd_doctor() {
 
 cmd_errors() {
   while true; do
-    clear
+    printf '\033[2J\033[H'
     printf '\n  %s%s✦ AI Workbench Error Log%s\n' "$C_BOLD" "$C_CYAN" "$C_RESET"
     printf '  %s────────────────────────────────────────────────────────────────────%s\n\n' "$C_DIM" "$C_RESET"
     "$HOME/.config/debian/tmux-ai-engine.py" errors 40 2>/dev/null || printf '  (No error log yet)\n'
@@ -1964,61 +1609,6 @@ cmd_errors() {
       r|R) continue ;;
       q|Q|ESC) break ;;
     esac
-  done
-}
-
-cmd_help() {
-  clear
-  python3 - <<'PY'
-import unicodedata
-
-R, B, D = "\033[0m", "\033[1m", "\033[2m"
-BLUE, GREEN, CYAN, YELLOW, PURPLE = (
-    "\033[38;5;111m", "\033[38;5;114m", "\033[38;5;117m", "\033[38;5;221m", "\033[38;5;183m"
-)
-
-def pad(s, w):
-    cur = sum(2 if unicodedata.east_asian_width(c) in ("W", "F") else 1 for c in s)
-    return s + " " * max(0, w - cur)
-
-print(f"\n  {B}{CYAN}✦ AI Multi-Agent tmux Workbench — Quick Reference{R}")
-print(f"  {D}{'─' * 68}{R}")
-
-sections = [
-    ("AI Command Center (works in ALL modes & IMEs)", GREEN, [
-        ("F1 / Alt+i / Ctrl+b o",          "✦ Toggle Personal AI Assistant (~/hermes)"),
-        ("F2 / Alt+s / Ctrl+b s",          "✦ AI Hub (live status, timers, remote send/approve)"),
-        ("F3 / Alt+p / Ctrl+b Space",      "⌘ Command Palette (Dual AI, Side Shell, Tools)"),
-        ("F4 / Alt+a / Ctrl+b a",          "▲ Jump Next Waiting / Done / Running AI"),
-        ("Alt+q / Ctrl+b L",               "⇄ Toggle Last Workspace"),
-    ]),
-    ("Inside AI Hub (F2)", CYAN, [
-        ("Enter",                          "Switch to workspace & focus AI pane"),
-        ("Ctrl+S / Ctrl+Y / Ctrl+K",       "Remote Send prompt / Approve (Enter) / Stop (Esc)"),
-        ("Ctrl+N / Ctrl+R / Ctrl+X",       "New clean AI workspace / Rename / Kill"),
-    ]),
-    ("Tabs, Panes & Clipboard", PURPLE, [
-        ("Ctrl+t / Alt+1~9 / Alt+w",       "New tab / Switch tab 1-9 / Close tab"),
-        ("Alt+\\  /  Alt+-  /  Alt+z",     "Split right / Split down / Zoom pane"),
-        ("Alt+Arrows / Alt+= / Alt+x",     "Move pane / Balance layout / Close pane"),
-        ("Ctrl+b Tab / Ctrl+b u / Ctrl+b f", "extrakto grab / fzf-url / File explorer"),
-        ("Ctrl+b ^s / Ctrl+b ^r",          "Save / Restore workspace snapshot"),
-    ]),
-]
-
-for title, col, rows in sections:
-    print(f"\n  {B}{col}{title}{R}")
-    for key, desc in rows:
-        print(f"    {YELLOW}{pad(key, 34)}{R}  {desc}")
-
-print(f"\n  {D}Icons: ✦ agy/gemini  ✻ claude  ◎ codex  ◈ other AI  ✎ nvim  ❯ shell{R}")
-print(f"  {D}Press any key (or q / Esc) to close...{R}")
-PY
-  while true; do
-    local k=""
-    k="$(read_key_safe || true)"
-    [[ "$k" == "ESC_SEQ" ]] && continue
-    break
   done
 }
 
@@ -2056,15 +1646,6 @@ case "${1:-}" in
     cmd_live_board "${1:-sess}" "${2:-}"
     exit 0
     ;;
-  --preview)
-    shift
-    preview_target "${1:-sess}" "${2:-}"
-    exit 0
-    ;;
-  --palette)
-    cmd_palette
-    exit 0
-    ;;
   --usage)
     shift
     cmd_usage "${1:-7}"
@@ -2082,11 +1663,6 @@ case "${1:-}" in
     cmd_quota_view
     exit 0
     ;;
-  --taskmgr|--sysinfo)
-    shift
-    cmd_taskmgr "${1:-0}"
-    exit 0
-    ;;
   --doctor)
     shift
     cmd_doctor "${1:-interactive}"
@@ -2094,29 +1670,6 @@ case "${1:-}" in
     ;;
   --errors)
     cmd_errors
-    exit 0
-    ;;
-  --close-tab)
-    shift
-    cmd_close_tab "${1:-}"
-    exit 0
-    ;;
-  --files)
-    shift
-    cmd_files "${1:-}"
-    exit 0
-    ;;
-  --help)
-    cmd_help
-    exit 0
-    ;;
-  --copy-url)
-    shift
-    url="${1:-}"
-    if [[ -n "$url" ]]; then
-      printf '%s' "$url" | tmux load-buffer -w - 2>/dev/null || tmux set-buffer -- "$url"
-      toast_msg "✦ 已複製網址" 3200
-    fi
     exit 0
     ;;
   --workspace|*)

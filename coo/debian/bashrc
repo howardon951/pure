@@ -12,7 +12,6 @@ esac
 export EDITOR=nvim
 export VISUAL="$EDITOR"
 export LANG=en_US.UTF-8
-export DIALOGRC="$HOME/.config/debian/dialogrc"
 export PATH="$HOME/bin:$HOME/.local/bin:$HOME/.cargo/bin:$PATH"
 
 # Ubuntu names these executables batcat and fdfind.

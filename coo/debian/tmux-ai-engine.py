@@ -423,9 +423,12 @@ def is_chief_pane(sess, win_idx):
 def classify_pane_output(text):
     lines = [ln.rstrip() for ln in text.splitlines() if ln.strip()]
     tail = "\n".join(lines[-8:])
-    last_few = "\n".join(lines[-4:])
+    work_tail = "\n".join(lines[-16:])
+    last_few = "\n".join(lines[-6:])
 
-    if WORKING_RE.search(last_few) or SPINNER_RE.search(tail):
+    if SPINNER_RE.search(work_tail) or WORKING_RE.search(last_few):
+        return "working"
+    if "press up to edit queued message" in tail.lower() and (SPINNER_RE.search(text) or WORKING_RE.search(work_tail)):
         return "working"
     if WAITING_RE.search(tail):
         return "waiting"
