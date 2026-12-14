@@ -108,6 +108,21 @@ ERROR_DETECT_RE = re.compile(
     r"(?<![\"'])\bSegmentation fault\b(?![\"']))"
 )
 STALLED_SECONDS = 180
+ACTIVE_RUNNING_CMD_RE = re.compile(
+    r"(Running command\.\.\.|"
+    r"Running\s*\([^)]*\)|"
+    r"\b[1-9]\d*\s+task\(s\)\s*·\s*/tasks|"
+    r"●\s*\[\d{1,2}:\d{2}(?::\d{2})?\][^\n]*\brunning\b|"
+    r"\(\s*running\s*\)|"
+    r"\brunning in background\b)",
+    re.IGNORECASE,
+)
+RATING_BAR_RE = re.compile(
+    r"(How's the CLI experience so far\?|"
+    r"\[1\]\s*Good\b[^\n]*\[0\]\s*Skip\b|"
+    r"\[1\]\s*Good\s+\[2\]\s*Fine)",
+    re.IGNORECASE,
+)
 DYNAMIC_TIMER_RE = re.compile(r"\b\d+(?:\.\d+)?s\b|\b\d+m\d{2}s\b|\b\d+h\d{2}m\b|\b\d{1,2}:\d{2}(?::\d{2})?\b")
 ANSI_STRIP_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
 
@@ -390,7 +405,7 @@ def cmd_chief_notify(summary, duration_ms=4200):
     if rc_k == 0 and cur_k.strip() != "waiting":
         run_tmux(
             "set-option", "-g", "@island_kind", "chief", ";",
-            "set-option", "-g", "@island_live", "Chief · 有新回報",
+            "set-option", "-g", "@island_live", "Chief · unread",
         )
     run_tmux("refresh-client", "-S")
 
@@ -483,6 +498,20 @@ def compute_output_hash(text):
             norm.append(ln)
     payload = "\n".join(norm[-15:])
     return hashlib.sha1(payload.encode("utf-8", errors="replace")).hexdigest()[:16]
+
+
+def has_active_running_cmd(text):
+    """Return True if pane tail shows an active running background command/task (suppresses false STALLED)."""
+    lines = [ANSI_STRIP_RE.sub("", ln).strip() for ln in (text or "").splitlines() if ANSI_STRIP_RE.sub("", ln).strip()]
+    tail = "\n".join(lines[-20:])
+    return bool(ACTIVE_RUNNING_CMD_RE.search(tail))
+
+
+def has_rating_bar(text):
+    """Return True if pane tail shows agy's post-turn rating bar ([1] Good ... [0] Skip)."""
+    lines = [ANSI_STRIP_RE.sub("", ln).strip() for ln in (text or "").splitlines() if ANSI_STRIP_RE.sub("", ln).strip()]
+    tail = "\n".join(lines[-8:])
+    return bool(RATING_BAR_RE.search(tail))
 
 
 def is_chief_pane(sess, win_idx):
@@ -622,8 +651,7 @@ def scan_all(notify=False):
                 last_toast_prog_t = now
                 last_toast_prog_hash = out_hash
                 if notify and is_bg and prev_known and prev_status in ("idle", "done"):
-                    msg_s = f"✦ {win_label} 開始執行 · {short_snip}" if short_snip else f"✦ {win_label} 開始執行"
-                    alerts.append(msg_s)
+                    alerts.append(f"✦ {win_label} started")
             elif (
                 notify
                 and is_bg
@@ -635,12 +663,7 @@ def scan_all(notify=False):
                 last_toast_prog_t = now
                 last_toast_prog_hash = out_hash
                 el_txt = fmt_elapsed(now - since)
-                msg_p = (
-                    f"✦ {win_label} 進行中 ({el_txt}) · {short_snip}"
-                    if short_snip
-                    else f"✦ {win_label} 進行中 ({el_txt})"
-                )
-                alerts.append(msg_p)
+                alerts.append(f"✦ {win_label} running ({el_txt})")
         elif raw_status == "waiting":
             unread_done = False
             final_status = "waiting"
@@ -648,7 +671,7 @@ def scan_all(notify=False):
                 since = now
                 notified = False
             if notify and is_bg and not notified:
-                alerts.append(f"✦ {win_label} 等待確認 · 按 Alt+s 或 Alt+a 檢視")
+                alerts.append(f"✦ {win_label} waiting · Alt+s / Alt+a")
                 notified = True
         else:
             if not is_bg:
@@ -665,12 +688,7 @@ def scan_all(notify=False):
                     since = now
                     if notify and not notified:
                         dur_txt = fmt_elapsed(work_dur)
-                        msg_d = (
-                            f"✦ {win_label} 已完成 ({dur_txt}) · {short_snip}"
-                            if short_snip
-                            else f"✦ {win_label} 已完成 ({dur_txt})"
-                        )
-                        alerts.append(msg_d)
+                        alerts.append(f"✦ {win_label} done ({dur_txt})")
                         notified = True
                 else:
                     unread_done = False
@@ -685,7 +703,7 @@ def scan_all(notify=False):
         err_line = detect_error_line(cap)
         if err_line:
             if notify and is_bg and err_line != last_err:
-                alerts.append(f"✦ {win_label} 偵測到異常 · {err_line[:50]}")
+                alerts.append(f"✦ {win_label} error · {err_line[:50]}")
             last_err = err_line
         else:
             last_err = ""
@@ -840,12 +858,12 @@ def compute_island_live_state(agents, chief_unread=False):
 
     waiting = _collect("waiting")
     if waiting:
-        return "waiting", f"{_fmt_names(waiting)} 等你確認"
+        return "waiting", f"{_fmt_names(waiting)} waiting"
     if chief_unread:
-        return "chief", "Chief · 有新回報"
+        return "chief", "Chief · unread"
     working = _collect("working")
     if working:
-        return "working", f"{_fmt_names(working)} 工作中"
+        return "working", f"{_fmt_names(working)} running"
     return "", ""
 
 
@@ -898,7 +916,7 @@ def cmd_status():
 def cmd_jump():
     agents = scan_all(notify=False)
     if not agents:
-        show_toast("✦ 目前沒有執行中的 AI 視窗", 2500)
+        show_toast("✦ no active AI windows", 2500)
         return
 
     cur_pane = get_current_client_pane()
@@ -913,7 +931,7 @@ def cmd_jump():
         if not others:
             others = [a for a in agents if a["pane_id"] != cur_pane]
         if not others:
-            show_toast("✦ 所有 AI 皆已檢視", 2500)
+            show_toast("✦ all AI windows viewed", 2500)
             return
         others.sort(key=lambda a: (priority[a["status"]], a["session"], a["window_index"]))
         pick = others[0]
@@ -923,7 +941,7 @@ def cmd_jump():
     run_tmux("switch-client", "-t", f"={pick['session']}")
     run_tmux("select-window", "-t", f"={pick['session']}:{pick['window_index']}")
     run_tmux("select-pane", "-t", pick["pane_id"])
-    show_toast(f"✦ 切換至 {pick['session']}:{pick['window_name']}", 1600)
+    show_toast(f"✦ switched -> {pick['session']}:{pick['window_name']}", 1600)
 
 
 def cmd_mark_read(pane_id):
@@ -935,13 +953,26 @@ def cmd_mark_read(pane_id):
         save_state(st)
 
 
-def cmd_send(pane_id, text):
-    if not pane_id or not text:
-        return
-    label = resolve_target_label(pane_id)
-    rc_m, m_out = run_tmux("display-message", "-p", "-t", pane_id, "#{pane_in_mode}")
-    if rc_m == 0 and m_out.strip() == "1":
-        run_tmux("send-keys", "-t", pane_id, "-X", "cancel")
+def _verify_send_delivery(pre_cap, post_cap, text):
+    """Verify prompt delivery was not silently swallowed by rating bar or ignored input."""
+    if has_rating_bar(post_cap):
+        return False
+    if classify_pane_output(post_cap) == "working":
+        return True
+    if compute_output_hash(post_cap) != compute_output_hash(pre_cap):
+        return True
+    probe = ""
+    for ln in (text or "").splitlines():
+        s = ln.strip()
+        if s:
+            probe = s[:24]
+            break
+    if probe and probe in ANSI_STRIP_RE.sub("", post_cap):
+        return True
+    return False
+
+
+def _deliver_text(pane_id, text):
     if "\n" in text:
         buf_name = f"__ai_send_{os.getpid()}"
         try:
@@ -959,8 +990,57 @@ def cmd_send(pane_id, text):
     else:
         rc1, _ = run_tmux("send-keys", "-t", pane_id, "-l", text, log_fail=True)
     rc2, _ = run_tmux("send-keys", "-t", pane_id, "Enter", log_fail=True)
-    if rc1 == 0 and rc2 == 0:
-        show_toast(f"✦ 已傳送指令 → {label}", 4200)
+    return rc1 == 0 and rc2 == 0
+
+
+def cmd_send(pane_id, text):
+    if not pane_id or not text:
+        return False
+    label = resolve_target_label(pane_id)
+    rc_m, m_out = run_tmux("display-message", "-p", "-t", pane_id, "#{pane_in_mode}")
+    if rc_m == 0 and m_out.strip() == "1":
+        run_tmux("send-keys", "-t", pane_id, "-X", "cancel")
+
+    # Dismiss agy post-turn rating bar ([1] Good ... [0] Skip) before pasting so prompt is not swallowed
+    rc_pre, pre_cap = run_tmux("capture-pane", "-p", "-J", "-t", pane_id, "-S", "-25", timeout=2.0)
+    pre_cap = pre_cap if rc_pre == 0 else ""
+    if has_rating_bar(pre_cap):
+        run_tmux("send-keys", "-t", pane_id, "0")
+        time.sleep(0.15)
+        rc_pre2, pre_cap2 = run_tmux("capture-pane", "-p", "-J", "-t", pane_id, "-S", "-25", timeout=2.0)
+        if rc_pre2 == 0 and has_rating_bar(pre_cap2):
+            run_tmux("send-keys", "-t", pane_id, "Escape")
+            time.sleep(0.15)
+            rc_pre2, pre_cap2 = run_tmux("capture-pane", "-p", "-J", "-t", pane_id, "-S", "-25", timeout=2.0)
+        if rc_pre2 == 0:
+            pre_cap = pre_cap2
+
+    ok_keys = _deliver_text(pane_id, text)
+    if not ok_keys:
+        log_error("cmd_send", f"failed to send keys to {label} ({pane_id})")
+        print(f"Error: failed to send keys to {label} ({pane_id})", file=sys.stderr)
+        show_toast(f"✦ send failed -> {label}", 4200)
+        return False
+
+    time.sleep(0.25)
+    rc_post, post_cap = run_tmux("capture-pane", "-p", "-J", "-t", pane_id, "-S", "-25", timeout=2.0)
+    post_cap = post_cap if rc_post == 0 else ""
+    delivered = _verify_send_delivery(pre_cap, post_cap, text)
+    if not delivered and has_rating_bar(post_cap):
+        run_tmux("send-keys", "-t", pane_id, "0")
+        time.sleep(0.15)
+        if _deliver_text(pane_id, text):
+            time.sleep(0.25)
+            rc_post2, post_cap2 = run_tmux("capture-pane", "-p", "-J", "-t", pane_id, "-S", "-25", timeout=2.0)
+            delivered = _verify_send_delivery(pre_cap, post_cap2 if rc_post2 == 0 else "", text)
+
+    if delivered:
+        show_toast(f"✦ sent -> {label}", 4200)
+        return True
+    log_error("cmd_send", f"delivery unverified on {label} ({pane_id})")
+    print(f"Warning: delivery unverified on {label} ({pane_id})", file=sys.stderr)
+    show_toast(f"✦ send unverified -> {label}", 4200)
+    return False
 
 
 def cmd_approve(pane_id):
@@ -970,7 +1050,7 @@ def cmd_approve(pane_id):
     rc, _ = run_tmux("send-keys", "-t", pane_id, "Enter", log_fail=True)
     cmd_mark_read(pane_id)
     if rc == 0:
-        show_toast(f"✦ 已放行 → {label}", 4200)
+        show_toast(f"✦ approved -> {label}", 4200)
 
 
 def cmd_cancel(pane_id):
@@ -979,7 +1059,7 @@ def cmd_cancel(pane_id):
     label = resolve_target_label(pane_id)
     rc, _ = run_tmux("send-keys", "-t", pane_id, "Escape", log_fail=True)
     if rc == 0:
-        show_toast(f"✦ 已取消 → {label}", 4200)
+        show_toast(f"✦ cancelled -> {label}", 4200)
 
 
 def cmd_errors(limit=40):
@@ -997,7 +1077,7 @@ def cmd_clear_errors():
         os.makedirs(LOG_DIR, mode=0o700, exist_ok=True)
         with open(ERROR_LOG, "w", encoding="utf-8") as f:
             f.write("")
-        show_toast("✦ 已清除錯誤紀錄", 2500)
+        show_toast("✦ error log cleared", 2500)
     except Exception as e:
         log_error("tmux-ai-engine", f"Failed to clear error log: {e}")
 
@@ -1079,7 +1159,7 @@ def cmd_dispatch(session, name, directory, cli, prompt):
         "dir": target_dir,
         "cli": cli_l,
     }
-    show_toast(f"✦ 已派工 → {sess}:{result['window_name']}", 4200)
+    show_toast(f"✦ dispatched -> {sess}:{result['window_name']}", 4200)
     print(json.dumps(result, ensure_ascii=False))
 
 
@@ -1394,13 +1474,16 @@ def collect_audit():
             "elapsed_str": elapsed_str,
         }
 
+        rc_cap, cap = run_tmux("capture-pane", "-p", "-J", "-t", p["pane_id"], "-S", "-45", timeout=2.0)
+        cap_txt = cap if (rc_cap == 0 and cap) else ""
+
         if ai_status == "waiting":
             findings["WAITING"].append({**base, "detail": snippet or "waiting for confirmation"})
         elif ai_status == "done":
             findings["DONE"].append({**base, "detail": snippet or "finished, awaiting review"})
         elif ai_status == "working":
             idle_out = int(ai.get("idle_output_sec", 0)) if ai else 0
-            if idle_out >= STALLED_SECONDS:
+            if idle_out >= STALLED_SECONDS and not has_active_running_cmd(cap_txt):
                 findings["STALLED"].append(
                     {
                         **base,
@@ -1409,9 +1492,8 @@ def collect_audit():
                     }
                 )
 
-        rc_cap, cap = run_tmux("capture-pane", "-p", "-J", "-t", p["pane_id"], "-S", "-45", timeout=2.0)
-        if rc_cap == 0 and cap:
-            err_line = detect_error_line(cap)
+        if cap_txt:
+            err_line = detect_error_line(cap_txt)
             if err_line:
                 findings["ERROR"].append({**base, "detail": err_line})
 
@@ -2159,7 +2241,7 @@ def cmd_report(args):
 
     summary_1line = re.sub(r"[\r\n]+", " ", summary_clean).replace("✓", "✦")
     win_lbl = win_name or win_idx
-    show_toast(f"✦ {sess}:{win_lbl} 交卷（{status}）：{summary_1line[:45]}", 4200)
+    show_toast(f"✦ {sess}:{win_lbl} [{status}]: {summary_1line[:45]}", 4200)
     print(json.dumps(record, ensure_ascii=False))
 
 
@@ -2296,10 +2378,10 @@ def cmd_verify(args):
     }
 
     if git_info.get("is_git_repo"):
-        d_lbl = "clean" if git_info.get("dirty_count", 0) == 0 else f"{git_info['dirty_count']} 改動"
+        d_lbl = "clean" if git_info.get("dirty_count", 0) == 0 else f"{git_info['dirty_count']} dirty"
     else:
         d_lbl = ai_status
-    show_toast(f"✦ 驗收完成：{pane['target']}（{d_lbl}）", 4200)
+    show_toast(f"✦ verified {pane['target']} ({d_lbl})", 4200)
 
     if as_json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
@@ -2383,6 +2465,7 @@ def _detect_watch_event(baseline, current_agents, cap_by_pane, now, progress_int
         last_change_t = float(a.get("last_change_t", now - int(a.get("idle_output_sec", 0))))
         idle_out = max(0.0, now - last_change_t)
         cap = cap_by_pane.get(pid, "")
+        running_cmd = has_active_running_cmd(cap)
         out_hash = a.get("output_hash") or (compute_output_hash(cap) if cap else "")
         err_line = detect_error_line(cap) if cap else ""
         recent = clean_verify_lines(cap, 12) if cap else []
@@ -2404,7 +2487,7 @@ def _detect_watch_event(baseline, current_agents, cap_by_pane, now, progress_int
                 "last_progress_hash": lp_h,
                 "last_report_done_t": rep_done_t,
                 "last_err": err_line,
-                "stalled_reported": (st == "working" and idle_out >= STALLED_SECONDS),
+                "stalled_reported": (st == "working" and idle_out >= STALLED_SECONDS and not running_cmd),
                 "waiting_reported": (st == "waiting"),
             }
             if st == "waiting":
@@ -2473,7 +2556,7 @@ def _detect_watch_event(baseline, current_agents, cap_by_pane, now, progress_int
                     "detail": a.get("snippet") or "worker finished",
                     "recent_lines": recent,
                 }
-        elif st == "working" and idle_out >= STALLED_SECONDS and not stalled_rep:
+        elif st == "working" and idle_out >= STALLED_SECONDS and not stalled_rep and not running_cmd:
             stalled_rep = True
             event_payload = {
                 "event": "STALLED",
@@ -2488,7 +2571,7 @@ def _detect_watch_event(baseline, current_agents, cap_by_pane, now, progress_int
         elif (
             progress_interval > 0
             and st == "working"
-            and idle_out < STALLED_SECONDS
+            and (idle_out < STALLED_SECONDS or running_cmd)
             and (now - work_start) >= progress_interval
             and (now - lp_t) >= progress_interval
             and out_hash
@@ -2515,7 +2598,7 @@ def _detect_watch_event(baseline, current_agents, cap_by_pane, now, progress_int
             "last_progress_hash": lp_h,
             "last_report_done_t": rep_done_t,
             "last_err": err_line,
-            "stalled_reported": stalled_rep if (st == "working" and idle_out >= STALLED_SECONDS) else False,
+            "stalled_reported": stalled_rep if (st == "working" and idle_out >= STALLED_SECONDS and not running_cmd) else False,
             "waiting_reported": waiting_rep if st == "waiting" else False,
         }
         if event_payload is not None:
@@ -2612,7 +2695,7 @@ def cmd_wait_event(args):
             "last_progress_hash": lp_h,
             "last_report_done_t": rep_done_t,
             "last_err": detect_error_line(cap) if cap else "",
-            "stalled_reported": (st == "working" and idle_out >= STALLED_SECONDS),
+            "stalled_reported": (st == "working" and idle_out >= STALLED_SECONDS and not has_active_running_cmd(cap)),
             "waiting_reported": (st == "waiting"),
         }
 
@@ -2698,7 +2781,7 @@ def cmd_dismiss(target):
     if rc_k != 0:
         print(f"Error: failed to dismiss {target}", file=sys.stderr)
         sys.exit(1)
-    show_toast(f"✦ 已關閉視窗 → {sess}:{wname or widx}", 4200)
+    show_toast(f"✦ dismissed -> {sess}:{wname or widx}", 4200)
     print(json.dumps({"ok": True, "dismissed": f"{sess}:{widx}", "window_name": wname}, ensure_ascii=False))
 
 
