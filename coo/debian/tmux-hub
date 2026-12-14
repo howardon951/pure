@@ -136,11 +136,6 @@ attach_or_switch() {
     tmux switch-client -t "=$sess"
     if [[ "$target" == *:* ]]; then
       tmux select-window -t "=$target"
-      local wname=""
-      wname="$(tmux display-message -t "=$target" -p '#{window_name}' 2>/dev/null || true)"
-      toast_msg "✦ switched -> ${sess}:${wname:-${target#*:}}" 1600
-    else
-      toast_msg "✦ switched -> ${sess}" 1600
     fi
   elif [[ -n "$cmd_file" ]]; then
     printf 'attach\t%s\n' "$target" >"$cmd_file"
@@ -384,7 +379,8 @@ def make_win_row(w, urgent=False):
             f"     {icon} {pad(win_lbl, 11, name_col)} "
             f"{pad(st_txt, 6, st_col)}"
         )
-    return f"win\t{ws}:{wi}|{pane_id}\t{row}"
+    st_meta = st if st in ("waiting", "working", "done", "idle") else ("idle" if is_ai else "shell")
+    return (f"win\t{ws}:{wi}|{pane_id}\t{row}", st_meta)
 
 # 1. Float any WAITING windows to the very top so they are never missed
 urgent_rows = []
@@ -395,17 +391,17 @@ for s in sorted(sessions, key=lambda x: (FIXED_ORDER.get(x["name"], 99), x["name
         if st == "waiting":
             urgent_rows.append(make_win_row(w, urgent=True))
 
-out_rows = []
-for line in urgent_rows:
-    out_rows.append(line)
+out_rows = []  # list of (tab3_line, row_status)
+for item in urgent_rows:
+    out_rows.append(item)
 if urgent_rows and sessions:
-    out_rows.append("sep\t-\t ")
+    out_rows.append(("sep\t-\t ", ""))
 
 # 2. Fixed muscle-memory session tree with breathing blank rows between groups
 sessions.sort(key=lambda x: (FIXED_ORDER.get(x["name"], 99), x["name"]))
 for idx, s in enumerate(sessions):
     if idx > 0:
-        out_rows.append("sep\t-\t ")
+        out_rows.append(("sep\t-\t ", ""))
     name = s["name"]
     ai = sess_ai.get(name)
     ai_pane = (ai.get("pane_id") or "") if ai else ""
@@ -425,22 +421,22 @@ for idx, s in enumerate(sessions):
     meta = "chief" if name == "assistant" else (f"{s['wins']}w {s['gs']}" if s["gs"] else f"{s['wins']}w")
     hdr_col = LAV + B if s["is_cur"] else (MAUVE + B if name == "assistant" else TEXT + B)
     hdr_row = f"  {h_icon} {pad(name, 11, hdr_col)} {pad(meta, 7, MUTED)}"
-    out_rows.append(f"sess\t{name}|{ai_pane}\t{hdr_row}")
+    out_rows.append((f"sess\t{name}|{ai_pane}\t{hdr_row}", ai_st or ""))
 
     for w in sess_windows.get(name, []):
         out_rows.append(make_win_row(w, urgent=False))
 
 # 3. Unlaunched projects quietly at the bottom in dim gray
 if proj_rows and sessions:
-    out_rows.append("sep\t-\t ")
+    out_rows.append(("sep\t-\t ", ""))
 for line in proj_rows:
-    out_rows.append(line)
+    out_rows.append((line, ""))
 
-# Precompute hidden navigation columns {4}=next_sel_pos, {5}=prev_sel_pos, {6}=snap_pos
+# Precompute hidden navigation columns {4}=next_sel_pos, {5}=prev_sel_pos, {6}=snap_pos, {7}=row_status
 # so keyboard & mouse-wheel navigation jumps directly between win/proj rows, skipping sess/sep.
 total_n = len(out_rows)
-sel_pos = [i for i, ln in enumerate(out_rows, 1) if ln.split("\t", 1)[0] in ("win", "proj")]
-for i, ln in enumerate(out_rows, 1):
+sel_pos = [i for i, (ln, _) in enumerate(out_rows, 1) if ln.split("\t", 1)[0] in ("win", "proj")]
+for i, (ln, row_st) in enumerate(out_rows, 1):
     kind = ln.split("\t", 1)[0]
     if sel_pos:
         first_sel, last_sel = sel_pos[0], sel_pos[-1]
@@ -451,7 +447,106 @@ for i, ln in enumerate(out_rows, 1):
         nxt = min(total_n, i + 1)
         prv = max(1, i - 1)
         snp = i
-    print(f"{ln}\t{nxt}\t{prv}\t{snp}")
+    print(f"{ln}\t{nxt}\t{prv}\t{snp}\t{row_st}")
+PY
+}
+
+pick_workspace_init_pos() {
+  local rows="$1" cur_win="${2:-}" last_sel_key="${3:-}"
+  local usage_log="${TMUX_HUB_USAGE_LOG:-$HOME/.local/state/tmux-ai/usage.log}"
+  python3 - "$rows" "$cur_win" "$last_sel_key" "$usage_log" <<'PY'
+import os, sys
+
+rows_txt, cur_win, last_sel_key, usage_log = sys.argv[1:5]
+lines = [ln for ln in rows_txt.splitlines() if ln.strip()]
+if not lines:
+    print("1 1 0 1")
+    sys.exit(0)
+
+parsed = []
+sel_positions = []
+win_rows = []  # (idx, win_ref, status)
+for idx, ln in enumerate(lines, 1):
+    parts = ln.split("\t")
+    kind = parts[0] if len(parts) > 0 else ""
+    tgt = parts[1] if len(parts) > 1 else ""
+    st = parts[6] if len(parts) > 6 else ""
+    parsed.append((idx, kind, tgt, st))
+    if kind in ("win", "proj"):
+        sel_positions.append(idx)
+    if kind == "win":
+        win_ref = tgt.split("|", 1)[0]
+        win_rows.append((idx, win_ref, st))
+
+first_sel = sel_positions[0] if sel_positions else 1
+last_sel = sel_positions[-1] if sel_positions else len(lines)
+has_sel = 1 if sel_positions else 0
+
+def choose():
+    # 0. Sticky cursor after inline i/r/x/y action
+    if last_sel_key:
+        for idx, kind, tgt, _ in parsed:
+            if kind in ("win", "proj") and f"{kind}\t{tgt}" == last_sel_key:
+                return idx
+
+    # (a) First waiting worker (not cur_win)
+    for idx, wref, st in win_rows:
+        if st == "waiting" and wref != cur_win:
+            return idx
+
+    # (b) First working worker (not cur_win)
+    for idx, wref, st in win_rows:
+        if st == "working" and wref != cur_win:
+            return idx
+
+    # (c) Most recently switched-to OTHER open window from clean usage.log
+    open_by_ref = {}
+    open_by_sess = {}
+    for idx, wref, _ in win_rows:
+        if wref not in open_by_ref:
+            open_by_ref[wref] = idx
+        sess = wref.split(":", 1)[0]
+        if sess not in open_by_sess:
+            open_by_sess[sess] = idx
+
+    cur_sess = cur_win.split(":", 1)[0] if cur_win else ""
+    recent_sess_fallback = None
+    for path in (usage_log, usage_log + ".1"):
+        if not path or not os.path.isfile(path):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                log_lines = f.readlines()
+        except OSError:
+            continue
+        for raw in reversed(log_lines):
+            parts = raw.rstrip("\r\n").split("\t")
+            if len(parts) < 3:
+                continue
+            ev, det = parts[1].strip(), parts[2].strip()
+            if not det or det == "chief-popup" or det.startswith("chief-popup:") or det.startswith("__"):
+                continue
+            if ev == "window" and ":" in det:
+                sp = det.split(":")
+                if len(sp) >= 2:
+                    ref = f"{sp[0]}:{sp[1]}"
+                    if ref != cur_win and ref in open_by_ref:
+                        return open_by_ref[ref]
+            elif ev == "session" and recent_sess_fallback is None:
+                if det != cur_sess and det in open_by_sess:
+                    recent_sess_fallback = open_by_sess[det]
+    if recent_sess_fallback is not None:
+        return recent_sess_fallback
+
+    # (d) First selectable win that is not cur_win
+    for idx, wref, _ in win_rows:
+        if wref != cur_win:
+            return idx
+
+    # (e) Fallback to first_sel_pos
+    return first_sel
+
+print(f"{first_sel} {last_sel} {has_sel} {choose()}")
 PY
 }
 
@@ -923,22 +1018,15 @@ cmd_workspace() {
     local out_file="$ws_sock_dir/out"
     rm -f -- "$sock" "$out_file" 2>/dev/null || true
 
-    # Compute selectable (win/proj) bounds and initial focus (never land on sess/sep header)
-    local first_sel_pos="1" last_sel_pos="1" has_sel="0"
-    read -r first_sel_pos last_sel_pos has_sel < <(
-      printf '%s\n' "$rows" | awk -F '\t' '
-        $1 == "win" || $1 == "proj" { if (!f) f = NR; l = NR; c++ }
-        END { printf "%d %d %d\n", (f ? f : 1), (l ? l : (NR ? NR : 1)), (c > 0 ? 1 : 0) }
-      '
-    )
-    local init_pos="$first_sel_pos"
-    if [[ -n "$last_sel_key" ]]; then
-      local pos_n=""
-      pos_n="$(printf '%s\n' "$rows" | awk -F '\t' -v k="$last_sel_key" '($1 == "win" || $1 == "proj") && ($1 "\t" $2) == k { print NR; exit }')"
-      if [[ "$pos_n" =~ ^[0-9]+$ ]] && ((pos_n >= 1)); then
-        init_pos="$pos_n"
-      fi
+    # Compute selectable (win/proj) bounds and smart initial focus (never land on sess/sep header)
+    local cur_win_ref="${TMUX_HUB_CUR_WIN:-}"
+    if [[ -z "$cur_win_ref" && -n "${TMUX:-}" ]]; then
+      cur_win_ref="$(tmux display-message -p '#{session_name}:#{window_index}' 2>/dev/null || true)"
     fi
+    local first_sel_pos="1" last_sel_pos="1" has_sel="0" init_pos="1"
+    read -r first_sel_pos last_sel_pos has_sel init_pos < <(
+      pick_workspace_init_pos "$rows" "$cur_win_ref" "$last_sel_key"
+    )
 
     local skip_binds=(
       --bind="load:pos(${init_pos}),g:pos(${first_sel_pos}),G:pos(${last_sel_pos})"

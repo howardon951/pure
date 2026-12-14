@@ -312,7 +312,17 @@ def show_toast(message, duration_ms=4200):
     # Escape tmux style tags (#[ -> ##[) while status-format[0] uses literal #{@island_msg} (never #{E:...})
     safe_msg = msg.replace("#[", "##[")
 
-    seq = str(time.time_ns())
+    now_ns = time.time_ns()
+    # Dedupe identical rapid toasts within 400ms (e.g. client-session-changed + after-select-window)
+    rc_cur, cur_out = run_tmux("display-message", "-p", "#{@island_seq}\t#{@island_msg}")
+    if rc_cur == 0 and cur_out:
+        c_parts = cur_out.rstrip("\n").split("\t", 1)
+        prev_seq_s = c_parts[0].strip()
+        prev_msg_s = c_parts[1] if len(c_parts) > 1 else ""
+        if prev_msg_s == safe_msg and prev_seq_s.isdigit() and (now_ns - int(prev_seq_s)) < 400_000_000:
+            return True
+
+    seq = str(now_ns)
     exp = str(int(time.time() + dur / 1000.0) + 1)
 
     rc, _ = run_tmux(
@@ -1746,6 +1756,13 @@ def cmd_fleet(remote=False, as_json=False):
         print(f"[NETLOG] {netlog['summary']}")
 
 
+def is_ignored_usage_detail(detail):
+    det = (detail or "").strip()
+    if not det:
+        return False
+    return det == "chief-popup" or det.startswith("chief-popup:") or det.startswith("__")
+
+
 def cmd_track(event, detail=""):
     """Ultra-fast, silent append-only TSV usage event logger (never blocks or fails tmux)."""
     try:
@@ -1753,7 +1770,7 @@ def cmd_track(event, detail=""):
         if not ev:
             return
         det = re.sub(r"[\t\r\n]+", " ", (detail or "").strip())[:120]
-        if ev in ("session", "window", "attach") and (det == "chief-popup" or det.startswith("chief-popup:")):
+        if ev in ("session", "window", "attach") and is_ignored_usage_detail(det):
             return
 
         os.makedirs(LOG_DIR, mode=0o700, exist_ok=True)
@@ -1799,6 +1816,8 @@ def cmd_usage(days=7, as_json=False):
                     ts_s, ev = parts[0], parts[1].strip()
                     det = parts[2].strip() if len(parts) > 2 else ""
                     if not ev:
+                        continue
+                    if ev in ("session", "window", "attach") and is_ignored_usage_detail(det):
                         continue
                     try:
                         ts = datetime.fromisoformat(ts_s)
