@@ -1,6 +1,6 @@
 # Windows 11 Alacritty 0.17 配置（Catppuccin Mocha + Cascadia Mono + SSH 預設直連）
 # 目標路徑：%APPDATA%\alacritty\alacritty.toml
-# 搭配 coo/windows/install-altsnap.ps1：無邊框（decorations = "None"）時用 Alt+左鍵拖曳、Alt+右鍵縮放。
+# 搭配 coo/windows/setup.ps1 / install-altsnap.ps1：無邊框（decorations = "None"）時用 Win+左鍵拖曳、Win+右鍵縮放（避開 tmux Alt 快捷鍵衝突）。
 
 [general]
 live_config_reload = true

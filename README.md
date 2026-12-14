@@ -11,7 +11,7 @@ Ubuntu 24.04 / 26.04 個人工具、Suckless Catppuccin Mocha AI tmux 工作台�
   - `Alt+1`–`Alt+9`：直接切換分頁。
   - 內建自動安裝 TPM 外掛：`tpm`、`tmux-resurrect`、`tmux-continuum`（每 15 分鐘自動存快照與重開機還原）。
 - `coo/`：其餘個人終端、alacritty、`.gitconfig`、NvChad 與字型設定檔。
-- `coo/windows/`：Windows 11 桌面必備配置與腳本（`alacritty.toml` Catppuccin Mocha 無邊框設定、`install-altsnap.ps1` 免管理員安裝官方 `RamonUnch/AltSnap`）。
+- `coo/windows/`：Windows 11 一鍵建置與桌面配置（`setup.ps1` 總入口、`alacritty.toml` Catppuccin Mocha 無邊框設定、`install-altsnap.ps1` 免管理員安裝官方 `RamonUnch/AltSnap` 並綁定 Win 鍵）。
 
 ## 用法
 
@@ -38,14 +38,27 @@ cd ~/pure
 ./launch.sh --recorder --bundle ~/comrouter-state-YYYYMMDD-HHMMSS.tar.gz
 ```
 
-## Windows 11 桌面工具（無邊框終端必備）
+## Windows 11 一鍵建置（任何新機直接套用）
 
-- **AltSnap**（[`RamonUnch/AltSnap`](https://github.com/RamonUnch/AltSnap)）：搭配無邊框 Alacritty（`alacritty.toml` `[window]` 設 `decorations = "None"`），在視窗任何位置按 **`Alt + 左鍵`** 直接拖曳、**`Alt + 右鍵`** 縮放、**`Win + 方向鍵`** 貼齊螢幕。
-  - **方式 A（免管理員、自動建開機自啟，推薦）**：
-    ```powershell
-    powershell -NoProfile -ExecutionPolicy Bypass -File .\coo\windows\install-altsnap.ps1
-    ```
-  - **方式 B（winget）**：
-    ```powershell
-    winget install --id RamonUnch.AltSnap --accept-package-agreements --accept-source-agreements
-    ```
+一次完成 **Alacritty（無邊框 Catppuccin Mocha + 直連 SSH）＋ Cascadia Mono 字體 ＋ 官方 AltSnap（免管理員、開機自啟）**，全部冪等、不彈 UAC、遇 `winget` 不可用自動改抓官方 GitHub Portable 版。
+
+- **遠端一行直接安裝（任何新 Windows 11，免先 clone）**：
+  ```powershell
+  irm https://raw.githubusercontent.com/ssyuand/pure/main/coo/windows/setup.ps1 | iex
+  ```
+- **本地 clone 執行（可自訂參數）**：
+  ```powershell
+  powershell -NoProfile -ExecutionPolicy Bypass -File .\coo\windows\setup.ps1
+  # 自訂目標主機或保留視窗邊框：
+  powershell -NoProfile -ExecutionPolicy Bypass -File .\coo\windows\setup.ps1 -SshHost 192.168.10.2 -SshUser syuan
+  powershell -NoProfile -ExecutionPolicy Bypass -File .\coo\windows\setup.ps1 -FullDecorations
+  ```
+- **單獨安裝／更新 AltSnap（[`RamonUnch/AltSnap`](https://github.com/RamonUnch/AltSnap)）**：
+  ```powershell
+  powershell -NoProfile -ExecutionPolicy Bypass -File .\coo\windows\install-altsnap.ps1
+  ```
+- **無邊框操作與防衝突鍵位設計**：
+  - **`Win + 左鍵`** 拖曳視窗、**`Win + 右鍵`** 縮放視窗、**`Win + 方向鍵`** 貼齊螢幕（刻意改綁 `Win` 鍵 `Hotkeys=5B 5C`，徹底避免與 tmux 的 `Alt+s` / `Alt+a` / `Alt+1..9` 衝突）。
+  - 自動套用 `AutoFocus=1`（拖曳無邊框 Alacritty 後自動聚焦）與 `Killkeys=09 2E 20`（放行 `Win+Tab` / `Del` / `Win+Space` 切輸入法）。
+  - `alacritty.toml` 已停用預設 `Ctrl+Shift+Space`（Vi Mode），避免台灣微軟注音按 `Ctrl+Space` 切中英時誤觸而鎖死輸入。
+  - 內建常用快捷鍵：`Ctrl+Shift+P` 開本機 PowerShell、`Ctrl+Shift+N` 開新視窗、`F11` 切換全螢幕。
