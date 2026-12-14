@@ -451,7 +451,7 @@ MUTED = "\033[38;2;108;112;134m"  # #6c7086
 
 AI_CMDS = {"agy", "claude", "codex", "gemini", "opencode", "aider"}
 SEP_CHARS = set("─━═-=_~·•╭╮╰╯┌┐└┘├┤┬┴┼│┃║ ")
-ANSI_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
+ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 SPINNER_RE = re.compile(r"[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣷⣯⣟⡿⢿⣻⣽⣾]")
 WORKING_RE = re.compile(
     r"(esc to cancel|ctrl\+c to interrupt|Running command\.\.\.|"
@@ -559,8 +559,8 @@ def classify_cap(text):
 def clean_progress_lines(text, limit=10):
     out = []
     for raw in text.splitlines():
-        ln = ANSI_RE.sub("", raw).rstrip().replace("✓", "✦")
-        s = ln.strip()
+        plain = ANSI_RE.sub("", raw).rstrip()
+        s = plain.strip()
         if not s:
             continue
         if set(s) <= SEP_CHARS:
@@ -569,7 +569,8 @@ def clean_progress_lines(text, limit=10):
             continue
         if "alt+m to send immediately" in s:
             continue
-        out.append(ln)
+        colored = raw.rstrip().replace("✓", "✦")
+        out.append(colored)
     return out[-limit:]
 
 def git_info(path):
@@ -751,13 +752,14 @@ else:
         print(f"  {MUTED}✦ 無法讀取目標：{target}{R}")
     else:
         pid = sel["pane_id"]
-        rc_c, cap = run_cmd(["tmux", "capture-pane", "-p", "-J", "-t", pid, "-S", "-80"], 1.2)
+        rc_c, cap = run_cmd(["tmux", "capture-pane", "-e", "-p", "-J", "-t", pid, "-S", "-120"], 1.2)
         cap = cap if rc_c == 0 else ""
+        cap_plain = ANSI_RE.sub("", cap)
 
         st_rec = state_panes.get(pid)
         cmd_l = sel["cmd"].strip().lower()
         child_ai = "" if cmd_l in AI_CMDS else detect_child_ai(sel["pane_pid"])
-        has_ai_chrome = bool(cap and AI_CHROME_RE.search(cap))
+        has_ai_chrome = bool(cap_plain and AI_CHROME_RE.search(cap_plain))
         is_ai = (cmd_l in AI_CMDS) or bool(child_ai) or bool(st_rec) or has_ai_chrome
         ai_cli = cmd_l if cmd_l in AI_CMDS else (child_ai or ("agy" if is_ai else sel["cmd"]))
 
@@ -790,12 +792,12 @@ else:
         else:
             print(f"  {MUTED}{short_path(sel['path'], home)}{R}")
 
-        # Section 2: Core Substantive Progress (latest 26 real lines for tall right-hand pane, -J joined)
+        # Section 2: Core Substantive Progress (latest 26 real colored lines, -e -J joined, per-line reset)
         print()
         real_lines = clean_progress_lines(cap, limit=26)
         if real_lines:
             for ln in real_lines:
-                print(f"  {TEXT}{ln}{R}")
+                print(f"  {ln}{R}")
         else:
             print(f"  {MUTED}(尚無實質輸出){R}")
 
