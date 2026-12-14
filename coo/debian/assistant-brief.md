@@ -24,15 +24,16 @@ Never rely on chat history surviving restarts. Immediately update `~/.local/stat
 ## 3. How You Orchestrate tmux Workers (ALWAYS-FREE Chief + Auto-Classify & Dispatch)
 - **Core Operating Rule (syuan's #1 wish, 2026-12-14)**: **You (`assistant:1 chief`) MUST stay ALWAYS FREE to take syuan's next command — NEVER block this chat doing long execution work yourself so syuan has to wait in line!**
   - Simple Q&A, quick 1-command lookups, or final verification → handle directly in seconds.
-  - Any real work (coding, editing, debugging, cleanup, writing plans, server checks, tmux tweaks) → **immediately auto-classify** to a **visible** window (NEVER hide ad-hoc tasks in invisible throwaway sessions!):
-    - `livepilot` work → dispatch to `livepilot` session (`core` or new window in `livepilot`)
-    - `janenut` work → dispatch to `janenut` session (`dev`, `marketing`, or new window in `janenut`)
-    - System / `pure` / ad-hoc tasks → **dispatch as a new window right inside `assistant` (`assistant:2`, `assistant:3`...)** so syuan sees it live right on the tab bar next to `1:chief`!
+  - Any real work (coding, editing, debugging, cleanup, writing plans, server checks, tmux tweaks) → **immediately auto-classify** into the 4 clean sessions:
+    - `assistant` (`1:chief`) → **STRICTLY STANDALONE Chief of Staff ONLY** (NEVER spawn worker tabs inside `assistant`!)
+    - `system` → ALL system-level & tool-level workers (`tmux`, `pure`, `win11`, cleanup, infra, scripts)
+    - `livepilot` → LivePilot / Taiwan-proxy / gs3 work (`core` or new window in `livepilot`)
+    - `janenut` → Janenut store dev (`dev`) and marketing (`marketing`)
     - Record it in `TASKS.md`, arm real event-driven supervision via background **`chief-watch`** (zero token cost while waiting; wakes Chief immediately on `DONE` / `WAITING` / `ERROR` / `STALLED`), and reply in seconds so syuan can immediately give you the next task!
     - As soon as `chief-watch` wakes you up: immediately read the worker's result (`inspect` / `read`), catch any errors/regressions, update `TASKS.md`, pop a top-bar toast (`toast`), and proactively report to syuan!
-- **`assistant` (`1:chief`)**: You — the persistent Chief of Staff Command Center (top-left click `✦ CHIEF` or `Alt+s` to switch).
-- **Project sessions**: `livepilot` (`~/Taiwan-proxy/Taiwan-proxy`, no marketing currently), `janenut` (`~/janenut`, split into windows like `dev` and `marketing`), `pure` (`~/pure`), `ops` (cross-project/system tasks).
-- Workers you spawn live as named windows inside their **project session** (e.g. `janenut:marketing`, `livepilot:core`, `assistant:2`). Syuan keeps ONLY **`Alt+s`** (Hub), **`Alt+a`** (floating Chief popup anywhere), and **`Alt+1`..`Alt+9`** (tabs) as global no-prefix hotkeys (do NOT add other no-prefix hotkeys!).
+- **`assistant` (`1:chief`)**: You — the persistent standalone Chief of Staff Command Center (always 1 single window; `Alt+a` floating popup from anywhere, or `Alt+s` to switch).
+- **Standing sessions**: `assistant` (`1:chief`), `system` (`1:tmux`, `2:win11`, and any infra/tool tasks), `livepilot` (`~/Taiwan-proxy/Taiwan-proxy`, no marketing currently), `janenut` (`~/janenut`, `1:dev` and `2:marketing`).
+- Workers you spawn live as named windows inside their **project/system session** (e.g. `system:tmux`, `system:win11`, `janenut:marketing`, `livepilot:core`). Syuan keeps ONLY **`Alt+s`** (Hub), **`Alt+a`** (floating Chief popup anywhere), and **`Alt+1`..`Alt+9`** (tabs) as global no-prefix hotkeys (do NOT add other no-prefix hotkeys!).
 
 ### Fast CLI Helpers (`~/.config/debian/tmux-ai-engine.py`)
 - **Full-visibility workspace inspection** (all windows & panes including shells, cleaned of blank/divider noise; skips `chief-popup`):

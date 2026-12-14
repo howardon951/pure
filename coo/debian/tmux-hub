@@ -249,7 +249,7 @@ TEXT  = "\033[38;2;205;214;244m"  # Catppuccin Text      (#cdd6f4)
 SUB   = "\033[38;2;166;173;200m"  # Catppuccin Subtext0  (#a6adc8)
 MUTED = "\033[38;2;108;112;134m"  # Catppuccin Overlay0  (#6c7086)
 
-FIXED_ORDER = {"assistant": 0, "livepilot": 1, "janenut": 2}
+FIXED_ORDER = {"assistant": 0, "system": 1, "livepilot": 2, "janenut": 3}
 AI_CMDS = {"agy", "claude", "codex", "gemini", "opencode", "aider"}
 
 def pad(s, width, color="", prefix="", suffix=""):
@@ -344,8 +344,8 @@ for ln in sys.argv[1].splitlines():
         })
     elif kind == "proj":
         _, target, pname, pdesc, gs = cols
-        meta = f"({gs})  {pdesc}" if gs else pdesc
-        row = f"{MUTED}＋{R} {pad(pname, 17, MUTED)}  {pad('launch', 10, MUTED)}  {pad(meta, 46, MUTED)}"
+        meta = f"({gs})" if gs else pdesc
+        row = f"{MUTED}＋{R} {pad(pname, 15, MUTED)} {pad('launch', 8, MUTED)} {pad(meta, 18, MUTED)}"
         proj_rows.append(f"proj\t{target}\t{row}")
 
 def make_win_row(w, urgent=False):
@@ -370,21 +370,17 @@ def make_win_row(w, urgent=False):
     else:
         icon, st_col, st_txt = f"{MUTED}·{R}", MUTED, w["cmd"] or "shell"
 
-    snip = (ai.get("snippet") or "") if ai else ""
-    detail = snip if snip else short_path(w["path"], home)
-    detail_col = SUB if (st in ("waiting", "working", "done") or is_cur_w) else MUTED
-
     win_lbl = f"{wi}:{wn}"
     if urgent:
         row = (
-            f"{icon} {pad(f'{ws}:{win_lbl}', 19, PINK + B)}  "
-            f"{pad(st_txt, 10, st_col)}  {pad(detail, 44, SUB)}"
+            f"{icon} {pad(f'{ws}:{win_lbl}', 22, PINK + B)} "
+            f"{pad(st_txt, 10, st_col)}"
         )
     else:
         name_col = LAV + B if is_cur_w else (TEXT if st in ("waiting", "working", "done") else SUB)
         row = (
-            f"  {icon} {pad(win_lbl, 15, name_col)}  "
-            f"{pad(st_txt, 10, st_col)}  {pad(ws, 10, MUTED)}  {pad(detail, 34, detail_col)}"
+            f"  {icon} {pad(win_lbl, 16, name_col)} "
+            f"{pad(st_txt, 10, st_col)} {pad(ws, 10, MUTED)}"
         )
     return f"win\t{ws}:{wi}|{pane_id}\t{row}"
 
@@ -400,7 +396,7 @@ for s in sorted(sessions, key=lambda x: (FIXED_ORDER.get(x["name"], 99), x["name
 for line in urgent_rows:
     print(line)
 
-# 2. Fixed muscle-memory session tree: assistant -> livepilot -> janenut -> others
+# 2. Fixed muscle-memory session tree: assistant -> system -> livepilot -> janenut -> others
 sessions.sort(key=lambda x: (FIXED_ORDER.get(x["name"], 99), x["name"]))
 for s in sessions:
     name = s["name"]
@@ -426,7 +422,7 @@ for s in sessions:
         tag_parts.append(s["gs"])
     meta = " · ".join(tag_parts)
     hdr_col = LAV + B if s["is_cur"] else (MAUVE + B if name == "assistant" else TEXT + B)
-    hdr_row = f"{h_icon} {pad(name, 17, hdr_col)}  {pad('', 10)}  {pad(meta, 46, MUTED)}"
+    hdr_row = f"{h_icon} {pad(name, 14, hdr_col)} {pad(meta, 26, MUTED)}"
     print(f"sess\t{name}|{ai_pane}\t{hdr_row}")
 
     for w in sess_windows.get(name, []):
@@ -794,9 +790,9 @@ else:
         else:
             print(f"  {MUTED}{short_path(sel['path'], home)}{R}")
 
-        # Section 2: Core Substantive Progress (latest 12 real lines, -J joined, zero artificial summary)
+        # Section 2: Core Substantive Progress (latest 26 real lines for tall right-hand pane, -J joined)
         print()
-        real_lines = clean_progress_lines(cap, limit=12)
+        real_lines = clean_progress_lines(cap, limit=26)
         if real_lines:
             for ln in real_lines:
                 print(f"  {TEXT}{ln}{R}")
@@ -907,23 +903,24 @@ cmd_workspace() {
       prompt_new_workspace "$mode" "$cmd_file" && exit 0 || exit 0
     fi
 
-    local expect_keys="ctrl-n,ctrl-r,ctrl-x"
-    local hint="Enter 切換 │ Ctrl+N 新增 │ Ctrl+R 改名 │ Ctrl+X 關閉"
+    local expect_keys="n,ctrl-n,r,ctrl-r,x,ctrl-x"
+    local hint="j/k 上下 │ l/Enter 進入 │ h/q 關閉 │ J/K 捲右欄 │ n 新增 │ r 改名 │ x 關閉"
     if [[ "$mode" == "--popup" ]]; then
-      expect_keys="ctrl-n,ctrl-r,ctrl-x,ctrl-p,ctrl-s,ctrl-y,ctrl-k"
-      hint="Enter 切換 │ Ctrl+P 工具 │ Ctrl+S 傳訊 │ Ctrl+N 新增 │ Ctrl+X 關閉"
+      expect_keys="p,ctrl-p,s,ctrl-s,y,ctrl-y,ctrl-k,n,ctrl-n,r,ctrl-r,x,ctrl-x"
+      hint="j/k 上下 │ l/Enter 進入 │ h/q 關閉 │ J/K 捲右欄 │ s 傳令 │ y 放行 │ p 工具"
     fi
 
     local out key sel_line kind target
     out="$(
       printf '%s\n' "$rows" | fzf \
         "${FZF_THEME[@]}" \
+        --no-input \
         --delimiter=$'\t' \
         --with-nth=3 \
-        --prompt='✦ AI Hub > ' \
         --header="$hint" \
+        --bind='j:down,k:up,l:accept,h:abort,q:abort,g:first,G:last,J:preview-down,K:preview-up,ctrl-d:preview-half-page-down,ctrl-u:preview-half-page-up' \
         --preview="bash $(printf '%q' "$self") --live-board {1} {2}" \
-        --preview-window='bottom,38%,border-top,wrap' \
+        --preview-window='right,58%,border-left,wrap' \
         --expect="$expect_keys"
     )" || exit 0
 
@@ -949,11 +946,11 @@ cmd_workspace() {
     fi
 
     case "$key" in
-      ctrl-p)
+      p|ctrl-p)
         cmd_palette
         exit 0
         ;;
-      ctrl-s)
+      s|ctrl-s)
         [[ "$kind" == "sess" || "$kind" == "win" ]] || continue
         local msg=""
         printf '\n  %s✦ 傳送指令至 [%s]%s (留空取消): ' "$C_PURPLE" "$disp_lbl" "$C_RESET"
@@ -961,7 +958,7 @@ cmd_workspace() {
         [[ -z "$msg" ]] && continue
         "$HOME/.config/debian/tmux-ai-engine.py" send "$tgt_pane" "$msg" >/dev/null 2>&1 || true
         ;;
-      ctrl-y)
+      y|ctrl-y)
         [[ "$kind" == "sess" || "$kind" == "win" ]] || continue
         "$HOME/.config/debian/tmux-ai-engine.py" approve "$tgt_pane" >/dev/null 2>&1 || true
         ;;
@@ -969,10 +966,10 @@ cmd_workspace() {
         [[ "$kind" == "sess" || "$kind" == "win" ]] || continue
         "$HOME/.config/debian/tmux-ai-engine.py" cancel "$tgt_pane" >/dev/null 2>&1 || true
         ;;
-      ctrl-n)
+      n|ctrl-n)
         prompt_new_workspace "$mode" "$cmd_file" && [[ "$mode" == "--popup" ]] && exit 0 || true
         ;;
-      ctrl-r)
+      r|ctrl-r)
         [[ "$kind" == "sess" || "$kind" == "win" ]] || continue
         local new_name=""
         if [[ "$kind" == "win" ]]; then
@@ -995,7 +992,7 @@ cmd_workspace() {
           sleep 1
         fi
         ;;
-      ctrl-x)
+      x|ctrl-x)
         [[ "$kind" == "sess" || "$kind" == "win" ]] || continue
         if [[ "$kind" == "win" ]]; then
           if [[ "$win_ref" == "assistant:1" ]]; then
@@ -1105,14 +1102,27 @@ cmd_chief_popup() {
   tmux set-option -t "=chief-popup:" prefix2 None
   tmux set-option -t "=chief-popup:" key-table chief-popup
   tmux select-window -t "=chief-popup:1" 2>/dev/null || true
-  exec env -u TMUX tmux attach-session -t "=chief-popup" \; set-option -t "=chief-popup:" destroy-unattached on \; select-window -t "=chief-popup:1"
+  exec env -u TMUX tmux attach-session -t "=chief-popup" \; set-option -t "=chief-popup:" key-table chief-popup \; set-option -t "=chief-popup:" destroy-unattached on \; select-window -t "=chief-popup:1"
 }
 
 cmd_init_projects() {
+  local pure_dir="$HOME/pure"
+  local hermes_dir="$HOME/hermes"
   local lp_dir="$HOME/Taiwan-proxy/Taiwan-proxy"
   local jn_dir="$HOME/janenut"
+  [[ -d "$pure_dir" ]] || pure_dir="$HOME"
+  [[ -d "$hermes_dir" ]] || hermes_dir="$HOME"
   [[ -d "$lp_dir" ]] || lp_dir="$HOME"
   [[ -d "$jn_dir" ]] || jn_dir="$HOME"
+
+  if ! has_session "system"; then
+    tmux new-session -d -s "system" -c "$pure_dir" -n "tmux"
+    tmux new-window -d -t "=system:" -c "$hermes_dir" -n "win11"
+  else
+    if ! tmux list-windows -t "=system" -F '#{window_name}' 2>/dev/null | grep -qx "win11"; then
+      tmux new-window -d -t "=system:" -c "$hermes_dir" -n "win11"
+    fi
+  fi
 
   local lp_prompt="你是 LivePilot／Taiwan-proxy 專案的專責開發與維運工程師（livepilot:core）。請先讀 AGENTS.md、WORK-STATUS.md（前 80 行）、docs/00-start/BRIEF.md 與 server/netlog/backlog.json，徹底理解本專案架構、鐵律與最新狀態，然後用繁體中文精簡回報現況與待辦並待命。嚴格只讀：未獲指令前不改檔案、不動正式機 Mac VM、不打包發版。"
   local jn_dev_prompt="你是珍兒堅果專賣店（janenuts.com）的專責開發與維運工程師（janenut:dev）。請先讀 HANDOFF.md、README.md、data/shop.json，並跑 git status -s 與 git log -n 5 --oneline，徹底理解商店架構、金流規則（金鑰專店專用、不顯示個人姓名）與目前未提交改動，然後用繁體中文精簡回報現況並待命。嚴格只讀：未獲指令前不改檔案，也絕不可停止或重啟 janenut-web / janenut-tunnel。"
