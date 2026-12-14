@@ -487,6 +487,7 @@ NOISE_LINE_RE = re.compile(
     re.IGNORECASE,
 )
 LEADING_ANSI_WS_RE = re.compile(r"^((?:\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\))*)[ \t]+")
+LEADING_L_GLYPH_RE = re.compile(r"^((?:\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\))*)[⎿↳][ \t]*")
 BLOCK_START_PREFIXES = ("> ", "▸ ", "● ", "○ ", "## ", "### ")
 TOOL_LINE_PREFIXES = ("● ", "○ ", "⎿ ", "✦ ")
 
@@ -593,6 +594,7 @@ def clean_progress_lines(text, limit=30):
             out.append(("", ""))
 
         colored = lstrip_keep_ansi(raw.rstrip()).replace("✓", "✦")
+        colored = lstrip_keep_ansi(LEADING_L_GLYPH_RE.sub(r"\1", colored))
         out.append((s, colored))
         prev_blank = False
         prev_plain = s
@@ -952,6 +954,7 @@ cmd_workspace() {
       printf '%s\n' "$rows" | fzf \
         "${FZF_THEME[@]}" \
         --no-input \
+        --wrap-sign='' \
         --delimiter=$'\t' \
         --with-nth=3 \
         --header="$hint" \
