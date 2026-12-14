@@ -72,6 +72,31 @@ AI_CHROME_RE = re.compile(
     re.IGNORECASE,
 )
 
+SEPARATOR_CHARS = set("─━═-=_~·•╭╮╰╯┌┐└┘├┤┬┴┼│┃║ ")
+ERROR_IGNORE_RE = re.compile(
+    r"(no errors?|0 errors?|0 failed|0 failures?|without error|error-free|"
+    r"errors\.log|clear-errors|cmd_errors|log_error|log_fail|避免誤報|"
+    r"Traceback\s*/\s*Permission denied)",
+    re.IGNORECASE,
+)
+ERROR_LINE_SKIP_PREFIXES = (
+    ">", "❯", "$ ", "# ", "- ", "* ", "• ", "│", "╭", "╰", "┃", "║",
+    "+", "def ", "class ", "if ", "elif ", "return ", "print(",
+    "grep ", "rg ", "sed ", "awk ", "echo ", "cat ", "【",
+)
+ERROR_DETECT_RE = re.compile(
+    r"(?:^Traceback \(most recent call last\):|"
+    r"^fatal:\s+\S|:\s+fatal:\s+\S|"
+    r"^npm ERR!|"
+    r"^(?:FAIL|FAILED)\b(?:\s+\S|:\s*\S|\s*\()|"
+    r"^(?:[A-Za-z_]*Error|Exception):\s+\S|"
+    r"(?<![\"'=\w])Error:\s+\S|"
+    r"(?<![\"'])\bPermission denied\b(?![\"'])|"
+    r"(?<![\"'])\bcommand not found\b(?![\"'])|"
+    r"(?<![\"'])\bSegmentation fault\b(?![\"']))"
+)
+STALLED_SECONDS = 300
+
 
 AI_ICONS = {
     "agy": "✦",
@@ -87,13 +112,13 @@ def ai_icon_for(cmd):
     return AI_ICONS.get((cmd or "").strip().lower(), "✦")
 
 
-def run_tmux(*args, log_fail=False):
+def run_tmux(*args, log_fail=False, timeout=1.5):
     try:
         r = subprocess.run(
             ["tmux", *args],
             capture_output=True,
             text=True,
-            timeout=1.5,
+            timeout=timeout,
         )
         if log_fail and r.returncode != 0:
             err = (r.stderr or "").strip()
@@ -551,6 +576,336 @@ def cmd_capture(target, lines=80):
     sys.stdout.write(out)
 
 
+def _short_path(path):
+    home = os.path.expanduser("~")
+    if path == home:
+        return "~"
+    if path.startswith(home + os.sep):
+        return "~" + path[len(home):]
+    return path
+
+
+def _is_separator_line(line):
+    s = line.strip()
+    if not s:
+        return True
+    return set(s) <= SEPARATOR_CHARS
+
+
+def clean_substantive_lines(text, max_lines):
+    cleaned = []
+    for raw in text.splitlines():
+        ln = raw.rstrip()
+        if not ln.strip() or _is_separator_line(ln):
+            continue
+        cleaned.append(ln)
+    return cleaned[-max_lines:] if max_lines > 0 else cleaned
+
+
+def compress_blank_lines(text):
+    out = []
+    prev_blank = True
+    for raw in text.splitlines():
+        ln = raw.rstrip()
+        if not ln.strip():
+            if not prev_blank:
+                out.append("")
+                prev_blank = True
+        else:
+            out.append(ln)
+            prev_blank = False
+    while out and not out[-1]:
+        out.pop()
+    return "\n".join(out) + ("\n" if out else "")
+
+
+def list_all_panes(session_filter=None):
+    fmt = (
+        "#{pane_id}\t#{window_id}\t#{session_name}\t#{window_index}\t#{window_name}\t"
+        "#{pane_index}\t#{pane_current_command}\t#{pane_current_path}\t#{pane_title}"
+    )
+    rc, out = run_tmux("list-panes", "-a", "-F", fmt, timeout=3.0)
+    if rc != 0:
+        return []
+    panes = []
+    for ln in out.splitlines():
+        parts = ln.split("\t")
+        if len(parts) < 9:
+            continue
+        pane_id, win_id, sess, win_idx, win_name, pane_idx, cmd, path, title = parts[:9]
+        if sess == "chief-popup":
+            continue
+        if session_filter and sess != session_filter:
+            continue
+        panes.append(
+            {
+                "pane_id": pane_id,
+                "window_id": win_id,
+                "session": sess,
+                "window_index": win_idx,
+                "window_name": win_name,
+                "pane_index": pane_idx,
+                "target": f"{sess}:{win_idx}.{pane_idx}",
+                "cmd": cmd,
+                "path": path,
+                "title": title,
+            }
+        )
+    return panes
+
+
+def cmd_inspect(args):
+    session_filter = None
+    lines_arg = None
+    as_json = False
+
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok == "--json":
+            as_json = True
+        elif tok == "--lines":
+            if i + 1 >= len(args) or not args[i + 1].isdigit():
+                print("Error: --lines requires a positive integer", file=sys.stderr)
+                sys.exit(1)
+            lines_arg = int(args[i + 1])
+            i += 1
+        elif tok.startswith("--lines="):
+            val = tok.split("=", 1)[1]
+            if not val.isdigit():
+                print("Error: --lines requires a positive integer", file=sys.stderr)
+                sys.exit(1)
+            lines_arg = int(val)
+        elif tok.startswith("-"):
+            print(f"Error: unknown option '{tok}'", file=sys.stderr)
+            sys.exit(1)
+        elif session_filter is None:
+            session_filter = tok
+        else:
+            print(f"Error: unexpected argument '{tok}'", file=sys.stderr)
+            sys.exit(1)
+        i += 1
+
+    if session_filter == "chief-popup":
+        print("Error: session 'chief-popup' is internal and excluded", file=sys.stderr)
+        sys.exit(1)
+
+    default_lines = 60 if session_filter else 25
+    n_lines = max(1, min(lines_arg if lines_arg is not None else default_lines, 2000))
+
+    panes = list_all_panes(session_filter=session_filter)
+    if session_filter and not panes:
+        print(f"Error: session not found: {session_filter}", file=sys.stderr)
+        sys.exit(1)
+
+    ai_by_pane = {a["pane_id"]: a for a in scan_all(notify=False)}
+    capture_depth = max(n_lines * 3, 120)
+
+    sessions_order = []
+    sessions_map = {}
+
+    for p in panes:
+        ai = ai_by_pane.get(p["pane_id"])
+        ai_status = ai["status"] if ai else "shell"
+        elapsed = ai["elapsed"] if ai else 0
+        elapsed_str = ai["elapsed_str"] if ai else "-"
+        resolved_cmd = ai["cmd"] if ai else p["cmd"]
+
+        rc_cap, cap = run_tmux("capture-pane", "-p", "-J", "-t", p["pane_id"], "-S", f"-{capture_depth}", timeout=3.0)
+        content = clean_substantive_lines(cap, n_lines) if rc_cap == 0 else []
+
+        pane_entry = {
+            "target": p["target"],
+            "pane_id": p["pane_id"],
+            "session": p["session"],
+            "window_index": p["window_index"],
+            "window_name": p["window_name"],
+            "pane_index": p["pane_index"],
+            "path": p["path"],
+            "cmd": resolved_cmd,
+            "ai_status": ai_status,
+            "elapsed": elapsed,
+            "elapsed_str": elapsed_str,
+            "content": content,
+        }
+
+        sess_name = p["session"]
+        if sess_name not in sessions_map:
+            s_obj = {"session": sess_name, "windows": [], "_win_map": {}}
+            sessions_map[sess_name] = s_obj
+            sessions_order.append(s_obj)
+        s_obj = sessions_map[sess_name]
+
+        wkey = (p["window_index"], p["window_name"])
+        if wkey not in s_obj["_win_map"]:
+            w_obj = {
+                "window_index": p["window_index"],
+                "window_name": p["window_name"],
+                "panes": [],
+            }
+            s_obj["_win_map"][wkey] = w_obj
+            s_obj["windows"].append(w_obj)
+        s_obj["_win_map"][wkey]["panes"].append(pane_entry)
+
+    clean_sessions = []
+    for s_obj in sessions_order:
+        clean_sessions.append({"session": s_obj["session"], "windows": s_obj["windows"]})
+
+    if as_json:
+        payload = {
+            "session_filter": session_filter,
+            "lines": n_lines,
+            "sessions": clean_sessions,
+        }
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+
+    if not clean_sessions:
+        print("(no active tmux sessions)")
+        return
+
+    for s_obj in clean_sessions:
+        w_cnt = len(s_obj["windows"])
+        p_cnt = sum(len(w["panes"]) for w in s_obj["windows"])
+        print(f"=== SESSION: {s_obj['session']} ({w_cnt}w/{p_cnt}p) ===")
+        for w_obj in s_obj["windows"]:
+            for pe in w_obj["panes"]:
+                st = f"{pe['ai_status']} {pe['elapsed_str']}" if pe["ai_status"] != "shell" else "shell"
+                print(
+                    f"── {pe['target']} ({pe['pane_id']}) | win={pe['window_name']} | "
+                    f"cmd={pe['cmd']} | status={st} | path={_short_path(pe['path'])}"
+                )
+                if pe["content"]:
+                    for ln in pe["content"]:
+                        print(f"  {ln}")
+                else:
+                    print("  (empty)")
+        print()
+
+
+def cmd_read(target, lines_str=None):
+    if not target:
+        print("Error: target required", file=sys.stderr)
+        sys.exit(1)
+    n = 200
+    if lines_str is not None:
+        if not str(lines_str).isdigit():
+            print(f"Error: lines must be a positive integer, got '{lines_str}'", file=sys.stderr)
+            sys.exit(1)
+        n = int(lines_str)
+    n = max(1, min(n, 2000))
+
+    rc_meta, meta = run_tmux(
+        "display-message", "-p", "-t", target,
+        "#{session_name}:#{window_index}.#{pane_index}\t#{pane_id}\t#{window_name}\t#{pane_current_command}\t#{pane_current_path}",
+    )
+    parts = meta.strip().splitlines()[0].split("\t") if (rc_meta == 0 and meta.strip()) else []
+    r_pane = parts[1] if len(parts) > 1 else ""
+    if not r_pane:
+        print(f"Error: target not found: {target}", file=sys.stderr)
+        sys.exit(1)
+
+    rc, out = run_tmux("capture-pane", "-p", "-J", "-t", r_pane, "-S", f"-{n}", log_fail=True, timeout=3.0)
+    if rc != 0:
+        print(f"Error: cannot read target '{target}'", file=sys.stderr)
+        sys.exit(1)
+
+    r_target = parts[0] if len(parts) > 0 else target
+    r_win = parts[2] if len(parts) > 2 else ""
+    r_cmd = parts[3] if len(parts) > 3 else ""
+    r_path = _short_path(parts[4]) if len(parts) > 4 else ""
+
+    compressed = compress_blank_lines(out)
+    print(f"# {r_target} ({r_pane}) | win={r_win} | cmd={r_cmd} | path={r_path} | depth={n}")
+    sys.stdout.write(compressed)
+
+
+def detect_error_line(text):
+    """Return the most recent genuine error line from pane output, filtering prompts/code/benign text."""
+    lines = clean_substantive_lines(text, 35)
+    for ln in reversed(lines):
+        s = ln.strip()
+        if not s or len(s) > 300:
+            continue
+        if s.startswith(ERROR_LINE_SKIP_PREFIXES):
+            continue
+        if ERROR_IGNORE_RE.search(s):
+            continue
+        # Skip shell command prompt lines like "user@host:~/dir$ cmd ..."
+        if re.match(r"^[a-zA-Z0-9._-]+@[a-zA-Z0-9._-]+:.*[$#]\s", s):
+            continue
+        # Skip numbered markdown/prompt instructions like "1. ... Error: ..."
+        if re.match(r"^\d+[.)]\s", s):
+            continue
+        if ERROR_DETECT_RE.search(s):
+            return s[:120] + ("…" if len(s) > 120 else "")
+    return ""
+
+
+def cmd_audit(as_json=False):
+    panes = list_all_panes()
+    ai_by_pane = {a["pane_id"]: a for a in scan_all(notify=False)}
+
+    findings = {
+        "WAITING": [],
+        "ERROR": [],
+        "DONE": [],
+        "STALLED": [],
+    }
+
+    for p in panes:
+        ai = ai_by_pane.get(p["pane_id"])
+        ai_status = ai["status"] if ai else "shell"
+        elapsed = ai["elapsed"] if ai else 0
+        elapsed_str = ai["elapsed_str"] if ai else "-"
+        snippet = ai["snippet"] if ai else ""
+
+        base = {
+            "target": p["target"],
+            "pane_id": p["pane_id"],
+            "session": p["session"],
+            "window_name": p["window_name"],
+            "cmd": ai["cmd"] if ai else p["cmd"],
+            "ai_status": ai_status,
+            "elapsed": elapsed,
+            "elapsed_str": elapsed_str,
+        }
+
+        if ai_status == "waiting":
+            findings["WAITING"].append({**base, "detail": snippet or "waiting for confirmation"})
+        elif ai_status == "done":
+            findings["DONE"].append({**base, "detail": snippet or "finished, awaiting review"})
+        elif ai_status == "working" and elapsed >= STALLED_SECONDS:
+            findings["STALLED"].append(
+                {**base, "detail": f"working for {elapsed_str} (>= {STALLED_SECONDS}s): {snippet}".strip()}
+            )
+
+        rc_cap, cap = run_tmux("capture-pane", "-p", "-J", "-t", p["pane_id"], "-S", "-45", timeout=2.0)
+        if rc_cap == 0 and cap:
+            err_line = detect_error_line(cap)
+            if err_line:
+                findings["ERROR"].append({**base, "detail": err_line})
+
+    total = sum(len(v) for v in findings.values())
+
+    if as_json:
+        print(json.dumps({"ok": total == 0, "total": total, "findings": findings}, ensure_ascii=False, indent=2))
+        return
+
+    if total == 0:
+        print("✓ All clear")
+        return
+
+    for cat in ("WAITING", "ERROR", "DONE", "STALLED"):
+        items = findings[cat]
+        if not items:
+            continue
+        print(f"[{cat}] ({len(items)})")
+        for it in items:
+            el = f", {it['elapsed_str']}" if it["ai_status"] != "shell" else ""
+            print(f"  - {it['target']} ({it['pane_id']}, {it['window_name']}, {it['cmd']}{el}) — {it['detail']}")
+
+
 def cmd_dismiss(target):
     """Close a finished worker tab; refuses to close Chief of Staff (assistant:1)."""
     if not target:
@@ -600,6 +955,12 @@ def main():
     elif sub == "capture" and len(sys.argv) >= 3:
         n = int(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[3].isdigit() else 80
         cmd_capture(sys.argv[2], n)
+    elif sub == "inspect":
+        cmd_inspect(sys.argv[2:])
+    elif sub == "read" and len(sys.argv) >= 3:
+        cmd_read(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else None)
+    elif sub == "audit":
+        cmd_audit(as_json="--json" in sys.argv[2:])
     elif sub == "dismiss" and len(sys.argv) >= 3:
         cmd_dismiss(sys.argv[2])
     elif sub == "log" and len(sys.argv) >= 4:
@@ -611,7 +972,8 @@ def main():
         cmd_clear_errors()
     else:
         print(
-            "Usage: tmux-ai-engine.py [status|jump|json|mark-read|send|approve|cancel|"
+            "Usage: tmux-ai-engine.py [status|jump|json|inspect [session] [--lines N] [--json]|"
+            "read <target> [lines]|audit [--json]|mark-read|send|approve|cancel|"
             "dispatch <session> <window> <dir> <cli> [prompt]|capture <target> [lines]|dismiss <target>|"
             "log|errors|clear-errors]",
             file=sys.stderr,

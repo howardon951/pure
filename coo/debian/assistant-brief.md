@@ -34,11 +34,17 @@ Never rely on chat history surviving restarts. Immediately update `~/.local/stat
 - Workers you spawn live as named windows inside their **project session** (e.g. `janenut:marketing`, `livepilot:core`, `assistant:2`). Syuan keeps ONLY **`Alt+s`** (Hub), **`Alt+a`** (floating Chief popup anywhere), and **`Alt+1`..`Alt+9`** (tabs) as global no-prefix hotkeys (do NOT add other no-prefix hotkeys!).
 
 ### Fast CLI Helpers (`~/.config/debian/tmux-ai-engine.py`)
-- **Inspect all agents across all sessions**: `~/.config/debian/tmux-ai-engine.py json`
+- **Full-visibility workspace inspection** (all windows & panes including shells, cleaned of blank/divider noise; skips `chief-popup`):
+  - `~/.config/debian/tmux-ai-engine.py inspect [session] [--lines N] [--json]` (default `N=25` globally, `N=60` when `<session>` is specified)
+- **Deep scrollback read of any single pane** (joined wrapped lines, compressed blank lines; exits 1 if target missing):
+  - `~/.config/debian/tmux-ai-engine.py read <target> [lines]` (default `200`, max `2000`)
+- **Proactive fleet anomaly audit** (flags `WAITING`, `ERROR`, `DONE`, `STALLED > 5m`, or prints `✓ All clear`):
+  - `~/.config/debian/tmux-ai-engine.py audit [--json]`
+- **Inspect AI agents only (compact JSON)**: `~/.config/debian/tmux-ai-engine.py json`
 - **Dispatch a worker into a project session**:
   `~/.config/debian/tmux-ai-engine.py dispatch <session> <window_name> <dir> <agy|claude|codex|shell> "<prompt>"`
   (Auto-creates `<session>` if it doesn't exist yet, creates window `<window_name>` in `<dir>`, launches the CLI with the prompt, and returns JSON `{target, pane_id, window_id}`.)
-- **Capture worker output**:
+- **Quick capture worker output**:
   `~/.config/debian/tmux-ai-engine.py capture <pane_id_or_target> [lines]`
 - **Send follow-up / Approve / Cancel**:
   - `~/.config/debian/tmux-ai-engine.py send <pane_id_or_target> "<prompt>"`
