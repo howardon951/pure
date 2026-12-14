@@ -65,7 +65,7 @@ PROJECTS=(
 )
 
 has_session() {
-  tmux has-session -t "=$1" 2>/dev/null
+  tmux list-sessions -F '#{session_name}' 2>/dev/null | grep -qxF -- "$1"
 }
 
 next_auto_name() {
@@ -1595,31 +1595,57 @@ if rc_srv == 0:
             if len(parts) >= 3:
                 cname, cterm, cfeat = parts[0], parts[1], parts[2]
                 has_m = "mouse" in cfeat.split(",")
-                results.append(("滑鼠", "PASS" if has_m else "FAIL", f"終端 {cname}", f"{cterm} ({'mouse✓' if has_m else '無mouse'})"))
+                results.append(("滑鼠", "PASS" if has_m else "FAIL", f"終端 {cname}", f"{cterm} ({'mouse' if has_m else '無mouse'})"))
     else:
         results.append(("滑鼠", "WARN", "連線終端", "目前無 client 連線"))
 
     _, keys_root = run_out(["tmux", "list-keys", "-T", "root"])
-    needed = ["WheelUpPane", "MouseDown1Pane", "MouseDrag1Pane", "MouseDown1Status", "MouseDown1StatusLeft", "MouseDown1StatusRight", "MouseDown3Pane", "close_"]
+    needed = ["WheelUpPane", "MouseDown1Pane", "MouseDrag1Pane", "MouseDown1Status", "MouseDown1StatusLeft", "MouseDown1StatusRight", "MouseDown3Pane"]
     missing = [k for k in needed if k not in keys_root]
-    results.append(("滑鼠", "PASS" if not missing else "FAIL", "滑鼠事件綁定", "全部 8 項綁定完整" if not missing else f"缺少：{', '.join(missing)}"))
+    results.append(("滑鼠", "PASS" if not missing else "FAIL", "滑鼠事件綁定", "全部 7 項綁定完整" if not missing else f"缺少：{', '.join(missing)}"))
 
-    # Status bar & tab X format + leak check + speed
+    # Architecture checks: top status bar, no X/close_, zero orange, 13 root hotkeys, chief-popup lock
+    _, pos_val = run_out(["tmux", "show-options", "-gqv", "status-position"])
+    results.append(("工作列", "PASS" if pos_val == "top" else "FAIL", "狀態列位置", f"status-position={pos_val or 'unset'}"))
+
     _, fmt0 = run_out(["tmux", "show-options", "-gqv", "status-format[0]"])
     _, fmt0_exp = run_out(["tmux", "display-message", "-p", "#{T:status-format[0]}"])
-    has_close_tab = "range=user|close_#{window_index}" in fmt0
-    has_num_cmp = "#{e|>=:#{client_width},95}" in fmt0
-    no_fmt_leak = ("bg=#" not in re.sub(r"#\[[^\]]*\]", "", fmt0_exp)) and ("range=user|close_1" in fmt0_exp)
-    results.append(("工作列", "PASS" if (has_close_tab and has_num_cmp and no_fmt_leak) else "FAIL", "分頁 [×] 與面板格式", "close_N + 展開無異常" if (has_close_tab and has_num_cmp and no_fmt_leak) else "格式語法異常"))
+    no_tab_x = ("×" not in fmt0) and ("close_" not in fmt0)
+    no_fmt_leak = "bg=#" not in re.sub(r"#\[[^\]]*\]", "", fmt0_exp)
+    results.append(("工作列", "PASS" if (no_tab_x and no_fmt_leak) else "FAIL", "極簡分頁格式", "無 × 且展開無異常" if (no_tab_x and no_fmt_leak) else "格式語法異常或殘留 ×"))
+
+    orange_hex = "#" + "fab387"
+    orange_hits = []
+    for fname in ("tmux.conf", "tmux-ai-engine.py", "tmux-hub"):
+        fpath = os.path.join(home, ".config/debian", fname)
+        try:
+            with open(fpath, "r", encoding="utf-8", errors="ignore") as f:
+                if orange_hex in f.read():
+                    orange_hits.append(fname)
+        except OSError:
+            pass
+    results.append(("配色", "PASS" if not orange_hits else "FAIL", "冷調 Catppuccin", "零橘色" if not orange_hits else f"殘留橘色：{', '.join(orange_hits)}"))
+
+    non_mouse_root = [
+        ln for ln in keys_root.splitlines()
+        if ln.strip() and not re.search(r"Mouse|Wheel|Click", ln)
+    ]
+    results.append(("熱鍵", "PASS" if len(non_mouse_root) == 13 else "FAIL", "全域非滑鼠熱鍵", f"{len(non_mouse_root)} 條（預期 13）"))
+
+    rc_cp, cp_keys = run_out(["tmux", "list-keys", "-T", "chief-popup"])
+    cp_cnt = len([ln for ln in cp_keys.splitlines() if ln.strip()]) if rc_cp == 0 else 0
+    results.append(("熱鍵", "PASS" if cp_cnt > 0 else "FAIL", "chief-popup 鎖定表", f"{cp_cnt} 條綁定生效" if cp_cnt > 0 else "找不到 chief-popup 表"))
 
     t0 = time.monotonic()
     rc_st, st_out = run_out([self_path, "--status", home, "190"])
     ms = int((time.monotonic() - t0) * 1000)
-    results.append(("工作列", "PASS" if (rc_st == 0 and ms < 250) else "WARN", "--status 系統匣耗時", f"{ms}ms"))
+    results.append(("工作列", "PASS" if (rc_st == 0 and ms < 250) else "WARN", "--status 狀態列耗時", f"{ms}ms"))
 
-    # Real PTY mouse wheel probe on isolated temp session
+    # Real PTY mouse wheel probe on isolated temp session (check existence via list-sessions to avoid command-error)
     probe = "__doctor_probe"
-    subprocess.run(["tmux", "kill-session", "-t", probe], stderr=subprocess.DEVNULL)
+    _, existing_sess = run_out(["tmux", "list-sessions", "-F", "#{session_name}"])
+    if probe in existing_sess.splitlines():
+        subprocess.run(["tmux", "kill-session", "-t", f"={probe}"], stderr=subprocess.DEVNULL)
     rc_new, _ = run_out(["tmux", "new-session", "-d", "-s", probe, "seq 1 40; sleep 15"])
     if rc_new == 0:
         try:
@@ -1645,7 +1671,7 @@ if rc_srv == 0:
         except Exception as e:
             results.append(("滑鼠", "FAIL", "PTY 實測滾輪捲動", str(e)[:40]))
         finally:
-            subprocess.run(["tmux", "kill-session", "-t", probe], stderr=subprocess.DEVNULL)
+            subprocess.run(["tmux", "kill-session", "-t", f"={probe}"], stderr=subprocess.DEVNULL)
 else:
     results.append(("滑鼠", "WARN", "tmux 伺服器", "目前未啟動（離線檢查）"))
 
@@ -1665,7 +1691,11 @@ else:
 # 5. ~/pure sync check
 pure_deb = os.path.join(home, "pure/coo/debian")
 if os.path.isdir(pure_deb):
-    rc_d, d_out = run_out(["diff", "-rq", "--exclude=.backups", "--exclude=backup-*", "--exclude=gitconfig", os.path.join(home, ".config/debian"), pure_deb])
+    rc_d, d_out = run_out([
+        "diff", "-rq",
+        "--exclude=.backups", "--exclude=backup-*", "--exclude=gitconfig", "--exclude=__pycache__",
+        os.path.join(home, ".config/debian"), pure_deb,
+    ])
     results.append(("同步", "PASS" if rc_d == 0 else "WARN", "~/pure 設定同步", "與本機完全一致" if rc_d == 0 else "本機與 ~/pure 有差異"))
 
 fails = sum(1 for _, lv, _, _ in results if lv == "FAIL")
@@ -1686,7 +1716,7 @@ summary_col = RED if fails else (YELLOW if warns else GREEN)
 print(f"  {summary_col}{B}  健檢結果：通過 {passes} 項  ·  警告 {warns} 項  ·  失敗 {fails} 項{R}\n")
 print(f"  {BLUE}┌{'─' * W}┐{R}")
 for grp, lv, lbl, det in results:
-    icon = f"{GREEN}✓ 通過{R}" if lv == "PASS" else (f"{YELLOW}! 警告{R}" if lv == "WARN" else f"{RED}✗ 失敗{R}")
+    icon = f"{GREEN}✦ 通過{R}" if lv == "PASS" else (f"{YELLOW}! 警告{R}" if lv == "WARN" else f"{RED}✗ 失敗{R}")
     line = f"{icon}  {CYAN}{pad(grp, 6)}{R} {pad(lbl, 22)} {D}{det}{R}"
     if dw(line) > W - 2:
         over = dw(line) - (W - 2)

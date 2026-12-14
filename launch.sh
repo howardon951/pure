@@ -76,6 +76,7 @@ install_dotfiles_and_tmux() {
   mkdir -p -m 700 "$HOME/.local/state/assistant" "$HOME/.local/state/tmux-ai"
 
   [ -f "$PURE_DIR/coo/bin/tmux-net-speed" ] && install_dotfile "$PURE_DIR/coo/bin/tmux-net-speed" "$HOME/.local/bin/tmux-net-speed" 755
+  [ -f "$PURE_DIR/coo/bin/chief-watch" ] && install_dotfile "$PURE_DIR/coo/bin/chief-watch" "$HOME/.local/bin/chief-watch" 755
   [ -f "$PURE_DIR/coo/.tmux.conf" ] && install_dotfile "$PURE_DIR/coo/.tmux.conf" "$HOME/.tmux.conf" 644
   [ -f "$PURE_DIR/coo/.gitconfig" ] && [ ! -e "$HOME/.gitconfig" ] && install_dotfile "$PURE_DIR/coo/.gitconfig" "$HOME/.gitconfig" 644
 

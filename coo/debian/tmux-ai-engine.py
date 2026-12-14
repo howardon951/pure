@@ -81,7 +81,7 @@ SEPARATOR_CHARS = set("─━═-=_~·•╭╮╰╯┌┐└┘├┤┬┴┼
 ERROR_IGNORE_RE = re.compile(
     r"(no errors?|0 errors?|0 failed|0 failures?|without error|error-free|"
     r"errors\.log|clear-errors|cmd_errors|log_error|log_fail|避免誤報|"
-    r"Traceback\s*/\s*Permission denied)",
+    r"Traceback\s*/\s*(?:Permission denied|fatal:)|fatal:\s*/\s*Permission denied)",
     re.IGNORECASE,
 )
 ERROR_LINE_SKIP_PREFIXES = (
@@ -252,6 +252,53 @@ def is_ai_pane_fast(cmd, title, prev_known):
     return prev_known
 
 
+def build_descendant_ai_map(pane_pids):
+    """Single ps call mapping pane_pid -> detected AI CLI among descendants (catches agy inside bash -lc)."""
+    result = {}
+    if not pane_pids:
+        return result
+    try:
+        r = subprocess.run(["ps", "-eo", "pid=,ppid=,comm="], capture_output=True, text=True, timeout=1.5)
+        if r.returncode != 0:
+            return result
+    except Exception:
+        return result
+
+    children = {}
+    comms = {}
+    for ln in r.stdout.splitlines():
+        parts = ln.strip().split(None, 2)
+        if len(parts) < 3:
+            continue
+        pid, ppid, comm = parts[0], parts[1], parts[2].strip().lower()
+        children.setdefault(ppid, []).append(pid)
+        comms[pid] = comm
+
+    for root_pid in pane_pids:
+        if not root_pid:
+            continue
+        stack = [root_pid]
+        seen = {root_pid}
+        found = ""
+        while stack:
+            cur = stack.pop()
+            c = comms.get(cur, "")
+            if c in AI_CMDS:
+                found = c
+                break
+            for ch in children.get(cur, ()):
+                if ch not in seen:
+                    seen.add(ch)
+                    stack.append(ch)
+        if found:
+            result[root_pid] = found
+    return result
+
+
+def is_chief_pane(sess, win_idx):
+    return sess == "assistant" and str(win_idx) == "1"
+
+
 def classify_pane_output(text):
     lines = [ln.rstrip() for ln in text.splitlines() if ln.strip()]
     tail = "\n".join(lines[-8:])
@@ -285,11 +332,26 @@ def scan_all(notify=False):
     fmt = (
         "#{pane_id}\t#{window_id}\t#{session_name}\t#{window_index}\t#{window_name}\t"
         "#{pane_index}\t#{pane_current_command}\t#{pane_current_path}\t"
-        "#{pane_title}\t#{session_attached}\t#{window_active}\t#{pane_active}"
+        "#{pane_title}\t#{session_attached}\t#{window_active}\t#{pane_active}\t#{pane_pid}"
     )
     rc, out = run_tmux("list-panes", "-a", "-F", fmt)
     if rc != 0:
         return []
+
+    raw_rows = []
+    pane_pids = []
+    for ln in out.splitlines():
+        parts = ln.split("\t")
+        if len(parts) < 12:
+            continue
+        if parts[2] == "chief-popup":
+            continue
+        ppid = parts[12] if len(parts) > 12 else ""
+        raw_rows.append(parts[:12] + [ppid])
+        if ppid:
+            pane_pids.append(ppid)
+
+    desc_ai_map = build_descendant_ai_map(pane_pids)
 
     prev_state = load_state()
     prev_panes = prev_state.get("panes", {})
@@ -305,10 +367,7 @@ def scan_all(notify=False):
 
     all_window_ids = set()
 
-    for ln in out.splitlines():
-        parts = ln.split("\t")
-        if len(parts) < 12:
-            continue
+    for parts in raw_rows:
         (
             pane_id,
             win_id,
@@ -322,14 +381,14 @@ def scan_all(notify=False):
             sess_att,
             win_act,
             pane_act,
-        ) = parts[:12]
-
-        if sess == "chief-popup":
-            continue
+            pane_pid,
+        ) = parts
 
         all_window_ids.add(win_id)
         prev = prev_panes.get(pane_id, {})
-        if not is_ai_pane_fast(cmd, title, bool(prev)):
+        cmd_l = (cmd or "").strip().lower()
+        desc_cli = desc_ai_map.get(pane_pid, "")
+        if not (cmd_l in AI_CMDS or desc_cli or is_ai_pane_fast(cmd, title, bool(prev))):
             continue
 
         rc_cap, cap = run_tmux("capture-pane", "-p", "-J", "-t", pane_id, "-S", "-25")
@@ -337,12 +396,13 @@ def scan_all(notify=False):
             continue
 
         # If matched only via prev_known (e.g. AI exited back to bash), verify AI chrome still exists
-        if (cmd or "").strip().lower() not in AI_CMDS and not AI_CHROME_RE.search(cap):
+        if cmd_l not in AI_CMDS and not desc_cli and not AI_CHROME_RE.search(cap):
             continue
 
         raw_status = classify_pane_output(cap)
         snippet = extract_snippet(cap)
 
+        chief_self = is_chief_pane(sess, win_idx)
         prev_known = bool(prev)
         prev_status = prev.get("status", "idle")
         unread_done = bool(prev.get("unread_done", False))
@@ -350,7 +410,7 @@ def scan_all(notify=False):
         since = float(prev.get("since", now))
         last_err = prev.get("last_err", "")
         win_label = f"{sess}:{win_name}" if win_name else f"{sess}:{win_idx}"
-        is_bg = pane_id not in active_panes
+        is_bg = (pane_id not in active_panes) and (not chief_self)
 
         if raw_status == "working":
             unread_done = False
@@ -417,7 +477,7 @@ def scan_all(notify=False):
         if win_id not in win_best or prio[final_status] < prio[win_best[win_id]]:
             win_best[win_id] = final_status
 
-        resolved_cmd = cmd if (cmd or "").strip().lower() in AI_CMDS else "agy"
+        resolved_cmd = cmd_l if cmd_l in AI_CMDS else (desc_cli or "agy")
         results.append(
             {
                 "pane_id": pane_id,
@@ -553,7 +613,7 @@ def cmd_cancel(pane_id):
 
 def cmd_errors(limit=40):
     if not os.path.exists(ERROR_LOG) or os.path.getsize(ERROR_LOG) == 0:
-        print("✓ No errors recorded in", ERROR_LOG)
+        print("✦ No errors recorded in", ERROR_LOG)
         return
     with open(ERROR_LOG, "r", encoding="utf-8", errors="replace") as f:
         lines = f.readlines()
@@ -624,8 +684,9 @@ def cmd_dispatch(session, name, directory, cli, prompt):
 
     cmd_str = f"bash -lc {shlex.quote(inner)}"
     fmt = "#{session_name}:#{window_index}.#{pane_index}\t#{pane_id}\t#{window_id}\t#{window_name}"
-    rc_has, _ = run_tmux("has-session", "-t", f"={sess}")
-    if rc_has != 0:
+    rc_ls, ls_out = run_tmux("list-sessions", "-F", "#{session_name}")
+    existing_sessions = set(ls_out.splitlines()) if rc_ls == 0 else set()
+    if sess not in existing_sessions:
         rc, out = run_tmux("new-session", "-d", "-P", "-F", fmt, "-s", sess, "-n", win_name, "-c", target_dir, cmd_str, log_fail=True)
     else:
         rc, out = run_tmux("new-window", "-d", "-P", "-F", fmt, "-t", f"={sess}:", "-n", win_name, "-c", target_dir, cmd_str, log_fail=True)
@@ -940,6 +1001,8 @@ def collect_audit():
 
     for p in panes:
         session_windows.setdefault(p["session"], set()).add(p["window_id"])
+        if is_chief_pane(p["session"], p["window_index"]):
+            continue
         ai = ai_by_pane.get(p["pane_id"])
         ai_status = ai["status"] if ai else "shell"
         elapsed = ai["elapsed"] if ai else 0
@@ -985,7 +1048,7 @@ def cmd_audit(as_json=False):
         return
 
     if total == 0:
-        print("✓ All clear")
+        print("✦ All clear")
         return
 
     for cat in ("WAITING", "ERROR", "DONE", "STALLED"):
@@ -1192,7 +1255,7 @@ def cmd_fleet(remote=False, as_json=False):
     # a) tmux audit + sessions
     sess_str = ", ".join(f"{s}:{w}w" for s, w in sess_counts.items()) or "none"
     a_sum = (
-        "✓ All clear"
+        "✦ All clear"
         if sum(audit_counts.values()) == 0
         else " ".join(f"{k}={v}" for k, v in audit_counts.items() if v > 0)
     )
@@ -1407,7 +1470,188 @@ def cmd_usage(days=7, as_json=False):
         for item in friction:
             print(f"  ! [{item['kind']}] {item['a']} ↔ {item['b']} ({item['count']}x)")
     else:
-        print("  ✓ None detected")
+        print("  ✦ None detected")
+
+
+def _detect_watch_event(baseline, current_agents, cap_by_pane, now):
+    """Evaluate worker transitions against baseline; returns (event_dict_or_None, updated_baseline)."""
+    next_base = dict(baseline)
+    for a in current_agents:
+        sess = a.get("session", "")
+        win_idx = a.get("window_index", "")
+        if sess == "chief-popup" or is_chief_pane(sess, win_idx):
+            continue
+        pid = a["pane_id"]
+        st = a.get("status", "idle")
+        el = int(a.get("elapsed", 0))
+        cap = cap_by_pane.get(pid, "")
+        err_line = detect_error_line(cap) if cap else ""
+        recent = clean_substantive_lines(cap, 12) if cap else []
+
+        prev = baseline.get(pid)
+        if prev is None:
+            work_start = (now - el) if st == "working" else now
+            next_base[pid] = {
+                "status": st,
+                "work_start": work_start,
+                "last_err": err_line,
+                "stalled_reported": (st == "working" and el >= STALLED_SECONDS),
+            }
+            if st == "waiting":
+                return (
+                    {
+                        "event": "WAITING",
+                        "target": a["target"],
+                        "window_name": a["window_name"],
+                        "session": sess,
+                        "pane_id": pid,
+                        "elapsed_str": a.get("elapsed_str", "0s"),
+                        "detail": a.get("snippet") or "waiting for confirmation",
+                        "recent_lines": recent,
+                    },
+                    next_base,
+                )
+            continue
+
+        prev_st = prev.get("status", "idle")
+        work_start = prev.get("work_start", now)
+        if st == "working" and prev_st != "working":
+            work_start = now
+        prev_err = prev.get("last_err", "")
+        stalled_rep = bool(prev.get("stalled_reported", False))
+
+        event_payload = None
+        if st == "waiting" and prev_st != "waiting":
+            event_payload = {
+                "event": "WAITING",
+                "target": a["target"],
+                "window_name": a["window_name"],
+                "session": sess,
+                "pane_id": pid,
+                "elapsed_str": a.get("elapsed_str", "0s"),
+                "detail": a.get("snippet") or "waiting for confirmation",
+                "recent_lines": recent,
+            }
+        elif err_line and err_line != prev_err:
+            event_payload = {
+                "event": "ERROR",
+                "target": a["target"],
+                "window_name": a["window_name"],
+                "session": sess,
+                "pane_id": pid,
+                "elapsed_str": a.get("elapsed_str", "0s"),
+                "detail": err_line,
+                "recent_lines": recent,
+            }
+        elif prev_st == "working" and st in ("done", "idle") and (now - work_start) >= 3.0:
+            event_payload = {
+                "event": "DONE",
+                "target": a["target"],
+                "window_name": a["window_name"],
+                "session": sess,
+                "pane_id": pid,
+                "elapsed_str": fmt_elapsed(now - work_start),
+                "detail": a.get("snippet") or "worker finished",
+                "recent_lines": recent,
+            }
+        elif st == "working" and (now - work_start) >= STALLED_SECONDS and not stalled_rep:
+            stalled_rep = True
+            event_payload = {
+                "event": "STALLED",
+                "target": a["target"],
+                "window_name": a["window_name"],
+                "session": sess,
+                "pane_id": pid,
+                "elapsed_str": fmt_elapsed(now - work_start),
+                "detail": f"working >= {STALLED_SECONDS}s",
+                "recent_lines": recent,
+            }
+
+        next_base[pid] = {
+            "status": st,
+            "work_start": work_start,
+            "last_err": err_line,
+            "stalled_reported": stalled_rep if st == "working" else False,
+        }
+        if event_payload is not None:
+            return event_payload, next_base
+
+    return None, next_base
+
+
+def cmd_wait_event(args):
+    """Event-driven local supervisor: block until a worker triggers DONE/WAITING/ERROR/STALLED or timeout (rc=124)."""
+    timeout_s = 600.0
+    interval_s = 2.0
+
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok == "--timeout" and i + 1 < len(args):
+            timeout_s = max(1.0, float(args[i + 1]))
+            i += 2
+        elif tok.startswith("--timeout="):
+            timeout_s = max(1.0, float(tok.split("=", 1)[1]))
+            i += 1
+        elif tok == "--interval" and i + 1 < len(args):
+            interval_s = max(0.5, float(args[i + 1]))
+            i += 2
+        elif tok.startswith("--interval="):
+            interval_s = max(0.5, float(tok.split("=", 1)[1]))
+            i += 1
+        else:
+            i += 1
+
+    def capture_workers(agents):
+        caps = {}
+        for a in agents:
+            if a.get("session") == "chief-popup" or is_chief_pane(a.get("session", ""), a.get("window_index", "")):
+                continue
+            rc_c, cap = run_tmux("capture-pane", "-p", "-J", "-t", a["pane_id"], "-S", "-60", timeout=2.0)
+            caps[a["pane_id"]] = cap if rc_c == 0 else ""
+        return caps
+
+    t_start = time.monotonic()
+    deadline = t_start + timeout_s
+
+    # Build baseline snapshot
+    init_agents = scan_all(notify=False)
+    init_caps = capture_workers(init_agents)
+    now0 = time.time()
+    baseline = {}
+    for a in init_agents:
+        sess = a.get("session", "")
+        if sess == "chief-popup" or is_chief_pane(sess, a.get("window_index", "")):
+            continue
+        pid = a["pane_id"]
+        st = a.get("status", "idle")
+        el = int(a.get("elapsed", 0))
+        cap = init_caps.get(pid, "")
+        baseline[pid] = {
+            "status": st,
+            "work_start": (now0 - el) if st == "working" else now0,
+            "last_err": detect_error_line(cap) if cap else "",
+            "stalled_reported": (st == "working" and el >= STALLED_SECONDS),
+        }
+
+    while True:
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            print(json.dumps({"event": "timeout", "timeout": int(timeout_s)}, ensure_ascii=False))
+            sys.exit(124)
+        time.sleep(min(interval_s, remaining))
+        if time.monotonic() >= deadline:
+            # Final poll right at deadline before timing out
+            pass
+        cur_agents = scan_all(notify=False)
+        cur_caps = capture_workers(cur_agents)
+        ev, baseline = _detect_watch_event(baseline, cur_agents, cur_caps, time.time())
+        if ev is not None:
+            print(json.dumps(ev, ensure_ascii=False))
+            sys.exit(0)
+        if time.monotonic() >= deadline:
+            print(json.dumps({"event": "timeout", "timeout": int(timeout_s)}, ensure_ascii=False))
+            sys.exit(124)
 
 
 def cmd_dismiss(target):
@@ -1486,6 +1730,8 @@ def main():
         else:
             msg = " ".join(sys.argv[2:])
         cmd_toast(msg, dur)
+    elif sub == "wait-event":
+        cmd_wait_event(sys.argv[2:])
     elif sub == "dismiss" and len(sys.argv) >= 3:
         cmd_dismiss(sys.argv[2])
     elif sub == "log" and len(sys.argv) >= 4:
@@ -1499,7 +1745,7 @@ def main():
         print(
             "Usage: tmux-ai-engine.py [status|jump|json|inspect [session] [--lines N] [--json]|"
             "read <target> [lines]|audit [--json]|fleet [--remote] [--json]|track <event> [detail]|"
-            "usage [days] [--json]|toast <msg> [ms]|mark-read|send|approve|cancel|"
+            "usage [days] [--json]|toast <msg> [ms]|wait-event [--timeout N] [--interval N]|mark-read|send|approve|cancel|"
             "dispatch <session> <window> <dir> <cli> [prompt]|capture <target> [lines]|dismiss <target>|"
             "log|errors|clear-errors]",
             file=sys.stderr,
