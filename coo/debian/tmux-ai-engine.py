@@ -64,7 +64,8 @@ SPINNER_RE = re.compile(r"[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣷⣯⣟⡿⢿⣻⣽�
 WORKING_RE = re.compile(
     r"(esc to cancel|ctrl\+c to interrupt|Running command\.\.\.|"
     r"Thinking\.\.\.|Working\.\.\.|Generating\.\.\.|Searching\.\.\.|"
-    r"Reading\.\.\.|Editing\.\.\.|Planning\.\.\.)",
+    r"Reading\.\.\.|Editing\.\.\.|Planning\.\.\.|"
+    r"\b[1-9]\d*\s+task\(s\)\s*·\s*/tasks)",
     re.IGNORECASE,
 )
 WAITING_RE = re.compile(
