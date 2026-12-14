@@ -718,6 +718,52 @@ def scan_all(notify=False):
     return results
 
 
+def format_status_line(agents, chief_prefix=""):
+    if not agents:
+        return chief_prefix
+
+    total = len(agents)
+    active_items = []  # list of (color_hex, label) — waiting prioritized before working
+    seen = set()
+
+    for st_target, col, suffix in (("waiting", "#f38ba8", "!"), ("working", "#89dceb", "")):
+        for a in agents:
+            sess = a.get("session", "")
+            widx = a.get("window_index", "")
+            if sess == "chief-popup" or is_chief_pane(sess, widx):
+                continue
+            if a.get("status") != st_target:
+                continue
+            lbl = f"{sess}:{a.get('window_name') or widx}"
+            if lbl in seen:
+                continue
+            seen.add(lbl)
+            active_items.append((col, f"{lbl}{suffix}"))
+
+    done = sum(
+        1
+        for a in agents
+        if a.get("status") == "done"
+        and a.get("session") != "chief-popup"
+        and not is_chief_pane(a.get("session", ""), a.get("window_index", ""))
+    )
+
+    if active_items:
+        shown = active_items[:2]
+        extra = len(active_items) - len(shown)
+        names_fmt = "#[fg=#6c7086], ".join(f"#[fg={col}]{txt}" for col, txt in shown)
+        if extra > 0:
+            names_fmt += f" #[fg=#6c7086]+{extra}"
+        out = f"#[fg=#b4befe,bg=#181825]✦ {total} AI · {names_fmt}"
+        return f"{chief_prefix}#[range=user|ai_jump]{out}#[norange fg=#6c7086,bg=#181825] "
+    if done:
+        return (
+            f"{chief_prefix}#[range=user|ai_jump]#[fg=#cba6f7,bg=#181825]"
+            f"✦ #[fg=#b4befe]{total} AI#[fg=#cba6f7]·#[norange fg=#6c7086,bg=#181825] "
+        )
+    return f"{chief_prefix}#[range=user|ai_hub fg=#b4befe,bg=#181825]✦ {total} AI#[norange fg=#6c7086,bg=#181825] "
+
+
 def cmd_status():
     agents = scan_all(notify=True)
 
@@ -731,29 +777,9 @@ def cmd_status():
         else:
             chief_prefix = "#[range=user|chief_open fg=#f38ba8,bg=#181825]● #[fg=#cba6f7]Chief#[norange fg=#6c7086,bg=#181825]  "
 
-    if not agents:
-        if chief_prefix:
-            sys.stdout.write(chief_prefix)
-        return
-
-    total = len(agents)
-    waiting = sum(1 for a in agents if a["status"] == "waiting")
-    done = sum(1 for a in agents if a["status"] == "done")
-    working = sum(1 for a in agents if a["status"] == "working")
-
-    if waiting or working:
-        out = f"#[fg=#b4befe,bg=#181825]✦ {total} AI"
-        if waiting:
-            out += f" #[fg=#f38ba8]· {waiting}!"
-        if working:
-            out += f" #[fg=#89dceb]· {working}"
-        sys.stdout.write(f"{chief_prefix}#[range=user|ai_jump]{out}#[norange fg=#6c7086,bg=#181825] ")
-    elif done:
-        sys.stdout.write(
-            f"{chief_prefix}#[range=user|ai_jump]#[fg=#cba6f7,bg=#181825]✦ #[fg=#b4befe]{total} AI#[fg=#cba6f7]·#[norange fg=#6c7086,bg=#181825] "
-        )
-    else:
-        sys.stdout.write(f"{chief_prefix}#[range=user|ai_hub fg=#b4befe,bg=#181825]✦ {total} AI#[norange fg=#6c7086,bg=#181825] ")
+    out = format_status_line(agents, chief_prefix=chief_prefix)
+    if out:
+        sys.stdout.write(out)
 
 
 def cmd_jump():
@@ -2382,7 +2408,7 @@ def _detect_watch_event(baseline, current_agents, cap_by_pane, now, progress_int
 
 def cmd_wait_event(args):
     """Dual-track local supervisor: priority inbox.jsonl REPORT + screen DONE/WAITING/ERROR/STALLED/PROGRESS (rc=124 on timeout)."""
-    timeout_s = 600.0
+    timeout_s = 3600.0
     interval_s = 2.0
     progress_interval_s = 180.0
     inbox_path = INBOX_LOG
