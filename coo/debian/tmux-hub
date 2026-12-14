@@ -141,21 +141,35 @@ attach_or_switch() {
   fi
 }
 
+agy_boot_cmd() {
+  local prompt="$1"
+  local inner
+  printf -v inner 'command -v agy >/dev/null 2>&1 && agy --dangerously-skip-permissions -i %q; exec bash -l' "$prompt"
+  printf 'bash -lc %q' "$inner"
+}
+
 launch_project_or_session() {
   local name="$1" dir="$2" mode="$3" cmd_file="$4"
-  local main_cmd='command -v agy >/dev/null 2>&1 && agy --dangerously-skip-permissions; exec bash -l'
+  if [[ "$name" == "livepilot" || "$name" == "janenut" ]]; then
+    cmd_init_projects
+    attach_or_switch "$name" "$mode" "$cmd_file"
+    return
+  fi
+  local prompt="Read AGENTS.md, HANDOFF.md, or README.md (whichever exist) and run git status -s and git log -n 5 --oneline to understand this project. Summarize the current state briefly in Traditional Chinese and stay ready. Do not modify files or restart services until instructed."
+  local boot_cmd
+  boot_cmd="$(agy_boot_cmd "$prompt")"
   if has_session "$name"; then
     attach_or_switch "$name" "$mode" "$cmd_file"
     return
   fi
   if [[ "$mode" == "--popup" ]]; then
-    tmux new-session -d -s "$name" -c "$dir" -n "ai" "bash -lc '$main_cmd'"
+    tmux new-session -d -s "$name" -c "$dir" -n "ai" "$boot_cmd"
     tmux switch-client -t "=$name"
   elif [[ -n "$cmd_file" ]]; then
     printf 'project\t%s\t%s\n' "$name" "$dir" >"$cmd_file"
   else
     clear
-    exec tmux new-session -s "$name" -c "$dir" -n "ai" "bash -lc '$main_cmd'"
+    exec tmux new-session -s "$name" -c "$dir" -n "ai" "$boot_cmd"
   fi
 }
 
@@ -511,15 +525,19 @@ cmd_init_projects() {
   [[ -d "$lp_dir" ]] || lp_dir="$HOME"
   [[ -d "$jn_dir" ]] || jn_dir="$HOME"
 
+  local lp_prompt="你是 LivePilot／Taiwan-proxy 專案的專責開發與維運工程師（livepilot:core）。請先讀 AGENTS.md、WORK-STATUS.md（前 80 行）、docs/00-start/BRIEF.md 與 server/netlog/backlog.json，徹底理解本專案架構、鐵律與最新狀態，然後用繁體中文精簡回報現況與待辦並待命。嚴格只讀：未獲指令前不改檔案、不動正式機 Mac VM、不打包發版。"
+  local jn_dev_prompt="你是珍兒堅果專賣店（janenuts.com）的專責開發與維運工程師（janenut:dev）。請先讀 HANDOFF.md、README.md、data/shop.json，並跑 git status -s 與 git log -n 5 --oneline，徹底理解商店架構、金流規則（金鑰專店專用、不顯示個人姓名）與目前未提交改動，然後用繁體中文精簡回報現況並待命。嚴格只讀：未獲指令前不改檔案，也絕不可停止或重啟 janenut-web / janenut-tunnel。"
+  local jn_mkt_prompt="你是珍兒堅果專賣店（janenuts.com）的專責行銷人員（janenut:marketing）。請先讀 HANDOFF.md、data/shop.json、data/products.json 與 docs/marketing/（若已有檔案），徹底理解商品、賣點、語氣與既有行銷進度，然後用繁體中文精簡回報現況並待命。硬邊界：絕不修改網站程式（server/public/data/.env）、絕不停止網站服務、對外文案絕不出現個人姓名且不捏造銷量評價。"
+
   if ! has_session "livepilot"; then
-    tmux new-session -d -s "livepilot" -c "$lp_dir" -n "core"
+    tmux new-session -d -s "livepilot" -c "$lp_dir" -n "core" "$(agy_boot_cmd "$lp_prompt")"
   fi
   if ! has_session "janenut"; then
-    tmux new-session -d -s "janenut" -c "$jn_dir" -n "dev"
-    tmux new-window -d -t "=janenut:" -c "$jn_dir" -n "marketing"
+    tmux new-session -d -s "janenut" -c "$jn_dir" -n "dev" "$(agy_boot_cmd "$jn_dev_prompt")"
+    tmux new-window -d -t "=janenut:" -c "$jn_dir" -n "marketing" "$(agy_boot_cmd "$jn_mkt_prompt")"
   else
     if ! tmux list-windows -t "=janenut" -F '#{window_name}' 2>/dev/null | grep -qx "marketing"; then
-      tmux new-window -d -t "=janenut:" -c "$jn_dir" -n "marketing"
+      tmux new-window -d -t "=janenut:" -c "$jn_dir" -n "marketing" "$(agy_boot_cmd "$jn_mkt_prompt")"
     fi
   fi
   tmux display-message -d 2500 "✓ Project sessions ready: livepilot (core) · janenut (dev, marketing)"
