@@ -395,16 +395,17 @@ for s in sorted(sessions, key=lambda x: (FIXED_ORDER.get(x["name"], 99), x["name
         if st == "waiting":
             urgent_rows.append(make_win_row(w, urgent=True))
 
+out_rows = []
 for line in urgent_rows:
-    print(line)
+    out_rows.append(line)
 if urgent_rows and sessions:
-    print("sep\t-\t ")
+    out_rows.append("sep\t-\t ")
 
 # 2. Fixed muscle-memory session tree with breathing blank rows between groups
 sessions.sort(key=lambda x: (FIXED_ORDER.get(x["name"], 99), x["name"]))
 for idx, s in enumerate(sessions):
     if idx > 0:
-        print("sep\t-\t ")
+        out_rows.append("sep\t-\t ")
     name = s["name"]
     ai = sess_ai.get(name)
     ai_pane = (ai.get("pane_id") or "") if ai else ""
@@ -424,16 +425,33 @@ for idx, s in enumerate(sessions):
     meta = "總控" if name == "assistant" else (f"{s['wins']}w {s['gs']}" if s["gs"] else f"{s['wins']}w")
     hdr_col = LAV + B if s["is_cur"] else (MAUVE + B if name == "assistant" else TEXT + B)
     hdr_row = f"  {h_icon} {pad(name, 11, hdr_col)} {pad(meta, 7, MUTED)}"
-    print(f"sess\t{name}|{ai_pane}\t{hdr_row}")
+    out_rows.append(f"sess\t{name}|{ai_pane}\t{hdr_row}")
 
     for w in sess_windows.get(name, []):
-        print(make_win_row(w, urgent=False))
+        out_rows.append(make_win_row(w, urgent=False))
 
 # 3. Unlaunched projects quietly at the bottom in dim gray
 if proj_rows and sessions:
-    print("sep\t-\t ")
+    out_rows.append("sep\t-\t ")
 for line in proj_rows:
-    print(line)
+    out_rows.append(line)
+
+# Precompute hidden navigation columns {4}=next_sel_pos, {5}=prev_sel_pos, {6}=snap_pos
+# so keyboard & mouse-wheel navigation jumps directly between win/proj rows, skipping sess/sep.
+total_n = len(out_rows)
+sel_pos = [i for i, ln in enumerate(out_rows, 1) if ln.split("\t", 1)[0] in ("win", "proj")]
+for i, ln in enumerate(out_rows, 1):
+    kind = ln.split("\t", 1)[0]
+    if sel_pos:
+        first_sel, last_sel = sel_pos[0], sel_pos[-1]
+        nxt = next((p for p in sel_pos if p > i), last_sel)
+        prv = next((p for p in reversed(sel_pos) if p < i), first_sel)
+        snp = i if kind in ("win", "proj") else next((p for p in sel_pos if p > i), prv)
+    else:
+        nxt = min(total_n, i + 1)
+        prv = max(1, i - 1)
+        snp = i
+    print(f"{ln}\t{nxt}\t{prv}\t{snp}")
 PY
 }
 
@@ -905,14 +923,34 @@ cmd_workspace() {
     local out_file="$ws_sock_dir/out"
     rm -f -- "$sock" "$out_file" 2>/dev/null || true
 
-    # Preserve cursor on the same row after inline Vim `i` send / approve
-    local start_bind=""
+    # Compute selectable (win/proj) bounds and initial focus (never land on sess/sep header)
+    local first_sel_pos="1" last_sel_pos="1" has_sel="0"
+    read -r first_sel_pos last_sel_pos has_sel < <(
+      printf '%s\n' "$rows" | awk -F '\t' '
+        $1 == "win" || $1 == "proj" { if (!f) f = NR; l = NR; c++ }
+        END { printf "%d %d %d\n", (f ? f : 1), (l ? l : (NR ? NR : 1)), (c > 0 ? 1 : 0) }
+      '
+    )
+    local init_pos="$first_sel_pos"
     if [[ -n "$last_sel_key" ]]; then
       local pos_n=""
-      pos_n="$(printf '%s\n' "$rows" | awk -F '\t' -v k="$last_sel_key" '($1 "\t" $2) == k { print NR; exit }')"
-      if [[ "$pos_n" =~ ^[0-9]+$ ]] && ((pos_n > 1)); then
-        start_bind=",start:pos(${pos_n})"
+      pos_n="$(printf '%s\n' "$rows" | awk -F '\t' -v k="$last_sel_key" '($1 == "win" || $1 == "proj") && ($1 "\t" $2) == k { print NR; exit }')"
+      if [[ "$pos_n" =~ ^[0-9]+$ ]] && ((pos_n >= 1)); then
+        init_pos="$pos_n"
       fi
+    fi
+
+    local skip_binds=(
+      --bind="load:pos(${init_pos}),g:pos(${first_sel_pos}),G:pos(${last_sel_pos})"
+      --bind="j:transform:printf 'pos(%s)' {4}"
+      --bind="down:transform:printf 'pos(%s)' {4}"
+      --bind="scroll-down:transform:printf 'pos(%s)' {4}"
+      --bind="k:transform:printf 'pos(%s)' {5}"
+      --bind="up:transform:printf 'pos(%s)' {5}"
+      --bind="scroll-up:transform:printf 'pos(%s)' {5}"
+    )
+    if [[ "$has_sel" == "1" ]]; then
+      skip_binds+=(--bind="focus:transform:case {1} in win|proj) ;; *) printf 'pos(%s)' {6} ;; esac")
     fi
 
     # Lightweight live-preview ticker (2s refresh-preview, dies immediately when fzf closes)
@@ -949,7 +987,8 @@ cmd_workspace() {
       --wrap-sign='' \
       --delimiter=$'\t' \
       --with-nth=3 \
-      --bind="j:down,k:up,l:accept,h:abort,q:abort,alt-s:abort,alt-S:abort,g:first,G:last,J:preview-down,K:preview-up,ctrl-d:preview-half-page-down,ctrl-u:preview-half-page-up,R:refresh-preview${start_bind}" \
+      --bind="l:accept,h:abort,q:abort,alt-s:abort,alt-S:abort,J:preview-down,K:preview-up,ctrl-d:preview-half-page-down,ctrl-u:preview-half-page-up,R:refresh-preview" \
+      "${skip_binds[@]}" \
       --preview="bash $(printf '%q' "$self") --live-board {1} {2}" \
       --preview-window='right,78%,border-left,wrap,follow' \
       --expect="$expect_keys" \
