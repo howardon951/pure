@@ -273,16 +273,54 @@ def center_message(msg, width):
     return (" " * pad) + msg
 
 
+_ISLAND_CLEAR_SCRIPT = (
+    "import subprocess, sys, time\n"
+    "time.sleep(float(sys.argv[1]))\n"
+    "seq = sys.argv[2]\n"
+    "r = subprocess.run(['tmux', 'show-options', '-gqv', '@island_seq'], capture_output=True, text=True, timeout=2)\n"
+    "if r.returncode == 0 and r.stdout.strip() == seq:\n"
+    "    subprocess.run(['tmux', 'set-option', '-gu', '@island_msg', ';', 'set-option', '-gu', '@island_seq', ';', 'set-option', '-gu', '@island_exp'], capture_output=True, timeout=2)\n"
+    "    subprocess.run(['tmux', 'refresh-client', '-S'], capture_output=True, timeout=2)\n"
+)
+
+
 def show_toast(message, duration_ms=4200):
+    """Display a non-blocking, race-free Dynamic Island overlay pill centered on the top status bar."""
     msg = re.sub(r"[\r\n]+", " ", (message or "").strip()).replace("✓", "✦")
+    msg = re.sub(r"^✦\s*", "", msg).strip()
     if not msg:
         return False
     dur = max(500, min(int(duration_ms), 15000))
     width = get_client_width()
-    msg = truncate_display_width(msg, max(20, width - 10))
-    padded = center_message(msg, width)
-    rc, _ = run_tmux("display-message", "-d", str(dur), padded)
-    return rc == 0
+    max_w = min(68, max(16, width - 22)) if width >= 38 else max(8, width - 12)
+    msg = truncate_display_width(msg, max_w)
+    # Escape tmux style tags (#[ -> ##[) while status-format[0] uses literal #{@island_msg} (never #{E:...})
+    safe_msg = msg.replace("#[", "##[")
+
+    seq = str(time.time_ns())
+    exp = str(int(time.time() + dur / 1000.0) + 1)
+
+    rc, _ = run_tmux(
+        "set-option", "-g", "@island_seq", seq, ";",
+        "set-option", "-g", "@island_exp", exp, ";",
+        "set-option", "-g", "@island_msg", safe_msg,
+    )
+    if rc != 0:
+        return False
+    run_tmux("refresh-client", "-S")
+
+    try:
+        subprocess.Popen(
+            [sys.executable, "-c", _ISLAND_CLEAR_SCRIPT, f"{dur / 1000.0:.3f}", seq],
+            stdin=subprocess.DEVNULL,
+            stdout=subprocess.DEVNULL,
+            stderr=subprocess.DEVNULL,
+            start_new_session=True,
+            close_fds=True,
+        )
+    except Exception:
+        pass
+    return True
 
 
 def cmd_toast(message, duration_ms=4200):
