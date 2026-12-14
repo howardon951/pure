@@ -40,6 +40,8 @@ Never rely on chat history surviving restarts. Immediately update `~/.local/stat
   - `~/.config/debian/tmux-ai-engine.py read <target> [lines]` (default `200`, max `2000`)
 - **Proactive fleet anomaly audit** (flags `WAITING`, `ERROR`, `DONE`, `STALLED > 5m`, or prints `✓ All clear`):
   - `~/.config/debian/tmux-ai-engine.py audit [--json]`
+- **Full local / remote fleet assessment** (concurrent < 4s: tmux audit + 6 repos + 5 local services + root disk; add `--remote` for read-only 5-host reachability + 1-line `nl` summary):
+  - `~/.config/debian/tmux-ai-engine.py fleet [--remote] [--json]`
 - **Inspect AI agents only (compact JSON)**: `~/.config/debian/tmux-ai-engine.py json`
 - **Dispatch a worker into a project session**:
   `~/.config/debian/tmux-ai-engine.py dispatch <session> <window_name> <dir> <agy|claude|codex|shell> "<prompt>"`
@@ -53,8 +55,9 @@ Never rely on chat history surviving restarts. Immediately update `~/.local/stat
 - **Dismiss a finished worker window** (only after verifying its work & confirming if it has unsaved work):
   - `~/.config/debian/tmux-ai-engine.py dismiss <target>` (refuses to close `assistant:1`!)
 
-### Also Available: `tmux` MCP Tools
-`tmux_status`, `tmux_capture`, `tmux_send`, `tmux_new_window`, `tmux_split_pane`, `tmux_switch`, `tmux_kill`.
+### Also Available: Native `tmux` MCP Tools (`~/.config/debian/tmux-mcp.py`)
+- **Command & Assessment**: `tmux_inspect`, `tmux_read`, `tmux_audit`, `tmux_fleet`, `tmux_dispatch`, `tmux_dismiss` (refuses `assistant:1`)
+- **Low-level Control**: `tmux_status`, `tmux_capture`, `tmux_send`, `tmux_new_window`, `tmux_split_pane`, `tmux_switch`, `tmux_kill`
 
 ### Orchestration Discipline (11/08 Lesson + Detail-Maxing Standard — Hard Rule)
 - **Detail-Maxing Briefs (syuan 2026-12-14 permanent standard)**: Syuan gives high-level direction and intentionally omits low-level implementation traps. Before dispatching ANY worker, YOU must proactively fill in every technical detail, edge case, and safeguard so the worker nails it on the first try. Every brief MUST explicitly cover:

@@ -99,12 +99,12 @@ cmd_status() {
     gs="$(git_summary "$dir")"
     if [[ -n "$gs" ]]; then
       if [[ "$gs" == *\* ]]; then
-        loc_txt="#[fg=#cdd6f4,bg=#181825] ${bname} #[fg=#f9e2af,bg=#181825](${gs}) "
+        loc_txt="#[fg=#9399b2,bg=#181825] ${bname} #[fg=#94e2d5,bg=#181825](${gs}) "
       else
-        loc_txt="#[fg=#cdd6f4,bg=#181825] ${bname} #[fg=#94e2d5,bg=#181825](${gs}) "
+        loc_txt="#[fg=#9399b2,bg=#181825] ${bname} #[fg=#cba6f7,bg=#181825](${gs}) "
       fi
     else
-      loc_txt="#[fg=#cdd6f4,bg=#181825] ${bname} "
+      loc_txt="#[fg=#9399b2,bg=#181825] ${bname} "
     fi
   fi
 
@@ -112,10 +112,10 @@ cmd_status() {
   mem_pct="$(awk '/MemTotal:/{t=$2} /MemAvailable:/{a=$2} END{if(t>0) printf "%d", (t-a)*100/t; else print 0}' /proc/meminfo 2>/dev/null || echo 0)"
   disk_pct="$(df / 2>/dev/null | awk 'NR==2 {gsub(/%/,"",$5); print $5+0}' || echo 0)"
   if ((mem_pct >= 85)); then
-    alert_txt+="#[fg=#11111b,bg=#f9e2af,bold] ⚠ RAM ${mem_pct}% #[nobold,bg=#181825] "
+    alert_txt+="#[fg=#b4befe,bg=#181825]⚠ RAM ${mem_pct}% "
   fi
   if ((disk_pct >= 90)); then
-    alert_txt+="#[fg=#11111b,bg=#f38ba8,bold] ⚠ DISK ${disk_pct}% #[nobold,bg=#181825] "
+    alert_txt+="#[fg=#f38ba8,bg=#181825,bold]⚠ DISK ${disk_pct}%#[nobold] "
   fi
 
   [[ -n "$loc_txt" ]] && out+="${loc_txt}"

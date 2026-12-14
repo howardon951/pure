@@ -8,6 +8,23 @@ import sys
 from typing import Any
 
 PROTECTED_CMDS = {"agy", "claude", "codex"}
+AI_ENGINE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tmux-ai-engine.py")
+
+
+def run_engine(args: list[str], timeout: float = 10.0) -> tuple[int, str, str]:
+    try:
+        proc = subprocess.run(
+            [sys.executable, AI_ENGINE, *args],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        return proc.returncode, proc.stdout, proc.stderr
+    except FileNotFoundError:
+        return 127, "", f"engine not found: {AI_ENGINE}"
+    except subprocess.TimeoutExpired:
+        return 124, "", f"engine command timed out: {' '.join(args)}"
 
 
 def run_tmux(args: list[str], timeout: float = 10.0) -> tuple[int, str, str]:
@@ -126,6 +143,8 @@ def tool_status(args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
     for line in out.splitlines():
         parts = line.split("\t")
         if len(parts) < 10:
+            continue
+        if parts[0] == "chief-popup":
             continue
         panes.append(
             {
@@ -336,6 +355,100 @@ def tool_kill(args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
     return {"killed": True, "kind": kind, "target": target}, False
 
 
+def tool_inspect(args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    session = str(args.get("session") or "").strip()
+    raw_lines = args.get("lines")
+    if raw_lines is None:
+        lines = 60 if session else 25
+    else:
+        try:
+            lines = max(1, min(int(raw_lines), 2000))
+        except (TypeError, ValueError):
+            return {"error": "lines must be an integer"}, True
+    cmd = ["inspect"]
+    if session:
+        cmd.append(session)
+    cmd.extend(["--lines", str(lines), "--json"])
+    rc, out, err = run_engine(cmd, timeout=10.0)
+    if rc != 0:
+        return {"error": err.strip() or out.strip() or f"inspect failed (rc={rc})"}, True
+    try:
+        return json.loads(out), False
+    except json.JSONDecodeError:
+        return {"output": out}, False
+
+
+def tool_read(args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    target = str(args.get("target") or "").strip()
+    if not target:
+        return {"error": "target is required"}, True
+    try:
+        lines = max(1, min(int(args.get("lines") or 200), 2000))
+    except (TypeError, ValueError):
+        return {"error": "lines must be an integer"}, True
+    rc, out, err = run_engine(["read", target, str(lines)], timeout=10.0)
+    if rc != 0:
+        return {"error": err.strip() or f"read failed for '{target}' (rc={rc})"}, True
+    return {"target": target, "lines": lines, "content": out}, False
+
+
+def tool_audit(args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    rc, out, err = run_engine(["audit", "--json"], timeout=10.0)
+    if rc != 0:
+        return {"error": err.strip() or f"audit failed (rc={rc})"}, True
+    try:
+        return json.loads(out), False
+    except json.JSONDecodeError:
+        return {"output": out}, False
+
+
+def tool_dispatch(args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    session = str(args.get("session") or "").strip()
+    window = str(args.get("window") or "").strip()
+    directory = str(args.get("directory") or "").strip()
+    cli = str(args.get("cli") or "").strip()
+    prompt = str(args.get("prompt") or "")
+    if not session or not window or not directory or not cli:
+        return {"error": "session, window, directory, and cli are required"}, True
+    cmd = ["dispatch", session, window, directory, cli]
+    if prompt:
+        cmd.append(prompt)
+    rc, out, err = run_engine(cmd, timeout=10.0)
+    if rc != 0:
+        return {"error": err.strip() or f"dispatch failed (rc={rc})"}, True
+    try:
+        return json.loads(out), False
+    except json.JSONDecodeError:
+        return {"output": out}, False
+
+
+def tool_dismiss(args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    target = str(args.get("target") or "").strip()
+    if not target:
+        return {"error": "target is required"}, True
+    rc, out, err = run_engine(["dismiss", target], timeout=10.0)
+    if rc != 0:
+        return {"error": err.strip() or f"dismiss failed for '{target}' (rc={rc})", "code": rc}, True
+    try:
+        return json.loads(out), False
+    except json.JSONDecodeError:
+        return {"output": out}, False
+
+
+def tool_fleet(args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    remote = bool(args.get("remote", False))
+    cmd = ["fleet", "--json"]
+    if remote:
+        cmd.append("--remote")
+    rc, out, err = run_engine(cmd, timeout=12.0)
+    if rc != 0:
+        return {"error": err.strip() or f"fleet failed (rc={rc})"}, True
+    try:
+        return json.loads(out), False
+    except json.JSONDecodeError:
+        return {"output": out}, False
+
+
 TOOLS = [
     {
         "name": "tmux_status",
@@ -450,6 +563,82 @@ TOOLS = [
             "required": ["target"],
         },
     },
+    {
+        "name": "tmux_inspect",
+        "description": "Inspect all non-chief-popup sessions/windows/panes (or a single session) with AI status, elapsed time, and cleaned latest lines.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "session": {
+                    "type": "string",
+                    "description": "Optional session name to inspect (omit for all sessions).",
+                },
+                "lines": {
+                    "type": "integer",
+                    "description": "Substantive lines per pane (default 25 globally, 60 when session is specified; max 2000).",
+                },
+            },
+        },
+    },
+    {
+        "name": "tmux_read",
+        "description": "Deep-read scrollback history of a single tmux pane with joined wrapped lines and compressed blank lines.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {"type": "string", "description": "Target pane (e.g. 'assistant:1.1', 'livepilot:1.1', or '%33')."},
+                "lines": {"type": "integer", "description": "Scrollback depth (default 200, max 2000)."},
+            },
+            "required": ["target"],
+        },
+    },
+    {
+        "name": "tmux_audit",
+        "description": "Proactively audit all non-chief-popup tmux panes for WAITING, ERROR, DONE, and STALLED (>5m) conditions.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {},
+        },
+    },
+    {
+        "name": "tmux_dispatch",
+        "description": "Dispatch a new worker window into a tmux session (auto-creates session if missing) running agy/claude/codex/gemini/shell.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "session": {"type": "string", "description": "Target session name (e.g. 'assistant', 'livepilot', 'janenut')."},
+                "window": {"type": "string", "description": "New window name."},
+                "directory": {"type": "string", "description": "Working directory path."},
+                "cli": {"type": "string", "enum": ["agy", "claude", "codex", "gemini", "shell"], "description": "Worker CLI to launch."},
+                "prompt": {"type": "string", "description": "Initial prompt or shell command."},
+            },
+            "required": ["session", "window", "directory", "cli", "prompt"],
+        },
+    },
+    {
+        "name": "tmux_dismiss",
+        "description": "Dismiss (close) a finished worker window. Refuses to close Chief of Staff (assistant:1).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {"type": "string", "description": "Target window or pane to dismiss (e.g. 'assistant:2')."},
+            },
+            "required": ["target"],
+        },
+    },
+    {
+        "name": "tmux_fleet",
+        "description": "Full local/remote fleet assessment: tmux audit, 6 local git repos, 5 local services, root disk, and optional read-only remote reachability + netlog summary.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "remote": {
+                    "type": "boolean",
+                    "description": "Include concurrent read-only remote host reachability probes and netlog 1-line status (default false).",
+                },
+            },
+        },
+    },
 ]
 
 DISPATCH = {
@@ -460,6 +649,12 @@ DISPATCH = {
     "tmux_split_pane": tool_split_pane,
     "tmux_switch": tool_switch,
     "tmux_kill": tool_kill,
+    "tmux_inspect": tool_inspect,
+    "tmux_read": tool_read,
+    "tmux_audit": tool_audit,
+    "tmux_dispatch": tool_dispatch,
+    "tmux_dismiss": tool_dismiss,
+    "tmux_fleet": tool_fleet,
 }
 
 

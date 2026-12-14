@@ -9,10 +9,12 @@ Features:
   - Remote actions without switching panes: send / approve / cancel / jump
 """
 
+import concurrent.futures
 import json
 import os
 import re
 import shlex
+import socket
 import subprocess
 import sys
 import time
@@ -96,6 +98,36 @@ ERROR_DETECT_RE = re.compile(
     r"(?<![\"'])\bSegmentation fault\b(?![\"']))"
 )
 STALLED_SECONDS = 300
+
+FLEET_REPOS = [
+    ("hermes", "~/hermes"),
+    ("Taiwan-proxy", "~/Taiwan-proxy/Taiwan-proxy"),
+    ("lp-boot-recovery", "~/Taiwan-proxy/lp-boot-recovery"),
+    ("janenut", "~/janenut"),
+    ("go_straight3", "~/go_straight3"),
+    ("pure", "~/pure"),
+]
+
+FLEET_SERVICES = [
+    "janenut-web",
+    "janenut-tunnel",
+    "gs3-engine",
+    "gs3-web",
+    "netlogd-index",
+]
+
+FLEET_REMOTE_HOSTS = [
+    ("Mac (192.168.10.249)", "tcp", "192.168.10.249", 22),
+    ("Lima VM (taiwan-proxy)", "tcp", "192.168.10.249", 8445),
+    ("Windows (win-dev)", "ssh_alias", "win-dev", 22),
+    ("OpenWrt (streamer-router)", "ssh_alias", "streamer-router", 22),
+    ("Exit VPS (tk-exit)", "ssh_alias", "tk-exit", 22),
+]
+
+PUBLIC_IPV4_RE = re.compile(
+    r"\b(?!127\.|10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)"
+    r"(?:(?:25[0-5]|2[0-4]\d|1?\d?\d)\.){3}(?:25[0-5]|2[0-4]\d|1?\d?\d)\b"
+)
 
 
 AI_ICONS = {
@@ -383,16 +415,16 @@ def cmd_status():
 
     parts = []
     if waiting:
-        parts.append(f"#[bg=#f38ba8,fg=#11111b,bold] ▲ {waiting} WAIT ")
+        parts.append(f"#[fg=#f38ba8,bg=#181825,bold]▲ {waiting} WAIT#[nobold]")
     if done:
-        parts.append(f"#[bg=#a6e3a1,fg=#11111b,bold] ✓ {done} DONE ")
+        parts.append(f"#[fg=#a6e3a1,bg=#181825]✓ {done} DONE")
     if working:
-        parts.append(f"#[bg=#fab387,fg=#11111b,bold] ◐ {working} RUN ")
+        parts.append(f"#[fg=#89dceb,bg=#181825]◐ {working} RUN")
 
     if parts:
-        sys.stdout.write("#[range=user|ai_jump]" + "".join(parts) + "#[norange bg=#181825] ")
+        sys.stdout.write("#[range=user|ai_jump]" + " ".join(parts) + "#[norange fg=#6c7086,bg=#181825] ")
     else:
-        sys.stdout.write(f"#[range=user|ai_hub fg=#cba6f7 bg=#313244] ✦ {idle} AI #[norange bg=#181825] ")
+        sys.stdout.write(f"#[range=user|ai_hub fg=#b4befe,bg=#181825]✦ {idle} AI#[norange fg=#6c7086,bg=#181825] ")
 
 
 def cmd_jump():
@@ -842,7 +874,7 @@ def detect_error_line(text):
     return ""
 
 
-def cmd_audit(as_json=False):
+def collect_audit():
     panes = list_all_panes()
     ai_by_pane = {a["pane_id"]: a for a in scan_all(notify=False)}
 
@@ -852,8 +884,10 @@ def cmd_audit(as_json=False):
         "DONE": [],
         "STALLED": [],
     }
+    session_windows = {}
 
     for p in panes:
+        session_windows.setdefault(p["session"], set()).add(p["window_id"])
         ai = ai_by_pane.get(p["pane_id"])
         ai_status = ai["status"] if ai else "shell"
         elapsed = ai["elapsed"] if ai else 0
@@ -886,6 +920,12 @@ def cmd_audit(as_json=False):
             if err_line:
                 findings["ERROR"].append({**base, "detail": err_line})
 
+    sess_counts = {s: len(wids) for s, wids in sorted(session_windows.items())}
+    return findings, sess_counts
+
+
+def cmd_audit(as_json=False):
+    findings, _ = collect_audit()
     total = sum(len(v) for v in findings.values())
 
     if as_json:
@@ -904,6 +944,229 @@ def cmd_audit(as_json=False):
         for it in items:
             el = f", {it['elapsed_str']}" if it["ai_status"] != "shell" else ""
             print(f"  - {it['target']} ({it['pane_id']}, {it['window_name']}, {it['cmd']}{el}) — {it['detail']}")
+
+
+def _probe_repo(name, raw_path):
+    path = os.path.expanduser(raw_path)
+    if not os.path.exists(os.path.join(path, ".git")):
+        return {"name": name, "path": raw_path, "ok": False, "branch": "-", "dirty": 0, "unpushed": None}
+    try:
+        r_br = subprocess.run(
+            ["git", "-C", path, "branch", "--show-current"],
+            capture_output=True, text=True, timeout=2.0,
+        )
+        branch = (r_br.stdout or "").strip()
+        if not branch:
+            r_hd = subprocess.run(
+                ["git", "-C", path, "rev-parse", "--short", "HEAD"],
+                capture_output=True, text=True, timeout=2.0,
+            )
+            branch = (r_hd.stdout or "").strip() or "detached"
+
+        r_st = subprocess.run(
+            ["git", "-C", path, "status", "--porcelain"],
+            capture_output=True, text=True, timeout=2.0,
+        )
+        dirty = sum(1 for ln in (r_st.stdout or "").splitlines() if ln.strip())
+
+        unpushed = None
+        r_up = subprocess.run(
+            ["git", "-C", path, "rev-list", "--count", "@{u}..HEAD"],
+            capture_output=True, text=True, timeout=2.0,
+        )
+        if r_up.returncode == 0 and (r_up.stdout or "").strip().isdigit():
+            unpushed = int(r_up.stdout.strip())
+        else:
+            r_org = subprocess.run(
+                ["git", "-C", path, "rev-list", "--count", f"origin/{branch}..HEAD"],
+                capture_output=True, text=True, timeout=2.0,
+            )
+            if r_org.returncode == 0 and (r_org.stdout or "").strip().isdigit():
+                unpushed = int(r_org.stdout.strip())
+
+        return {"name": name, "path": raw_path, "ok": True, "branch": branch, "dirty": dirty, "unpushed": unpushed}
+    except Exception:
+        return {"name": name, "path": raw_path, "ok": False, "branch": "err", "dirty": 0, "unpushed": None}
+
+
+def _probe_service(svc):
+    for cmd in (["systemctl", "--user", "is-active", svc], ["systemctl", "is-active", svc]):
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=1.5)
+            st = (r.stdout or "").strip()
+            if st == "active":
+                return {"service": svc, "status": "active"}
+        except Exception:
+            pass
+    return {"service": svc, "status": "inactive"}
+
+
+def _probe_disk():
+    st = os.statvfs("/")
+    total = st.f_blocks * st.f_frsize
+    avail = st.f_bavail * st.f_frsize
+    used = (st.f_blocks - st.f_bfree) * st.f_frsize
+    denom = used + avail
+    used_pct = int(round((used * 100.0) / denom)) if denom > 0 else 0
+    return {
+        "mount": "/",
+        "avail_gb": round(avail / (1024 ** 3), 1),
+        "total_gb": round(total / (1024 ** 3), 1),
+        "used_pct": used_pct,
+    }
+
+
+def _resolve_ssh_alias(alias, default_port=22):
+    try:
+        r = subprocess.run(["ssh", "-G", alias], capture_output=True, text=True, timeout=1.0)
+        if r.returncode != 0:
+            return None, default_port
+        host = None
+        port = default_port
+        for ln in r.stdout.splitlines():
+            if ln.startswith("hostname "):
+                host = ln.split(None, 1)[1].strip()
+            elif ln.startswith("port "):
+                p = ln.split(None, 1)[1].strip()
+                if p.isdigit():
+                    port = int(p)
+        if not host or host == alias:
+            return None, port
+        return host, port
+    except Exception:
+        return None, default_port
+
+
+def _probe_remote_host(label, kind, target, default_port):
+    t0 = time.monotonic()
+    host = target
+    port = default_port
+    if kind == "ssh_alias":
+        host, port = _resolve_ssh_alias(target, default_port)
+        if not host:
+            return {"host": label, "status": "OFFLINE", "ms": int((time.monotonic() - t0) * 1000)}
+    try:
+        with socket.create_connection((host, port), timeout=2.5):
+            ms = int((time.monotonic() - t0) * 1000)
+            return {"host": label, "status": "UP", "ms": ms}
+    except Exception:
+        ms = int((time.monotonic() - t0) * 1000)
+        return {"host": label, "status": "OFFLINE", "ms": ms}
+
+
+def _probe_netlog():
+    nl_script = os.path.expanduser("~/hermes/scripts/nl")
+    if not os.path.isfile(nl_script):
+        return {"ok": False, "summary": "nl script missing"}
+    try:
+        r = subprocess.run([nl_script, "--text", "now"], capture_output=True, text=True, timeout=3.0)
+        txt = (r.stdout or "").strip()
+        if r.returncode != 0 or not txt:
+            return {"ok": False, "summary": f"nl unavailable (rc={r.returncode})"}
+        ver_m = re.search(r"版本\s+([\w.\-]+)", txt)
+        ver = f"v{ver_m.group(1)}" if ver_m else "v?"
+        age_m = re.search(r"最後上傳\s+(\S+\s*秒前)", txt)
+        age = age_m.group(1) if age_m else ""
+
+        live_state = "狀態未知"
+        for ln in txt.splitlines():
+            if "最近一分鐘" in ln:
+                if "沒在直播" in ln or "offline" in ln.lower():
+                    live_state = "未播"
+                elif "在播" in ln or "直播中" in ln or "online" in ln.lower():
+                    live_state = "在播"
+                else:
+                    live_state = ln.split("：", 1)[-1].strip()[:40]
+                break
+
+        parts = [live_state, ver]
+        if age:
+            parts.append(f"最後上傳 {age}")
+        summary = PUBLIC_IPV4_RE.sub("[redacted]", " | ".join(parts))
+        return {"ok": True, "summary": summary}
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "summary": "nl timeout (>3s)"}
+    except Exception:
+        return {"ok": False, "summary": "nl error"}
+
+
+def cmd_fleet(remote=False, as_json=False):
+    t0 = time.monotonic()
+    with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
+        f_audit = pool.submit(collect_audit)
+        f_repos = [pool.submit(_probe_repo, n, p) for n, p in FLEET_REPOS]
+        f_svcs = [pool.submit(_probe_service, s) for s in FLEET_SERVICES]
+        f_disk = pool.submit(_probe_disk)
+        f_hosts = (
+            [pool.submit(_probe_remote_host, lbl, kind, tgt, port) for lbl, kind, tgt, port in FLEET_REMOTE_HOSTS]
+            if remote
+            else []
+        )
+        f_nl = pool.submit(_probe_netlog) if remote else None
+
+        findings, sess_counts = f_audit.result()
+        repos = [f.result() for f in f_repos]
+        services = [f.result() for f in f_svcs]
+        disk = f_disk.result()
+        remote_hosts = [f.result() for f in f_hosts] if remote else None
+        netlog = f_nl.result() if f_nl is not None else None
+
+    elapsed_ms = int((time.monotonic() - t0) * 1000)
+    audit_counts = {k: len(v) for k, v in findings.items()}
+
+    payload = {
+        "remote": remote,
+        "elapsed_ms": elapsed_ms,
+        "tmux": {
+            "audit": audit_counts,
+            "sessions": sess_counts,
+            "findings": findings,
+        },
+        "repos": repos,
+        "services": services,
+        "disk": disk,
+    }
+    if remote:
+        payload["remote_hosts"] = remote_hosts
+        payload["netlog"] = netlog
+
+    if as_json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+
+    mode_lbl = "FULL (+remote)" if remote else "LOCAL"
+    print(f"=== FLEET ASSESSMENT [{mode_lbl}] ({elapsed_ms}ms) ===")
+
+    # a) tmux audit + sessions
+    sess_str = ", ".join(f"{s}:{w}w" for s, w in sess_counts.items()) or "none"
+    a_sum = (
+        "✓ All clear"
+        if sum(audit_counts.values()) == 0
+        else " ".join(f"{k}={v}" for k, v in audit_counts.items() if v > 0)
+    )
+    print(f"[TMUX] {a_sum} | sessions: {sess_str}")
+    for cat in ("WAITING", "ERROR", "DONE", "STALLED"):
+        for it in findings[cat]:
+            print(f"  ! [{cat}] {it['target']} ({it['window_name']}) — {it['detail']}")
+
+    # b) 6 local repos
+    print("[REPOS]")
+    for rp in repos:
+        up = "-" if rp["unpushed"] is None else str(rp["unpushed"])
+        st = f"dirty={rp['dirty']} unpushed={up}" if rp["ok"] else "unavailable"
+        print(f"  - {rp['name']:18s} {rp['branch']:18s} {st}")
+
+    # c) 5 local services + root disk
+    svc_str = " | ".join(f"{s['service']}:{'UP' if s['status'] == 'active' else s['status'].upper()}" for s in services)
+    print(f"[SERVICES] {svc_str}")
+    print(f"[DISK] / {disk['avail_gb']}G free / {disk['total_gb']}G total ({disk['used_pct']}% used)")
+
+    # d) + e) remote
+    if remote:
+        print("[REMOTE]")
+        for h in remote_hosts:
+            print(f"  - {h['host']:28s} {h['status']:7s} ({h['ms']}ms)")
+        print(f"[NETLOG] {netlog['summary']}")
 
 
 def cmd_dismiss(target):
@@ -961,6 +1224,8 @@ def main():
         cmd_read(sys.argv[2], sys.argv[3] if len(sys.argv) > 3 else None)
     elif sub == "audit":
         cmd_audit(as_json="--json" in sys.argv[2:])
+    elif sub == "fleet":
+        cmd_fleet(remote="--remote" in sys.argv[2:], as_json="--json" in sys.argv[2:])
     elif sub == "dismiss" and len(sys.argv) >= 3:
         cmd_dismiss(sys.argv[2])
     elif sub == "log" and len(sys.argv) >= 4:
@@ -973,7 +1238,7 @@ def main():
     else:
         print(
             "Usage: tmux-ai-engine.py [status|jump|json|inspect [session] [--lines N] [--json]|"
-            "read <target> [lines]|audit [--json]|mark-read|send|approve|cancel|"
+            "read <target> [lines]|audit [--json]|fleet [--remote] [--json]|mark-read|send|approve|cancel|"
             "dispatch <session> <window> <dir> <cli> [prompt]|capture <target> [lines]|dismiss <target>|"
             "log|errors|clear-errors]",
             file=sys.stderr,
