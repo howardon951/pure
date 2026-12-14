@@ -30,6 +30,9 @@ CHIEF_UNREAD_FILE = f"/tmp/chief-unread-{os.getuid()}.json"
 LOG_DIR = os.path.join(os.path.expanduser("~"), ".local", "state", "tmux-ai")
 ERROR_LOG = os.path.join(LOG_DIR, "errors.log")
 USAGE_LOG = os.path.join(LOG_DIR, "usage.log")
+INBOX_LOG = os.path.join(LOG_DIR, "inbox.jsonl")
+REPORT_STATUSES = ("done", "blocked", "need_input", "progress")
+REPORT_DONE_DEDUP_SECONDS = 20.0
 MAX_LOG_BYTES = 1024 * 1024  # 1 MiB auto-rotation
 
 
@@ -590,6 +593,7 @@ def scan_all(notify=False):
         idle_output_sec = max(0, int(now - last_change_t))
         last_progress_t = float(prev.get("last_progress_t", 0.0))
         last_progress_hash = prev.get("last_progress_hash", "")
+        last_report_done_t = float(prev.get("last_report_done_t", 0.0))
         new_panes[pane_id] = {
             "status": final_status,
             "raw": raw_status,
@@ -600,6 +604,7 @@ def scan_all(notify=False):
             "last_change_t": last_change_t,
             "last_progress_t": last_progress_t,
             "last_progress_hash": last_progress_hash,
+            "last_report_done_t": last_report_done_t,
             "last_err": last_err,
             "updated": now,
         }
@@ -629,6 +634,7 @@ def scan_all(notify=False):
                 "idle_output_sec": idle_output_sec,
                 "last_progress_t": last_progress_t,
                 "last_progress_hash": last_progress_hash,
+                "last_report_done_t": last_report_done_t,
                 "snippet": snippet,
             }
         )
@@ -644,7 +650,14 @@ def scan_all(notify=False):
             else:
                 run_tmux("set-window-option", "-qu", "-t", wid, "@ai_status")
 
-    save_state({"panes": new_panes, "windows": new_windows, "updated": now})
+    save_state(
+        {
+            "panes": new_panes,
+            "windows": new_windows,
+            "recent_done_reports": prev_state.get("recent_done_reports", {}),
+            "updated": now,
+        }
+    )
 
     if notify and alerts and active_panes:
         show_toast("  │  ".join(alerts[:2]), 3500)
@@ -1643,14 +1656,519 @@ def cmd_usage(days=7, as_json=False):
         print("  ✦ None detected")
 
 
-def _detect_watch_event(baseline, current_agents, cap_by_pane, now, progress_interval=180.0):
+def _resolve_pane_safe(target):
+    """Resolve tmux target (sess:win.pane, sess:win, sess:wname, %pane_id) without triggering tmux command-error."""
+    tgt = (target or "").strip()
+    if not tgt:
+        return None
+    if tgt.startswith("="):
+        tgt = tgt[1:]
+    fmt = (
+        "#{pane_id}\t#{window_id}\t#{session_name}\t#{window_index}\t#{window_name}\t"
+        "#{pane_index}\t#{pane_current_command}\t#{pane_current_path}\t#{window_active}\t#{pane_active}"
+    )
+    rc, out = run_tmux("list-panes", "-a", "-F", fmt, timeout=2.5)
+    if rc != 0 or not out.strip():
+        return None
+
+    panes = []
+    for ln in out.splitlines():
+        parts = ln.split("\t")
+        if len(parts) < 10:
+            continue
+        pid, wid, sess, widx, wname, pidx, cmd, path, wact, pact = parts[:10]
+        if sess == "chief-popup":
+            continue
+        panes.append(
+            {
+                "pane_id": pid,
+                "window_id": wid,
+                "session": sess,
+                "window_index": widx,
+                "window_name": wname,
+                "pane_index": pidx,
+                "target": f"{sess}:{widx}.{pidx}",
+                "cmd": cmd,
+                "path": path,
+                "window_active": wact == "1",
+                "pane_active": pact == "1",
+            }
+        )
+
+    # 1. Exact pane_id (%45)
+    for p in panes:
+        if p["pane_id"] == tgt:
+            return p
+    # 2. Exact sess:win_idx.pane_idx or sess:win_name.pane_idx
+    for p in panes:
+        if p["target"] == tgt or f"{p['session']}:{p['window_name']}.{p['pane_index']}" == tgt:
+            return p
+    # 3. sess:win_idx or sess:win_name (prefer active pane)
+    win_matches = [
+        p for p in panes
+        if f"{p['session']}:{p['window_index']}" == tgt or f"{p['session']}:{p['window_name']}" == tgt
+    ]
+    if win_matches:
+        win_matches.sort(key=lambda p: (not p["pane_active"], int(p["pane_index"]) if p["pane_index"].isdigit() else 999))
+        return win_matches[0]
+    # 4. Exact session name (prefer active window & active pane)
+    sess_matches = [p for p in panes if p["session"] == tgt]
+    if sess_matches:
+        sess_matches.sort(key=lambda p: (not p["window_active"], not p["pane_active"]))
+        return sess_matches[0]
+    return None
+
+
+def _record_report_done_ts(pane_id, ts_val):
+    """Persist REPORT(done) timestamp in STATE_FILE so screen DONE is deduplicated across chief-watch re-arms."""
+    if not pane_id:
+        return
+    try:
+        st = load_state()
+        panes = st.setdefault("panes", {})
+        if isinstance(panes.get(pane_id), dict):
+            panes[pane_id]["last_report_done_t"] = float(ts_val)
+        recent = st.setdefault("recent_done_reports", {})
+        if isinstance(recent, dict):
+            cutoff = float(ts_val) - 300.0
+            for k in list(recent.keys()):
+                if float(recent.get(k, 0.0)) < cutoff:
+                    del recent[k]
+            recent[pane_id] = float(ts_val)
+        save_state(st)
+    except Exception:
+        pass
+
+
+def _is_ignored_report_record(rec):
+    if not isinstance(rec, dict):
+        return True
+    sess = (rec.get("session") or "").strip()
+    tgt = (rec.get("target") or "").strip()
+    if sess == "chief-popup":
+        return True
+    if sess == "assistant" and (tgt == "assistant:1" or tgt.startswith("assistant:1.")):
+        return True
+    return False
+
+
+def _get_inbox_cursor(inbox_path=None):
+    path = inbox_path or INBOX_LOG
+    try:
+        st = os.stat(path)
+        return (st.st_ino, st.st_size)
+    except OSError:
+        return (None, 0)
+
+
+def _read_new_inbox_reports(cursor, inbox_path=None):
+    """Read any newly appended JSONL reports since cursor=(ino, offset); handles rotation gracefully."""
+    path = inbox_path or INBOX_LOG
+    prev_ino, prev_off = cursor if cursor else (None, 0)
+    try:
+        st = os.stat(path)
+    except OSError:
+        return [], (None, 0)
+
+    cur_ino, cur_size = st.st_ino, st.st_size
+    if prev_ino is None or prev_ino != cur_ino or cur_size < prev_off:
+        read_off = 0
+    elif cur_size == prev_off:
+        return [], (cur_ino, cur_size)
+    else:
+        read_off = prev_off
+
+    reports = []
+    new_off = read_off
+    try:
+        with open(path, "rb") as f:
+            f.seek(read_off)
+            chunk = f.read()
+        if not chunk:
+            return [], (cur_ino, cur_size)
+        # Only consume complete newline-terminated lines so partial writes are never lost
+        last_nl = chunk.rfind(b"\n")
+        if last_nl < 0:
+            return [], (cur_ino, read_off)
+        complete = chunk[: last_nl + 1]
+        new_off = read_off + len(complete)
+        for raw in complete.decode("utf-8", errors="replace").splitlines():
+            s = raw.strip()
+            if not s:
+                continue
+            try:
+                rec = json.loads(s)
+            except json.JSONDecodeError:
+                continue
+            if not _is_ignored_report_record(rec):
+                reports.append(rec)
+    except OSError:
+        return [], (cur_ino, read_off)
+    return reports, (cur_ino, new_off)
+
+
+def get_latest_inbox_report(pane_id, target=None, inbox_path=None):
+    """Return the most recent inbox report matching pane_id (or target), or None."""
+    base_path = inbox_path or INBOX_LOG
+    for path in (base_path, base_path + ".1"):
+        if not os.path.isfile(path):
+            continue
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                lines = f.readlines()
+        except OSError:
+            continue
+        for raw in reversed(lines):
+            s = raw.strip()
+            if not s:
+                continue
+            try:
+                rec = json.loads(s)
+            except json.JSONDecodeError:
+                continue
+            if not isinstance(rec, dict):
+                continue
+            if pane_id and rec.get("pane_id") == pane_id:
+                return rec
+            if target and rec.get("target") == target:
+                return rec
+    return None
+
+
+def clean_verify_lines(text, max_lines=12):
+    """Clean pane capture (-J) for verify/REPORT output: strip ANSI, separators, and AI UI chrome."""
+    cleaned = []
+    for raw in (text or "").splitlines():
+        ln = ANSI_STRIP_RE.sub("", raw).rstrip()
+        s = ln.strip()
+        if not s or _is_separator_line(s):
+            continue
+        low = s.lower()
+        if (
+            s in (">", "❯", "$", "›")
+            or low.startswith("? for shortcuts")
+            or low.startswith("esc to cancel")
+            or low.startswith("ctrl+c to interrupt")
+            or low.startswith("press up to edit")
+            or low.startswith("how's the cli experience")
+            or low.startswith("[1] good")
+            or s.startswith("└ Tip:")
+            or "▄▀▀" in s
+            or "▀▀▀" in s
+            or ("gemini " in low and "·" in s and len(s) < 72)
+        ):
+            continue
+        cleaned.append(ln.lstrip())
+    return cleaned[-max_lines:] if max_lines > 0 else cleaned
+
+
+def cmd_report(args):
+    """Worker active turn-in mailbox: report <done|blocked|need_input|progress> [--target T] [--stdin | summary...]."""
+    target_opt = None
+    use_stdin = False
+    pos = []
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok == "--stdin":
+            use_stdin = True
+            i += 1
+        elif tok == "--target" and i + 1 < len(args):
+            target_opt = args[i + 1]
+            i += 2
+        elif tok.startswith("--target="):
+            target_opt = tok.split("=", 1)[1]
+            i += 1
+        elif tok.startswith("-"):
+            print(f"Error: unknown option '{tok}'", file=sys.stderr)
+            sys.exit(1)
+        else:
+            pos.append(tok)
+            i += 1
+
+    if not pos:
+        print(f"Error: status required. Allowed: {', '.join(REPORT_STATUSES)}", file=sys.stderr)
+        sys.exit(1)
+
+    status = pos[0].strip().lower()
+    if status not in REPORT_STATUSES:
+        print(
+            f"Error: invalid report status '{pos[0]}'. Allowed: {', '.join(REPORT_STATUSES)}",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+    if use_stdin:
+        summary_raw = sys.stdin.read()
+    else:
+        summary_raw = " ".join(pos[1:])
+    summary_clean = summary_raw.strip()
+    if not summary_clean:
+        print("Error: summary message required (pass text or --stdin)", file=sys.stderr)
+        sys.exit(1)
+
+    lookup_tgt = target_opt if target_opt is not None else os.environ.get("TMUX_PANE", "").strip()
+    pane_info = _resolve_pane_safe(lookup_tgt) if lookup_tgt else None
+    if target_opt is not None and pane_info is None:
+        print(f"Error: target not found: {target_opt}", file=sys.stderr)
+        sys.exit(1)
+
+    if pane_info:
+        pane_id = pane_info["pane_id"]
+        sess = pane_info["session"]
+        win_idx = pane_info["window_index"]
+        win_name = pane_info["window_name"]
+        target_str = pane_info["target"]
+    else:
+        pane_id = lookup_tgt or ""
+        sess = "unknown"
+        win_idx = "0"
+        win_name = "unknown"
+        target_str = lookup_tgt or "unknown"
+
+    now = time.time()
+    record = {
+        "ts": int(now),
+        "time": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "pane_id": pane_id,
+        "target": target_str,
+        "session": sess,
+        "window_name": win_name,
+        "status": status,
+        "summary": summary_clean,
+    }
+
+    os.makedirs(LOG_DIR, mode=0o700, exist_ok=True)
+    try:
+        os.chmod(LOG_DIR, 0o700)
+    except OSError:
+        pass
+    if os.path.exists(INBOX_LOG) and os.path.getsize(INBOX_LOG) >= MAX_LOG_BYTES:
+        try:
+            os.replace(INBOX_LOG, INBOX_LOG + ".1")
+        except OSError:
+            pass
+
+    line = (json.dumps(record, ensure_ascii=False) + "\n").encode("utf-8")
+    fd = os.open(INBOX_LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, line)
+    finally:
+        os.close(fd)
+
+    if status == "done" and pane_id:
+        _record_report_done_ts(pane_id, now)
+
+    summary_1line = re.sub(r"[\r\n]+", " ", summary_clean).replace("✓", "✦")
+    win_lbl = win_name or win_idx
+    show_toast(f"✦ {sess}:{win_lbl} 交卷（{status}）：{summary_1line[:45]}", 3800)
+    print(json.dumps(record, ensure_ascii=False))
+
+
+def _collect_git_verify(path):
+    if not path or not os.path.isdir(path):
+        return {"is_git_repo": False}
+    try:
+        r_top = subprocess.run(
+            ["git", "-C", path, "rev-parse", "--show-toplevel"],
+            capture_output=True, text=True, timeout=2.0,
+        )
+        if r_top.returncode != 0 or not (r_top.stdout or "").strip():
+            return {"is_git_repo": False}
+        repo_root = r_top.stdout.strip()
+
+        r_br = subprocess.run(
+            ["git", "-C", repo_root, "branch", "--show-current"],
+            capture_output=True, text=True, timeout=2.0,
+        )
+        branch = (r_br.stdout or "").strip()
+        if not branch:
+            r_hd = subprocess.run(
+                ["git", "-C", repo_root, "rev-parse", "--short", "HEAD"],
+                capture_output=True, text=True, timeout=2.0,
+            )
+            branch = (r_hd.stdout or "").strip() or "detached"
+
+        unpushed = None
+        r_up = subprocess.run(
+            ["git", "-C", repo_root, "rev-list", "--count", "@{u}..HEAD"],
+            capture_output=True, text=True, timeout=2.0,
+        )
+        if r_up.returncode == 0 and (r_up.stdout or "").strip().isdigit():
+            unpushed = int(r_up.stdout.strip())
+        else:
+            r_org = subprocess.run(
+                ["git", "-C", repo_root, "rev-list", "--count", f"origin/{branch}..HEAD"],
+                capture_output=True, text=True, timeout=2.0,
+            )
+            if r_org.returncode == 0 and (r_org.stdout or "").strip().isdigit():
+                unpushed = int(r_org.stdout.strip())
+
+        r_st = subprocess.run(
+            ["git", "-C", repo_root, "status", "-s"],
+            capture_output=True, text=True, timeout=2.5,
+        )
+        status_short = [ln.rstrip() for ln in (r_st.stdout or "").splitlines() if ln.strip()]
+
+        r_df = subprocess.run(
+            ["git", "-C", repo_root, "diff", "--stat"],
+            capture_output=True, text=True, timeout=2.5,
+        )
+        diff_stat = [ln.rstrip() for ln in (r_df.stdout or "").splitlines() if ln.strip()]
+
+        r_dfc = subprocess.run(
+            ["git", "-C", repo_root, "diff", "--cached", "--stat"],
+            capture_output=True, text=True, timeout=2.5,
+        )
+        staged_diff_stat = [ln.rstrip() for ln in (r_dfc.stdout or "").splitlines() if ln.strip()]
+
+        r_log = subprocess.run(
+            ["git", "-C", repo_root, "log", "-n", "2", "--oneline"],
+            capture_output=True, text=True, timeout=2.0,
+        )
+        recent_commits = [ln.rstrip() for ln in (r_log.stdout or "").splitlines() if ln.strip()]
+
+        return {
+            "is_git_repo": True,
+            "repo_root": repo_root,
+            "branch": branch,
+            "unpushed": unpushed,
+            "dirty_count": len(status_short),
+            "status_short": status_short,
+            "diff_stat": diff_stat,
+            "staged_diff_stat": staged_diff_stat,
+            "recent_commits": recent_commits,
+        }
+    except Exception as e:
+        return {"is_git_repo": False, "error": str(e)}
+
+
+def cmd_verify(args):
+    """One-click verification gate for a worker pane: status + git audit + latest report + last 12 lines."""
+    target = None
+    as_json = False
+    for tok in args:
+        if tok == "--json":
+            as_json = True
+        elif tok.startswith("-"):
+            print(f"Error: unknown option '{tok}'", file=sys.stderr)
+            sys.exit(1)
+        elif target is None:
+            target = tok
+        else:
+            print(f"Error: unexpected argument '{tok}'", file=sys.stderr)
+            sys.exit(1)
+
+    if not target:
+        print("Error: target required (e.g. livepilot:1.1 or %45)", file=sys.stderr)
+        sys.exit(1)
+
+    pane = _resolve_pane_safe(target)
+    if pane is None:
+        print(f"Error: target not found: {target}", file=sys.stderr)
+        sys.exit(1)
+
+    ai_by_pane = {a["pane_id"]: a for a in scan_all(notify=False)}
+    ai = ai_by_pane.get(pane["pane_id"])
+    ai_status = ai["status"] if ai else "shell"
+    elapsed = ai["elapsed"] if ai else 0
+    elapsed_str = ai["elapsed_str"] if ai else "-"
+    resolved_cmd = ai["cmd"] if ai else pane["cmd"]
+
+    git_info = _collect_git_verify(pane["path"])
+    latest_report = get_latest_inbox_report(pane["pane_id"], pane["target"])
+
+    rc_cap, cap = run_tmux("capture-pane", "-p", "-J", "-t", pane["pane_id"], "-S", "-120", timeout=3.0)
+    recent_lines = clean_verify_lines(cap, 12) if rc_cap == 0 else []
+
+    payload = {
+        "ok": True,
+        "target": pane["target"],
+        "pane_id": pane["pane_id"],
+        "session": pane["session"],
+        "window_name": pane["window_name"],
+        "path": pane["path"],
+        "cmd": resolved_cmd,
+        "ai_status": ai_status,
+        "elapsed": elapsed,
+        "elapsed_str": elapsed_str,
+        "git": git_info,
+        "latest_report": latest_report,
+        "recent_lines": recent_lines,
+    }
+
+    if as_json:
+        print(json.dumps(payload, ensure_ascii=False, indent=2))
+        return
+
+    st_str = f"{ai_status} ({elapsed_str})" if ai_status != "shell" else "shell"
+    print(f"=== VERIFY: {pane['target']} ({pane['pane_id']}) ===")
+    print(
+        f"[STATUS] win={pane['window_name']} | cmd={resolved_cmd} | "
+        f"status={st_str} | path={_short_path(pane['path'])}"
+    )
+
+    if git_info.get("is_git_repo"):
+        up = "-" if git_info.get("unpushed") is None else str(git_info["unpushed"])
+        print(
+            f"[GIT] branch={git_info['branch']} | unpushed={up} | "
+            f"dirty={git_info['dirty_count']} | repo={_short_path(git_info['repo_root'])}"
+        )
+        print("[GIT STATUS]")
+        if git_info["status_short"]:
+            for ln in git_info["status_short"]:
+                print(f"  {ln}")
+        else:
+            print("  (clean)")
+
+        print("[GIT DIFF --STAT]")
+        if git_info["diff_stat"]:
+            for ln in git_info["diff_stat"]:
+                print(f"  {ln}")
+        if git_info["staged_diff_stat"]:
+            print("  -- staged --")
+            for ln in git_info["staged_diff_stat"]:
+                print(f"  {ln}")
+        if not git_info["diff_stat"] and not git_info["staged_diff_stat"]:
+            print("  (no diff)")
+
+        print("[RECENT COMMITS]")
+        if git_info["recent_commits"]:
+            for ln in git_info["recent_commits"]:
+                print(f"  {ln}")
+        else:
+            print("  (none)")
+    else:
+        print("[GIT] (not a git repository)")
+
+    print("[LATEST REPORT]")
+    if latest_report:
+        r_time = latest_report.get("time", "")
+        r_st = latest_report.get("status", "")
+        r_sum = re.sub(r"[\r\n]+", " ", str(latest_report.get("summary", ""))).replace("✓", "✦")
+        print(f"  [{r_time}] ({r_st}) {r_sum}")
+    else:
+        print("  (none)")
+
+    print("[RECENT OUTPUT (last 12 lines)]")
+    if recent_lines:
+        for ln in recent_lines:
+            print(f"  {ln.replace('✓', '✦')}")
+    else:
+        print("  (empty)")
+
+
+def _detect_watch_event(baseline, current_agents, cap_by_pane, now, progress_interval=180.0, recent_done_reports=None):
     """Evaluate worker transitions against baseline; returns (event_dict_or_None, updated_baseline).
     - STALLED: status == working AND screen unchanged (now - last_change_t) >= STALLED_SECONDS (180s).
     - PROGRESS: status == working AND actively changing (idle_out < STALLED_SECONDS) AND
                 working >= progress_interval AND (now - last_progress_t) >= progress_interval AND output_hash changed.
+    - Deduplication: if pane sent REPORT(done) within REPORT_DONE_DEDUP_SECONDS (20s), skip duplicate screen DONE.
     - Anti-repeat: panes already WAITING or STALLED at baseline do not re-trigger on re-arm.
     """
     next_base = dict(baseline)
+    done_map = recent_done_reports or {}
     for a in current_agents:
         sess = a.get("session", "")
         win_idx = a.get("window_index", "")
@@ -1664,7 +2182,11 @@ def _detect_watch_event(baseline, current_agents, cap_by_pane, now, progress_int
         cap = cap_by_pane.get(pid, "")
         out_hash = a.get("output_hash") or (compute_output_hash(cap) if cap else "")
         err_line = detect_error_line(cap) if cap else ""
-        recent = clean_substantive_lines(cap, 12) if cap else []
+        recent = clean_verify_lines(cap, 12) if cap else []
+        rep_done_t = max(
+            float(a.get("last_report_done_t", 0.0)),
+            float(done_map.get(pid, 0.0)),
+        )
 
         prev = baseline.get(pid)
         if prev is None:
@@ -1677,6 +2199,7 @@ def _detect_watch_event(baseline, current_agents, cap_by_pane, now, progress_int
                 "last_change_t": last_change_t,
                 "last_progress_t": lp_t,
                 "last_progress_hash": lp_h,
+                "last_report_done_t": rep_done_t,
                 "last_err": err_line,
                 "stalled_reported": (st == "working" and idle_out >= STALLED_SECONDS),
                 "waiting_reported": (st == "waiting"),
@@ -1706,6 +2229,7 @@ def _detect_watch_event(baseline, current_agents, cap_by_pane, now, progress_int
         waiting_rep = bool(prev.get("waiting_reported", False))
         lp_t = float(prev.get("last_progress_t", work_start))
         lp_h = prev.get("last_progress_hash", "")
+        rep_done_t = max(rep_done_t, float(prev.get("last_report_done_t", 0.0)))
         if st != "working":
             lp_t = now
             lp_h = out_hash
@@ -1735,16 +2259,17 @@ def _detect_watch_event(baseline, current_agents, cap_by_pane, now, progress_int
                 "recent_lines": recent,
             }
         elif prev_st == "working" and st in ("done", "idle") and (now - work_start) >= 3.0:
-            event_payload = {
-                "event": "DONE",
-                "target": a["target"],
-                "window_name": a["window_name"],
-                "session": sess,
-                "pane_id": pid,
-                "elapsed_str": fmt_elapsed(now - work_start),
-                "detail": a.get("snippet") or "worker finished",
-                "recent_lines": recent,
-            }
+            if not (rep_done_t > 0.0 and (now - rep_done_t) < REPORT_DONE_DEDUP_SECONDS):
+                event_payload = {
+                    "event": "DONE",
+                    "target": a["target"],
+                    "window_name": a["window_name"],
+                    "session": sess,
+                    "pane_id": pid,
+                    "elapsed_str": fmt_elapsed(now - work_start),
+                    "detail": a.get("snippet") or "worker finished",
+                    "recent_lines": recent,
+                }
         elif st == "working" and idle_out >= STALLED_SECONDS and not stalled_rep:
             stalled_rep = True
             event_payload = {
@@ -1785,6 +2310,7 @@ def _detect_watch_event(baseline, current_agents, cap_by_pane, now, progress_int
             "last_change_t": last_change_t,
             "last_progress_t": lp_t,
             "last_progress_hash": lp_h,
+            "last_report_done_t": rep_done_t,
             "last_err": err_line,
             "stalled_reported": stalled_rep if (st == "working" and idle_out >= STALLED_SECONDS) else False,
             "waiting_reported": waiting_rep if st == "waiting" else False,
@@ -1796,10 +2322,11 @@ def _detect_watch_event(baseline, current_agents, cap_by_pane, now, progress_int
 
 
 def cmd_wait_event(args):
-    """Event-driven local supervisor: block until a worker triggers DONE/WAITING/ERROR/STALLED/PROGRESS or timeout (rc=124)."""
+    """Dual-track local supervisor: priority inbox.jsonl REPORT + screen DONE/WAITING/ERROR/STALLED/PROGRESS (rc=124 on timeout)."""
     timeout_s = 600.0
     interval_s = 2.0
     progress_interval_s = 180.0
+    inbox_path = INBOX_LOG
 
     i = 0
     while i < len(args):
@@ -1811,16 +2338,22 @@ def cmd_wait_event(args):
             timeout_s = max(1.0, float(tok.split("=", 1)[1]))
             i += 1
         elif tok == "--interval" and i + 1 < len(args):
-            interval_s = max(0.5, float(args[i + 1]))
+            interval_s = max(0.2, float(args[i + 1]))
             i += 2
         elif tok.startswith("--interval="):
-            interval_s = max(0.5, float(tok.split("=", 1)[1]))
+            interval_s = max(0.2, float(tok.split("=", 1)[1]))
             i += 1
         elif tok == "--progress-interval" and i + 1 < len(args):
             progress_interval_s = max(0.0, float(args[i + 1]))
             i += 2
         elif tok.startswith("--progress-interval="):
             progress_interval_s = max(0.0, float(tok.split("=", 1)[1]))
+            i += 1
+        elif tok == "--inbox" and i + 1 < len(args):
+            inbox_path = args[i + 1]
+            i += 2
+        elif tok.startswith("--inbox="):
+            inbox_path = tok.split("=", 1)[1]
             i += 1
         else:
             i += 1
@@ -1834,12 +2367,23 @@ def cmd_wait_event(args):
             caps[a["pane_id"]] = cap if rc_c == 0 else ""
         return caps
 
+    def capture_single(pane_id):
+        if not pane_id:
+            return []
+        if _resolve_pane_safe(pane_id) is None:
+            return []
+        rc_c, cap = run_tmux("capture-pane", "-p", "-J", "-t", pane_id, "-S", "-60", timeout=2.0)
+        return clean_verify_lines(cap, 12) if rc_c == 0 else []
+
     t_start = time.monotonic()
     deadline = t_start + timeout_s
+    inbox_cursor = _get_inbox_cursor(inbox_path)
 
     # Build baseline snapshot
     init_agents = scan_all(notify=False)
     init_caps = capture_workers(init_agents)
+    st_init = load_state()
+    recent_done_init = st_init.get("recent_done_reports", {}) if isinstance(st_init.get("recent_done_reports"), dict) else {}
     now0 = time.time()
     baseline = {}
     for a in init_agents:
@@ -1856,12 +2400,14 @@ def cmd_wait_event(args):
         work_start = (now0 - el) if st == "working" else now0
         lp_t = float(a.get("last_progress_t", 0.0)) or work_start
         lp_h = a.get("last_progress_hash") or out_hash
+        rep_done_t = max(float(a.get("last_report_done_t", 0.0)), float(recent_done_init.get(pid, 0.0)))
         baseline[pid] = {
             "status": st,
             "work_start": work_start,
             "last_change_t": last_change_t,
             "last_progress_t": lp_t,
             "last_progress_hash": lp_h,
+            "last_report_done_t": rep_done_t,
             "last_err": detect_error_line(cap) if cap else "",
             "stalled_reported": (st == "working" and idle_out >= STALLED_SECONDS),
             "waiting_reported": (st == "waiting"),
@@ -1873,18 +2419,51 @@ def cmd_wait_event(args):
             print(json.dumps({"event": "timeout", "timeout": int(timeout_s)}, ensure_ascii=False))
             sys.exit(124)
         time.sleep(min(interval_s, remaining))
+        now_cur = time.time()
+
+        # Track 1 (priority): active worker turn-in reports from inbox.jsonl
+        new_reports, inbox_cursor = _read_new_inbox_reports(inbox_cursor, inbox_path)
+        if new_reports:
+            rec = new_reports[0]
+            rep_status = str(rec.get("status") or "").strip().lower()
+            rep_pid = str(rec.get("pane_id") or "").strip()
+            if rep_status == "done" and rep_pid:
+                _record_report_done_ts(rep_pid, now_cur)
+            ev_report = {
+                "event": "REPORT",
+                "report_status": rep_status,
+                "target": rec.get("target", ""),
+                "window_name": rec.get("window_name", ""),
+                "session": rec.get("session", ""),
+                "pane_id": rep_pid,
+                "summary": rec.get("summary", ""),
+                "ts": rec.get("ts", int(now_cur)),
+                "time": rec.get("time", ""),
+                "recent_lines": capture_single(rep_pid),
+            }
+            print(json.dumps(ev_report, ensure_ascii=False))
+            sys.exit(0)
+
+        # Track 2 (fallback): screen transition detection
         cur_agents = scan_all(notify=False)
         cur_caps = capture_workers(cur_agents)
-        now_cur = time.time()
-        ev, baseline = _detect_watch_event(baseline, cur_agents, cur_caps, now_cur, progress_interval=progress_interval_s)
+        st_cur = load_state()
+        recent_done_cur = st_cur.get("recent_done_reports", {}) if isinstance(st_cur.get("recent_done_reports"), dict) else {}
+        ev, baseline = _detect_watch_event(
+            baseline,
+            cur_agents,
+            cur_caps,
+            now_cur,
+            progress_interval=progress_interval_s,
+            recent_done_reports=recent_done_cur,
+        )
         if ev is not None:
             if ev.get("event") == "PROGRESS":
-                st_data = load_state()
-                p_entry = st_data.get("panes", {}).get(ev["pane_id"])
+                p_entry = st_cur.get("panes", {}).get(ev["pane_id"])
                 if isinstance(p_entry, dict):
                     p_entry["last_progress_t"] = now_cur
                     p_entry["last_progress_hash"] = baseline.get(ev["pane_id"], {}).get("last_progress_hash", "")
-                    save_state(st_data)
+                    save_state(st_cur)
             print(json.dumps(ev, ensure_ascii=False))
             sys.exit(0)
         if time.monotonic() >= deadline:
@@ -1986,6 +2565,10 @@ def main():
         cmd_chief_notify(msg, dur)
     elif sub == "chief-read":
         cmd_chief_read()
+    elif sub == "report":
+        cmd_report(sys.argv[2:])
+    elif sub == "verify":
+        cmd_verify(sys.argv[2:])
     elif sub == "wait-event":
         cmd_wait_event(sys.argv[2:])
     elif sub == "dismiss" and len(sys.argv) >= 3:
@@ -2002,9 +2585,10 @@ def main():
             "Usage: tmux-ai-engine.py [status|jump|json|inspect [session] [--lines N] [--json]|"
             "read <target> [lines]|audit [--json]|fleet [--remote] [--json]|track <event> [detail]|"
             "usage [days] [--json]|toast <msg> [ms]|chief-notify <msg> [ms]|chief-read|"
-            "wait-event [--timeout N] [--interval N] [--progress-interval N]|mark-read|send|approve|cancel|"
-            "dispatch <session> <window> <dir> <cli> [prompt]|capture <target> [lines]|dismiss <target>|"
-            "log|errors|clear-errors]",
+            "report <done|blocked|need_input|progress> [--target T] [--stdin|<summary>]|"
+            "verify <target> [--json]|wait-event [--timeout N] [--interval N] [--progress-interval N]|"
+            "mark-read|send|approve|cancel|dispatch <session> <window> <dir> <cli> [prompt]|"
+            "capture <target> [lines]|dismiss <target>|log|errors|clear-errors]",
             file=sys.stderr,
         )
         sys.exit(1)

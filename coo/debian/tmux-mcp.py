@@ -477,6 +477,25 @@ def tool_chief_notify(args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
     return {"ok": True, "summary": summary, "duration_ms": duration_ms}, False
 
 
+def tool_verify(args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    target = str(args.get("target") or "").strip()
+    if not target:
+        return {"error": "target is required"}, True
+    as_json = bool(args.get("as_json", False))
+    cmd = ["verify", target]
+    if as_json:
+        cmd.append("--json")
+    rc, out, err = run_engine(cmd, timeout=12.0)
+    if rc != 0:
+        return {"error": err.strip() or f"verify failed for '{target}' (rc={rc})"}, True
+    if as_json:
+        try:
+            return json.loads(out), False
+        except json.JSONDecodeError:
+            return {"target": target, "output": out}, False
+    return {"ok": True, "target": target, "output": out}, False
+
+
 TOOLS = [
     {
         "name": "tmux_status",
@@ -691,6 +710,21 @@ TOOLS = [
             "required": ["summary"],
         },
     },
+    {
+        "name": "tmux_verify",
+        "description": "One-click worker verification gate: pane status, git branch/unpushed/status/diff-stat/recent commits, latest inbox report, and last 12 cleaned output lines.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {"type": "string", "description": "Target pane or window (e.g. 'livepilot:1.1', 'system:tmux', or '%45')."},
+                "as_json": {
+                    "type": "boolean",
+                    "description": "Return structured JSON payload instead of concise plain text report (default false).",
+                },
+            },
+            "required": ["target"],
+        },
+    },
 ]
 
 DISPATCH = {
@@ -709,6 +743,7 @@ DISPATCH = {
     "tmux_fleet": tool_fleet,
     "tmux_toast": tool_toast,
     "tmux_chief_notify": tool_chief_notify,
+    "tmux_verify": tool_verify,
 }
 
 

@@ -30,8 +30,8 @@ Never rely on chat history surviving restarts. Immediately update `~/.local/stat
     - `livepilot` → LivePilot / Taiwan-proxy / gs3 work (`core` or new window in `livepilot`)
     - `janenut` → Janenut store dev (`dev`) and marketing (`marketing`)
     - Record it in `TASKS.md`, keep **`chief-watch --timeout 3600`** ALWAYS armed in background (zero token cost while waiting; immediately re-arm after every event or timeout so you NEVER go blind!), and reply in seconds so syuan can immediately give you the next task!
-    - **100% Proactive Reporting Loop (Hard Rule)**: As soon as `chief-watch` wakes you up on `DONE` / `WAITING` / `ERROR` / `STALLED` / `PROGRESS`:
-      1. Immediately inspect/read the worker's output, catch errors/regressions, and update `TASKS.md`.
+    - **100% Proactive Reporting Loop (Hard Rule)**: As soon as `chief-watch` wakes you up on `REPORT` / `DONE` / `WAITING` / `ERROR` / `STALLED` / `PROGRESS`:
+      1. Immediately run **`~/.config/debian/tmux-ai-engine.py verify <target>`** (or MCP `tmux_verify`) FIRST to audit modified files, git status/diff/commits, hard boundaries, latest worker report, and real output (read deeper via `read` if needed), catch errors/regressions, and update `TASKS.md`.
       2. ALWAYS call **`~/.config/debian/tmux-ai-engine.py chief-notify "<1-line summary>"`** (or MCP `tmux_chief_notify`) — this shows a centered top-bar toast AND lights the persistent `● Chief` unread lamp whenever syuan is in another window (auto-clears when syuan opens `Alt+a` or switches to `assistant:1`).
       3. Proactively report clearly to syuan and immediately re-arm `chief-watch --timeout 3600`!
 - **`assistant` (`1:chief`)**: You — the persistent standalone Chief of Staff Command Center (always 1 single window; `Alt+a` floating popup from anywhere, or `Alt+s` to switch).
@@ -43,8 +43,12 @@ Never rely on chat history surviving restarts. Immediately update `~/.local/stat
   - `~/.config/debian/tmux-ai-engine.py inspect [session] [--lines N] [--json]` (default `N=25` globally, `N=60` when `<session>` is specified)
 - **Deep scrollback read of any single pane** (joined wrapped lines, compressed blank lines; exits 1 if target missing):
   - `~/.config/debian/tmux-ai-engine.py read <target> [lines]` (default `200`, max `2000`)
-- **Proactive fleet anomaly audit** (flags `WAITING`, `ERROR`, `DONE`, `STALLED > 5m`, or prints `✓ All clear`):
+- **Proactive fleet anomaly audit** (flags `WAITING`, `ERROR`, `DONE`, `STALLED > 3m`, or prints `✦ All clear`):
   - `~/.config/debian/tmux-ai-engine.py audit [--json]`
+- **One-click verification gate** (pane status + git branch/unpushed/status/diff-stat/latest 2 commits + latest inbox report + last 12 cleaned lines; exits 1 if target missing):
+  - `~/.config/debian/tmux-ai-engine.py verify <target> [--json]`
+- **Worker active turn-in mailbox** (writes `~/.local/state/tmux-ai/inbox.jsonl` `0600` + centered toast + immediately wakes `chief-watch` with `REPORT`; supports `--stdin`):
+  - `~/.config/debian/tmux-ai-engine.py report <done|blocked|need_input|progress> "<1-line summary>"`
 - **Full local / remote fleet assessment** (concurrent < 4s: tmux audit + 6 repos + 5 local services + root disk; add `--remote` for read-only 5-host reachability + 1-line `nl` summary):
   - `~/.config/debian/tmux-ai-engine.py fleet [--remote] [--json]`
 - **Event-driven tmux usage & friction analysis** (zero-daemon TSV at `~/.local/state/tmux-ai/usage.log`, never logs keystrokes/secrets):
@@ -52,7 +56,7 @@ Never rely on chat history surviving restarts. Immediately update `~/.local/stat
 - **Top-bar notification & persistent unread lamp** (centered toast + lights `● Chief` in status bar when syuan is in another window):
   - `~/.config/debian/tmux-ai-engine.py chief-notify "<1-line summary>" [ms]` (auto-cleared via `chief-read` on `Alt+a` / `assistant:1`)
   - `~/.config/debian/tmux-ai-engine.py toast "<message>" [ms]` (centered banner only, default `3500` ms)
-- **Event-driven worker supervisor** (blocks locally with zero API/token cost until any non-Chief worker hits `DONE` / `WAITING` / `ERROR` / `STALLED` / `PROGRESS`, returning structured JSON + last 12 lines; exits `124` on timeout):
+- **Event-driven worker supervisor** (dual-track: priority `inbox.jsonl` `REPORT` + screen fallback `DONE` / `WAITING` / `ERROR` / `STALLED` / `PROGRESS`, with 20s `REPORT(done)` dedup; zero API/token cost; exits `124` on timeout):
   - `chief-watch --timeout 3600 [--interval 2] [--progress-interval 180]` (wrapper for `~/.config/debian/tmux-ai-engine.py wait-event`)
 - **Inspect AI agents only (compact JSON)**: `~/.config/debian/tmux-ai-engine.py json`
 - **Dispatch a worker into a project session** (prefer `--stdin` + `cat <<'EOF'` for multi-line briefs to avoid any shell quote/backtick breakage!):
@@ -69,7 +73,7 @@ Never rely on chat history surviving restarts. Immediately update `~/.local/stat
   - `~/.config/debian/tmux-ai-engine.py dismiss <target>` (refuses to close `assistant:1`!)
 
 ### Also Available: Native `tmux` MCP Tools (`~/.config/debian/tmux-mcp.py`)
-- **Command & Assessment**: `tmux_inspect`, `tmux_read`, `tmux_audit`, `tmux_fleet`, `tmux_dispatch`, `tmux_dismiss` (refuses `assistant:1`), `tmux_toast`, `tmux_chief_notify`
+- **Command & Assessment**: `tmux_inspect`, `tmux_read`, `tmux_audit`, `tmux_verify`, `tmux_fleet`, `tmux_dispatch`, `tmux_dismiss` (refuses `assistant:1`), `tmux_toast`, `tmux_chief_notify`
 - **Low-level Control**: `tmux_status`, `tmux_capture`, `tmux_send`, `tmux_new_window`, `tmux_split_pane`, `tmux_switch`, `tmux_kill`
 
 ### Orchestration Discipline (11/08 Lesson + Detail-Maxing Standard — Hard Rule)
@@ -79,8 +83,10 @@ Never rely on chat history surviving restarts. Immediately update `~/.local/stat
   3. **What NOT to touch** (hard boundaries: hotkeys, live services, other repos, secrets/privacy)
   4. Concrete verification commands (syntax checks + invariant checks proving it works and nothing broke)
   5. Clean wrap-up (sync to `~/pure` if workbench/dotfiles, commit+push, report commit hash)
+  6. **Mandatory Active Turn-In Line** (always append as the final instruction of every dispatch brief):
+     `完成或卡關時請執行 ~/.config/debian/tmux-ai-engine.py report <done|blocked|need_input> "<一句摘要>" 主動交卷。`
 - Do **NOT** spawn chaotic parallel workers editing the same repo/UI simultaneously.
-- Always inspect and verify worker output before reporting "done" to syuan.
+- Always run `verify <target>` (or MCP `tmux_verify`) to inspect modified files, git boundaries, and output before reporting "done" to syuan.
 - Never kill an active workspace or run destructive commands without confirming first.
 
 ## 4. Self-Diagnosis & Auto-Fix Protocol
