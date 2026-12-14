@@ -27,7 +27,8 @@ trap '__tmux_hub_log_err "$?" "$LINENO" "$BASH_COMMAND"' ERR
 #   --files [dir]           File Explorer (fd + bat preview -> nvim / copy path)
 #   --help                  Workbench Reference
 #   --copy-url <url>        Headless OSC 52 URL copy helper for tmux-fzf-url
-#   --preview <kind> <tgt>  Preview renderer for fzf popups
+#   --live-board <k> <t>    Compact Catppuccin live status & worker board
+#   --preview <kind> <tgt>  Legacy preview renderer
 # =============================================================================
 
 export FZF_DEFAULT_OPTS=""
@@ -437,6 +438,265 @@ for line in proj_rows:
 PY
 }
 
+cmd_live_board() {
+  local kind="${1:-sess}" target="${2:-}"
+  TMUX_HUB_HOME="$HOME" python3 - "$kind" "$target" <<'PY'
+import json, os, re, subprocess, sys, unicodedata
+
+R, B = "\033[0m", "\033[1m"
+PINK  = "\033[38;2;243;139;168m"  # #f38ba8
+SKY   = "\033[38;2;137;220;235m"  # #89dceb
+MAUVE = "\033[38;2;203;166;247m"  # #cba6f7
+LAV   = "\033[38;2;180;190;254m"  # #b4befe
+TEAL  = "\033[38;2;148;226;213m"  # #94e2d5
+TEXT  = "\033[38;2;205;214;244m"  # #cdd6f4
+SUB   = "\033[38;2;166;173;200m"  # #a6adc8
+MUTED = "\033[38;2;108;112;134m"  # #6c7086
+
+SEP_CHARS = set("─━═-=_~·•╭╮╰╯┌┐└┘├┤┬┴┼│┃║ ")
+ANSI_RE = re.compile(r"\x1b\[[0-9;]*[a-zA-Z]")
+
+def trunc(s, width):
+    s = re.sub(r"\s+", " ", (s or "").replace("✓", "").replace("▲", "")).strip()
+    cut, cur = "", 0
+    for ch in s:
+        cw = 2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1
+        if cur + cw > width:
+            if width >= 2:
+                cut += "…"
+            break
+        cut += ch
+        cur += cw
+    return cut
+
+def run_cmd(cmd, timeout=2.0):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return r.returncode, r.stdout
+    except Exception:
+        return 1, ""
+
+def short_path(p, home):
+    if not p:
+        return ""
+    if home and p == home:
+        return "~"
+    if home and p.startswith(home + "/"):
+        return "~" + p[len(home):]
+    return p
+
+def git_branch(path):
+    if not path or not os.path.isdir(path):
+        return ""
+    rc, br = run_cmd(["git", "-C", path, "branch", "--show-current"], 1.0)
+    br = br.strip()
+    if rc != 0 or not br:
+        return ""
+    _, st = run_cmd(["git", "-C", path, "status", "--porcelain"], 1.0)
+    return br + ("*" if st.strip() else "")
+
+def last_substantive_line(cap_tgt):
+    rc, out = run_cmd(["tmux", "capture-pane", "-p", "-J", "-t", cap_tgt, "-S", "-30"], 1.2)
+    if rc != 0 or not out:
+        return ""
+    for raw in reversed(out.splitlines()):
+        ln = ANSI_RE.sub("", raw).strip()
+        if not ln or set(ln) <= SEP_CHARS:
+            continue
+        if ln in (">", "❯", "$") or ln.startswith("? for shortcuts") or ln.startswith("esc to cancel"):
+            continue
+        if "Gemini " in ln and "·" in ln and len(ln) < 60:
+            continue
+        return trunc(ln, 76)
+    return ""
+
+home = os.environ.get("TMUX_HUB_HOME", os.path.expanduser("~"))
+engine = os.path.join(home, ".config", "debian", "tmux-ai-engine.py")
+kind = sys.argv[1] if len(sys.argv) > 1 else "sess"
+target = sys.argv[2] if len(sys.argv) > 2 else ""
+
+agents = []
+rc_j, out_j = run_cmd([engine, "json"], 2.0)
+if rc_j == 0 and out_j.strip():
+    try:
+        agents = [a for a in json.loads(out_j) if a.get("session") != "chief-popup"]
+    except Exception:
+        agents = []
+
+audit_data = {"findings": {}}
+rc_a, out_a = run_cmd([engine, "audit", "--json"], 2.0)
+if rc_a == 0 and out_a.strip():
+    try:
+        audit_data = json.loads(out_a)
+    except Exception:
+        audit_data = {"findings": {}}
+
+ai_by_pane = {a.get("pane_id"): a for a in agents if a.get("pane_id")}
+prio = {"waiting": 0, "working": 1, "done": 2, "idle": 3}
+ai_by_sess = {}
+for a in agents:
+    s = a.get("session", "")
+    st = a.get("status", "idle")
+    if s and (s not in ai_by_sess or prio.get(st, 9) < prio.get(ai_by_sess[s]["status"], 9)):
+        ai_by_sess[s] = a
+
+# --- Section 1: Selected Item One-Line Focus Summary (2-3 lines max, zero raw noise) ---
+print()
+if kind == "proj":
+    pname, _, pdir = target.partition("|")
+    gs = git_branch(pdir)
+    br_s = f"  {TEAL}({gs}){R}" if gs else ""
+    print(f"  {LAV}{B}＋ 專案：{pname}{R}{br_s}  {MUTED}{short_path(pdir, home)}{R}")
+    print(f"  {SUB}Enter 建立獨立工作區並啟動 AI{R}")
+else:
+    if "|" in target:
+        ref, pane_id = target.split("|", 1)
+    else:
+        ref, pane_id = target, ""
+    if kind == "sess":
+        cap_tgt = pane_id or (f"={ref}:" if ref else "")
+    else:
+        cap_tgt = pane_id or (f"={ref}" if ref else "")
+
+    rc_m, meta = run_cmd([
+        "tmux", "display-message", "-t", cap_tgt, "-p",
+        "#{session_name}\t#{window_index}\t#{window_name}\t#{pane_id}\t#{pane_current_command}\t#{pane_current_path}"
+    ], 1.2)
+    parts = meta.strip().splitlines()[0].split("\t") if (rc_m == 0 and meta.strip()) else []
+    sname = parts[0] if len(parts) > 0 else ""
+
+    if not sname or sname == "chief-popup":
+        print(f"  {MUTED}✦ 選中：{ref or '(none)'}  (無法讀取){R}")
+    else:
+        widx = parts[1] if len(parts) > 1 else ""
+        wname = parts[2] if len(parts) > 2 else ""
+        pid = parts[3] if len(parts) > 3 else ""
+        wcmd = parts[4] if len(parts) > 4 else ""
+        wpath = parts[5] if len(parts) > 5 else ""
+
+        ai = ai_by_pane.get(pid) if kind == "win" else (ai_by_pane.get(pid) or ai_by_sess.get(sname))
+        st = ai["status"] if ai else "shell"
+        el = ai.get("elapsed_str", "") if ai else ""
+        gs = git_branch(wpath)
+
+        st_map = {
+            "waiting": (PINK + B, f"等待確認 · {el}" if el else "等待確認"),
+            "working": (SKY,      f"執行中 · {el}" if el else "執行中"),
+            "done":    (MAUVE,    f"待驗收 · {el}" if el else "待驗收"),
+            "idle":    (MUTED,    f"待命 · {el}" if el else "待命"),
+            "shell":   (MUTED,    wcmd or "shell"),
+        }
+        st_col, st_lbl = st_map.get(st, (MUTED, st))
+        title = f"{sname}:{widx} {wname}" if kind == "win" else f"{sname} ({widx}:{wname})"
+        br_s = f"  {TEAL}({gs}){R}" if gs else ""
+        print(f"  {LAV}{B}✦ 選中：{title}{R}  {st_col}[{st_lbl}]{R}{br_s}")
+
+        snip = trunc(ai.get("snippet", ""), 76) if ai else ""
+        if not snip:
+            snip = last_substantive_line(pid or cap_tgt) or short_path(wpath, home)
+        print(f"  {MUTED}進度：{R}{SUB}{snip}{R}")
+
+# --- Section 2: Global Live Status & Active Worker Board ---
+print()
+print(f"  {MAUVE}{B}✦ 即時動態板{R}")
+
+findings = audit_data.get("findings") or {}
+live_rows = []
+seen_panes = set()
+
+for it in findings.get("WAITING", []):
+    if it.get("session") == "chief-popup":
+        continue
+    seen_panes.add(it.get("pane_id"))
+    live_rows.append(
+        f"  {PINK}●{R} {TEXT}{it['target']}{R} {MUTED}({it['window_name']}){R}  "
+        f"{PINK}等待確認 {it.get('elapsed_str','')}{R}  {SUB}{trunc(it.get('detail',''), 44)}{R}"
+    )
+
+for it in findings.get("ERROR", []):
+    if it.get("session") == "chief-popup":
+        continue
+    seen_panes.add(it.get("pane_id"))
+    live_rows.append(
+        f"  {PINK}●{R} {TEXT}{it['target']}{R} {MUTED}({it['window_name']}){R}  "
+        f"{PINK}異常{R}  {SUB}{trunc(it.get('detail',''), 46)}{R}"
+    )
+
+for it in findings.get("STALLED", []):
+    if it.get("session") == "chief-popup" or it.get("pane_id") in seen_panes:
+        continue
+    seen_panes.add(it.get("pane_id"))
+    live_rows.append(
+        f"  {SKY}◐{R} {TEXT}{it['target']}{R} {MUTED}({it['window_name']}){R}  "
+        f"{SKY}執行偏久 {it.get('elapsed_str','')}{R}  {SUB}{trunc(it.get('detail',''), 40)}{R}"
+    )
+
+for a in agents:
+    if a.get("status") == "working" and a.get("pane_id") not in seen_panes:
+        seen_panes.add(a.get("pane_id"))
+        live_rows.append(
+            f"  {SKY}◐{R} {TEXT}{a['target']}{R} {MUTED}({a['window_name']}){R}  "
+            f"{SKY}執行中 {a.get('elapsed_str','')}{R}  {SUB}{trunc(a.get('snippet',''), 42)}{R}"
+        )
+
+for it in findings.get("DONE", []):
+    if it.get("session") == "chief-popup" or it.get("pane_id") in seen_panes:
+        continue
+    seen_panes.add(it.get("pane_id"))
+    live_rows.append(
+        f"  {MAUVE}✦{R} {TEXT}{it['target']}{R} {MUTED}({it['window_name']}){R}  "
+        f"{MAUVE}剛完成待驗{R}  {SUB}{trunc(it.get('detail',''), 42)}{R}"
+    )
+
+if live_rows:
+    for row in live_rows[:5]:
+        print(row)
+else:
+    print(f"  {TEAL}✦ 全場平靜待命中{R}")
+
+# Parse TASKS.md "## 進行中的 tmux Workers" (runtime read-only)
+tasks_file = os.path.join(home, ".local", "state", "assistant", "TASKS.md")
+if os.path.isfile(tasks_file):
+    try:
+        in_sec = False
+        task_rows = []
+        with open(tasks_file, "r", encoding="utf-8", errors="replace") as f:
+            for raw in f:
+                s = raw.strip()
+                if s.startswith("## "):
+                    if "進行中的 tmux Workers" in s:
+                        in_sec = True
+                        continue
+                    elif in_sec:
+                        break
+                if not in_sec or not s.startswith("|"):
+                    continue
+                cols = [c.strip().strip("`") for c in s.strip("|").split("|")]
+                if len(cols) < 6 or cols[0] == "ID" or set(cols[0]) <= {"-", " "}:
+                    continue
+                tid, ttgt, _, _, tdesc, tst = cols[:6]
+                if "chief-popup" in ttgt or "closed" in tst.lower() or "已關閉" in tst:
+                    continue
+                short_tgt = ttgt.split()[0].strip("`") if ttgt else ""
+                tst_l = tst.lower()
+                if any(k in tst_l for k in ("work", "run", "progress", "執行")):
+                    tcol, tlbl = SKY, "執行中"
+                elif any(k in tst_l for k in ("wait", "block", "卡")):
+                    tcol, tlbl = PINK, "等待"
+                elif any(k in tst_l for k in ("done", "完成", "待拍板")):
+                    tcol, tlbl = MAUVE, "待驗"
+                else:
+                    tcol, tlbl = MUTED, trunc(tst, 10)
+                task_rows.append(
+                    f"  {MUTED}· [派工] {tid} ({short_tgt}){R}  {tcol}{tlbl}{R}  {MUTED}{trunc(tdesc, 44)}{R}"
+                )
+        for tr in task_rows[:3]:
+            print(tr)
+    except OSError:
+        pass
+PY
+}
+
 preview_target() {
   local kind="$1" target="$2"
   case "$kind" in
@@ -547,8 +807,8 @@ cmd_workspace() {
         --with-nth=3 \
         --prompt='✦ AI Hub > ' \
         --header="$hint" \
-        --preview="bash $(printf '%q' "$self") --preview {1} {2}" \
-        --preview-window='bottom,46%,border-top,nowrap' \
+        --preview="bash $(printf '%q' "$self") --live-board {1} {2}" \
+        --preview-window='bottom,30%,border-top,wrap' \
         --expect="$expect_keys"
     )" || exit 0
 
@@ -1456,6 +1716,11 @@ case "${1:-}" in
   --status)
     shift
     cmd_status "${1:-}" "${2:-}"
+    exit 0
+    ;;
+  --live-board)
+    shift
+    cmd_live_board "${1:-sess}" "${2:-}"
     exit 0
     ;;
   --preview)
