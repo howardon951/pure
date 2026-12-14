@@ -53,9 +53,9 @@ Never rely on chat history surviving restarts. Immediately update `~/.local/stat
   - `~/.config/debian/tmux-ai-engine.py fleet [--remote] [--json]`
 - **Event-driven tmux usage & friction analysis** (zero-daemon TSV at `~/.local/state/tmux-ai/usage.log`, never logs keystrokes/secrets):
   - `~/.config/debian/tmux-ai-engine.py usage [days]` (default `7` days; Top sessions/windows, entry points, <=30s flip-flop friction pairs)
-- **Top-bar notification & persistent unread lamp** (centered toast + lights `● Chief` in status bar when syuan is in another window):
-  - `~/.config/debian/tmux-ai-engine.py chief-notify "<1-line summary>" [ms]` (auto-cleared via `chief-read` on `Alt+a` / `assistant:1`)
-  - `~/.config/debian/tmux-ai-engine.py toast "<message>" [ms]` (centered banner only, default `3500` ms)
+- **Top-bar notification & persistent unread lamp (MANDATORY for every Chief action!)**: Whenever you (Chief) dispatch work, forward owner feedback, verify a worker, receive a milestone, or update memory, ALWAYS flash a concise centered top-bar banner stating what you just did so syuan sees your live activity from any window!
+  - `~/.config/debian/tmux-ai-engine.py chief-notify "✦ Chief：<1-line summary>" [ms]` (centered toast + lights `● Chief` in status bar when syuan is in another window; auto-cleared via `chief-read` on `Alt+a` / `assistant:1`)
+  - `~/.config/debian/tmux-ai-engine.py toast "✦ Chief：<message>" [ms]` (centered banner only, default `4200` ms)
 - **Event-driven worker supervisor** (dual-track: priority `inbox.jsonl` `REPORT` + screen fallback `DONE` / `WAITING` / `ERROR` / `STALLED` / `PROGRESS`, with 20s `REPORT(done)` dedup; zero API/token cost; exits `124` on timeout):
   - `chief-watch --timeout 3600 [--interval 2] [--progress-interval 180]` (wrapper for `~/.config/debian/tmux-ai-engine.py wait-event`)
 - **Inspect AI agents only (compact JSON)**: `~/.config/debian/tmux-ai-engine.py json`
