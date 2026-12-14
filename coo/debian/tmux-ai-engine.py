@@ -411,23 +411,24 @@ def cmd_status():
     if not agents:
         return
 
+    total = len(agents)
     waiting = sum(1 for a in agents if a["status"] == "waiting")
     done = sum(1 for a in agents if a["status"] == "done")
     working = sum(1 for a in agents if a["status"] == "working")
-    idle = sum(1 for a in agents if a["status"] == "idle")
 
-    parts = []
-    if waiting:
-        parts.append(f"#[fg=#f38ba8,bg=#181825,bold]▲ {waiting} WAIT#[nobold]")
-    if done:
-        parts.append(f"#[fg=#a6e3a1,bg=#181825]✓ {done} DONE")
-    if working:
-        parts.append(f"#[fg=#89dceb,bg=#181825]◐ {working} RUN")
-
-    if parts:
-        sys.stdout.write("#[range=user|ai_jump]" + " ".join(parts) + "#[norange fg=#6c7086,bg=#181825] ")
+    if waiting or working:
+        out = f"#[fg=#b4befe,bg=#181825]✦ {total} AI"
+        if waiting:
+            out += f" #[fg=#f38ba8]· {waiting}!"
+        if working:
+            out += f" #[fg=#89dceb]· {working}"
+        sys.stdout.write(f"#[range=user|ai_jump]{out}#[norange fg=#6c7086,bg=#181825] ")
+    elif done:
+        sys.stdout.write(
+            f"#[range=user|ai_jump]#[fg=#cba6f7,bg=#181825]✦ #[fg=#b4befe]{total} AI#[fg=#cba6f7]·#[norange fg=#6c7086,bg=#181825] "
+        )
     else:
-        sys.stdout.write(f"#[range=user|ai_hub fg=#b4befe,bg=#181825]✦ {idle} AI#[norange fg=#6c7086,bg=#181825] ")
+        sys.stdout.write(f"#[range=user|ai_hub fg=#b4befe,bg=#181825]✦ {total} AI#[norange fg=#6c7086,bg=#181825] ")
 
 
 def cmd_jump():
