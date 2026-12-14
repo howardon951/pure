@@ -138,9 +138,9 @@ attach_or_switch() {
       tmux select-window -t "=$target"
       local wname=""
       wname="$(tmux display-message -t "=$target" -p '#{window_name}' 2>/dev/null || true)"
-      toast_msg "✦ 切換至 ${sess}:${wname:-${target#*:}}" 2500
+      toast_msg "✦ 切換至 ${sess}:${wname:-${target#*:}}" 1600
     else
-      toast_msg "✦ 切換至 ${sess}" 2500
+      toast_msg "✦ 切換至 ${sess}" 1600
     fi
   elif [[ -n "$cmd_file" ]]; then
     printf 'attach\t%s\n' "$target" >"$cmd_file"
@@ -347,7 +347,7 @@ for ln in sys.argv[1].splitlines():
         })
     elif kind == "proj":
         _, target, pname, pdesc, gs = cols
-        row = f"  {MUTED}＋{R} {pad(pname, 15, MUTED)} {pad('open', 5, MUTED)}"
+        row = f"  {MUTED}＋{R} {pad(pname, 13, MUTED)} {pad('open', 4, MUTED)}"
         proj_rows.append(f"proj\t{target}\t{row}")
 
 def make_win_row(w, urgent=False):
@@ -375,13 +375,13 @@ def make_win_row(w, urgent=False):
     win_lbl = f"{wi}:{wn}"
     if urgent:
         row = (
-            f"  {icon} {pad(f'{ws}:{win_lbl}', 17, PINK + B)} "
-            f"{pad(st_txt, 6, st_col)}"
+            f"  {icon} {pad(f'{ws}:{win_lbl}', 15, PINK + B)} "
+            f"{pad(st_txt, 5, st_col)}"
         )
     else:
         name_col = LAV + B if is_cur_w else (TEXT if st in ("waiting", "working", "done") else SUB)
         row = (
-            f"     {icon} {pad(win_lbl, 13, name_col)} "
+            f"     {icon} {pad(win_lbl, 11, name_col)} "
             f"{pad(st_txt, 6, st_col)}"
         )
     return f"win\t{ws}:{wi}|{pane_id}\t{row}"
@@ -397,10 +397,14 @@ for s in sorted(sessions, key=lambda x: (FIXED_ORDER.get(x["name"], 99), x["name
 
 for line in urgent_rows:
     print(line)
+if urgent_rows and sessions:
+    print("sep\t-\t ")
 
-# 2. Fixed muscle-memory session tree: assistant -> system -> livepilot -> janenut -> others
+# 2. Fixed muscle-memory session tree with breathing blank rows between groups
 sessions.sort(key=lambda x: (FIXED_ORDER.get(x["name"], 99), x["name"]))
-for s in sessions:
+for idx, s in enumerate(sessions):
+    if idx > 0:
+        print("sep\t-\t ")
     name = s["name"]
     ai = sess_ai.get(name)
     ai_pane = (ai.get("pane_id") or "") if ai else ""
@@ -419,13 +423,15 @@ for s in sessions:
 
     meta = "總控" if name == "assistant" else (f"{s['wins']}w {s['gs']}" if s["gs"] else f"{s['wins']}w")
     hdr_col = LAV + B if s["is_cur"] else (MAUVE + B if name == "assistant" else TEXT + B)
-    hdr_row = f"  {h_icon} {pad(name, 13, hdr_col)} {pad(meta, 9, MUTED)}"
+    hdr_row = f"  {h_icon} {pad(name, 11, hdr_col)} {pad(meta, 7, MUTED)}"
     print(f"sess\t{name}|{ai_pane}\t{hdr_row}")
 
     for w in sess_windows.get(name, []):
         print(make_win_row(w, urgent=False))
 
 # 3. Unlaunched projects quietly at the bottom in dim gray
+if proj_rows and sessions:
+    print("sep\t-\t ")
 for line in proj_rows:
     print(line)
 PY
@@ -759,7 +765,9 @@ def resolve_selected_pane():
 # SECTION 1: Top Info Bar (2 lines) + SECTION 2: Core Substantive Detail (8-10 lines)
 # =============================================================================
 now = time.time()
-if kind == "proj":
+if kind == "sep":
+    print(f"{LAV}{B}✦ AI Hub{R}  {MUTED}上下移動選取專案或視窗（j/k）{R}")
+elif kind == "proj":
     pname, _, pdir = target.partition("|")
     gi = git_info(pdir)
     print(f"{LAV}{B}✦ 專案：{pname}{R}  {MUTED}[尚未開啟 · Enter 啟動]{R}")
@@ -786,7 +794,7 @@ else:
         print(f"{MUTED}✦ 無法讀取目標：{target}{R}")
     else:
         pid = sel["pane_id"]
-        rc_c, cap = run_cmd(["tmux", "capture-pane", "-e", "-p", "-J", "-t", pid, "-S", "-160"], 1.2)
+        rc_c, cap = run_cmd(["tmux", "capture-pane", "-e", "-p", "-J", "-t", pid, "-S", "-200"], 1.2)
         cap = cap if rc_c == 0 else ""
         cap_plain = ANSI_RE.sub("", cap)
 
@@ -828,7 +836,7 @@ else:
 
         # Section 2: Core Substantive Progress (flush-left, paragraph breaks preserved, ANSI + per-line reset)
         print()
-        real_lines = clean_progress_lines(cap, limit=34)
+        real_lines = clean_progress_lines(cap, limit=42)
         if real_lines:
             for ln in real_lines:
                 if not ln:
@@ -943,7 +951,7 @@ cmd_workspace() {
       --with-nth=3 \
       --bind="j:down,k:up,l:accept,h:abort,q:abort,alt-s:abort,alt-S:abort,g:first,G:last,J:preview-down,K:preview-up,ctrl-d:preview-half-page-down,ctrl-u:preview-half-page-up,R:refresh-preview${start_bind}" \
       --preview="bash $(printf '%q' "$self") --live-board {1} {2}" \
-      --preview-window='right,72%,border-left,wrap,follow' \
+      --preview-window='right,78%,border-left,wrap,follow' \
       --expect="$expect_keys" \
       >"$out_file" || fzf_rc=$?
 
@@ -1064,6 +1072,9 @@ cmd_workspace() {
         ;;
       *)
         case "$kind" in
+          sep)
+            continue
+            ;;
           win)
             attach_or_switch "$win_ref" "$mode" "$cmd_file"
             [[ "$mode" == "--popup" && -n "$pane_id" ]] && tmux select-pane -t "$pane_id" 2>/dev/null || true
@@ -1109,7 +1120,7 @@ cmd_assistant() {
     if [[ "$cur_w" != "1" ]]; then
       tmux select-window -t "=assistant:1" 2>/dev/null || true
       ("$HOME/.config/debian/tmux-ai-engine.py" chief-read &>/dev/null &) || true
-      toast_msg "✦ Chief of Staff" 2500
+      toast_msg "✦ Chief of Staff" 1600
       return 0
     fi
     ("$HOME/.config/debian/tmux-ai-engine.py" chief-read &>/dev/null &) || true
@@ -1125,7 +1136,7 @@ cmd_assistant() {
   tmux switch-client -t "=assistant"
   tmux select-window -t "=assistant:1" 2>/dev/null || true
   ("$HOME/.config/debian/tmux-ai-engine.py" chief-read &>/dev/null &) || true
-  toast_msg "✦ 切換至 Chief of Staff" 2500
+  toast_msg "✦ 切換至 Chief of Staff" 1600
 }
 
 cmd_assistant_boot() {

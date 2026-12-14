@@ -250,23 +250,42 @@ def get_client_width(default=120):
     return default
 
 
+def truncate_display_width(text, max_w):
+    if max_w <= 0:
+        return ""
+    if display_width(text) <= max_w:
+        return text
+    out = []
+    cur = 0
+    limit = max(1, max_w - 1)
+    for ch in text:
+        cw = 0 if unicodedata.combining(ch) else (2 if unicodedata.east_asian_width(ch) in ("W", "F") else 1)
+        if cur + cw > limit:
+            break
+        out.append(ch)
+        cur += cw
+    return "".join(out).rstrip() + "…"
+
+
 def center_message(msg, width):
     disp_w = display_width(msg)
     pad = max(0, (int(width) - disp_w) // 2)
     return (" " * pad) + msg
 
 
-def show_toast(message, duration_ms=3500):
+def show_toast(message, duration_ms=4200):
     msg = re.sub(r"[\r\n]+", " ", (message or "").strip()).replace("✓", "✦")
     if not msg:
         return False
     dur = max(500, min(int(duration_ms), 15000))
-    padded = center_message(msg, get_client_width())
+    width = get_client_width()
+    msg = truncate_display_width(msg, max(20, width - 10))
+    padded = center_message(msg, width)
     rc, _ = run_tmux("display-message", "-d", str(dur), padded)
     return rc == 0
 
 
-def cmd_toast(message, duration_ms=3500):
+def cmd_toast(message, duration_ms=4200):
     if not (message or "").strip():
         print("Error: message required", file=sys.stderr)
         sys.exit(1)
@@ -289,7 +308,7 @@ def is_viewing_chief():
     return False
 
 
-def cmd_chief_notify(summary, duration_ms=3500):
+def cmd_chief_notify(summary, duration_ms=4200):
     clean = re.sub(r"[\r\n]+", " ", (summary or "").strip()).replace("✓", "✦")
     if not clean:
         print("Error: summary required", file=sys.stderr)
@@ -538,6 +557,9 @@ def scan_all(notify=False):
         last_change_t = float(prev.get("last_change_t", since))
         if not prev_known or out_hash != prev_hash:
             last_change_t = now
+        last_toast_prog_t = float(prev.get("last_toast_prog_t", since))
+        last_toast_prog_hash = prev.get("last_toast_prog_hash", "")
+        short_snip = (snippet or "").strip().replace("✓", "✦")
         win_label = f"{sess}:{win_name}" if win_name else f"{sess}:{win_idx}"
         is_bg = (pane_id not in active_panes) and (not chief_self)
 
@@ -547,8 +569,28 @@ def scan_all(notify=False):
             if prev_status != "working":
                 since = now
                 notified = False
+                last_toast_prog_t = now
+                last_toast_prog_hash = out_hash
                 if notify and is_bg and prev_known and prev_status in ("idle", "done"):
-                    alerts.append(f"✦ {win_label} 開始執行")
+                    msg_s = f"✦ {win_label} 開始執行 · {short_snip}" if short_snip else f"✦ {win_label} 開始執行"
+                    alerts.append(msg_s)
+            elif (
+                notify
+                and is_bg
+                and (now - since) >= 120.0
+                and (now - last_toast_prog_t) >= 120.0
+                and out_hash
+                and out_hash != last_toast_prog_hash
+            ):
+                last_toast_prog_t = now
+                last_toast_prog_hash = out_hash
+                el_txt = fmt_elapsed(now - since)
+                msg_p = (
+                    f"✦ {win_label} 進行中 ({el_txt}) · {short_snip}"
+                    if short_snip
+                    else f"✦ {win_label} 進行中 ({el_txt})"
+                )
+                alerts.append(msg_p)
         elif raw_status == "waiting":
             unread_done = False
             final_status = "waiting"
@@ -556,7 +598,7 @@ def scan_all(notify=False):
                 since = now
                 notified = False
             if notify and is_bg and not notified:
-                alerts.append(f"✦ {win_label} 等待確認")
+                alerts.append(f"✦ {win_label} 等待確認 · 按 Alt+s 或 Alt+a 檢視")
                 notified = True
         else:
             if not is_bg:
@@ -572,7 +614,13 @@ def scan_all(notify=False):
                     final_status = "done"
                     since = now
                     if notify and not notified:
-                        alerts.append(f"✦ {win_label} 已完成工作")
+                        dur_txt = fmt_elapsed(work_dur)
+                        msg_d = (
+                            f"✦ {win_label} 已完成 ({dur_txt}) · {short_snip}"
+                            if short_snip
+                            else f"✦ {win_label} 已完成 ({dur_txt})"
+                        )
+                        alerts.append(msg_d)
                         notified = True
                 else:
                     unread_done = False
@@ -587,7 +635,7 @@ def scan_all(notify=False):
         err_line = detect_error_line(cap)
         if err_line:
             if notify and is_bg and err_line != last_err:
-                alerts.append(f"✦ {win_label} 偵測到異常")
+                alerts.append(f"✦ {win_label} 偵測到異常 · {err_line[:50]}")
             last_err = err_line
         else:
             last_err = ""
@@ -607,6 +655,8 @@ def scan_all(notify=False):
             "last_change_t": last_change_t,
             "last_progress_t": last_progress_t,
             "last_progress_hash": last_progress_hash,
+            "last_toast_prog_t": last_toast_prog_t,
+            "last_toast_prog_hash": last_toast_prog_hash,
             "last_report_done_t": last_report_done_t,
             "last_err": last_err,
             "updated": now,
@@ -663,7 +713,7 @@ def scan_all(notify=False):
     )
 
     if notify and alerts and active_panes:
-        show_toast("  │  ".join(alerts[:2]), 3500)
+        show_toast("  │  ".join(alerts[:2]), 4200)
 
     return results
 
@@ -734,7 +784,7 @@ def cmd_jump():
     run_tmux("switch-client", "-t", f"={pick['session']}")
     run_tmux("select-window", "-t", f"={pick['session']}:{pick['window_index']}")
     run_tmux("select-pane", "-t", pick["pane_id"])
-    show_toast(f"✦ 切換至 {pick['session']}:{pick['window_name']}", 2500)
+    show_toast(f"✦ 切換至 {pick['session']}:{pick['window_name']}", 1600)
 
 
 def cmd_mark_read(pane_id):
@@ -766,7 +816,7 @@ def cmd_send(pane_id, text):
         rc1, _ = run_tmux("send-keys", "-t", pane_id, "-l", text, log_fail=True)
     rc2, _ = run_tmux("send-keys", "-t", pane_id, "Enter", log_fail=True)
     if rc1 == 0 and rc2 == 0:
-        show_toast(f"✦ 已傳送指令 → {label}", 3200)
+        show_toast(f"✦ 已傳送指令 → {label}", 4200)
 
 
 def cmd_approve(pane_id):
@@ -776,7 +826,7 @@ def cmd_approve(pane_id):
     rc, _ = run_tmux("send-keys", "-t", pane_id, "Enter", log_fail=True)
     cmd_mark_read(pane_id)
     if rc == 0:
-        show_toast(f"✦ 已放行 → {label}", 3200)
+        show_toast(f"✦ 已放行 → {label}", 4200)
 
 
 def cmd_cancel(pane_id):
@@ -785,7 +835,7 @@ def cmd_cancel(pane_id):
     label = resolve_target_label(pane_id)
     rc, _ = run_tmux("send-keys", "-t", pane_id, "Escape", log_fail=True)
     if rc == 0:
-        show_toast(f"✦ 已取消 → {label}", 3200)
+        show_toast(f"✦ 已取消 → {label}", 4200)
 
 
 def cmd_errors(limit=40):
@@ -885,7 +935,7 @@ def cmd_dispatch(session, name, directory, cli, prompt):
         "dir": target_dir,
         "cli": cli_l,
     }
-    show_toast(f"✦ 已派工 → {sess}:{result['window_name']}", 3500)
+    show_toast(f"✦ 已派工 → {sess}:{result['window_name']}", 4200)
     print(json.dumps(result, ensure_ascii=False))
 
 
@@ -1965,7 +2015,7 @@ def cmd_report(args):
 
     summary_1line = re.sub(r"[\r\n]+", " ", summary_clean).replace("✓", "✦")
     win_lbl = win_name or win_idx
-    show_toast(f"✦ {sess}:{win_lbl} 交卷（{status}）：{summary_1line[:45]}", 3800)
+    show_toast(f"✦ {sess}:{win_lbl} 交卷（{status}）：{summary_1line[:45]}", 4200)
     print(json.dumps(record, ensure_ascii=False))
 
 
@@ -2100,6 +2150,12 @@ def cmd_verify(args):
         "latest_report": latest_report,
         "recent_lines": recent_lines,
     }
+
+    if git_info.get("is_git_repo"):
+        d_lbl = "clean" if git_info.get("dirty_count", 0) == 0 else f"{git_info['dirty_count']} 改動"
+    else:
+        d_lbl = ai_status
+    show_toast(f"✦ 驗收完成：{pane['target']}（{d_lbl}）", 4200)
 
     if as_json:
         print(json.dumps(payload, ensure_ascii=False, indent=2))
@@ -2498,7 +2554,7 @@ def cmd_dismiss(target):
     if rc_k != 0:
         print(f"Error: failed to dismiss {target}", file=sys.stderr)
         sys.exit(1)
-    show_toast(f"✦ 已關閉視窗 → {sess}:{wname or widx}", 3000)
+    show_toast(f"✦ 已關閉視窗 → {sess}:{wname or widx}", 4200)
     print(json.dumps({"ok": True, "dismissed": f"{sess}:{widx}", "window_name": wname}, ensure_ascii=False))
 
 
@@ -2551,7 +2607,7 @@ def main():
                 days = int(tok)
         cmd_usage(days=days, as_json=as_json)
     elif sub == "toast" and len(sys.argv) >= 3:
-        dur = 3500
+        dur = 4200
         if len(sys.argv) >= 4 and sys.argv[-1].isdigit():
             dur = int(sys.argv[-1])
             msg = " ".join(sys.argv[2:-1])
@@ -2559,7 +2615,7 @@ def main():
             msg = " ".join(sys.argv[2:])
         cmd_toast(msg, dur)
     elif sub == "chief-notify" and len(sys.argv) >= 3:
-        dur = 3500
+        dur = 4200
         if len(sys.argv) >= 4 and sys.argv[-1].isdigit():
             dur = int(sys.argv[-1])
             msg = " ".join(sys.argv[2:-1])
