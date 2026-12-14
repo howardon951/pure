@@ -130,8 +130,14 @@ attach_or_switch() {
   local sess="${target%%:*}"
   if [[ "$mode" == "--popup" ]]; then
     tmux switch-client -t "=$sess"
-    [[ "$target" == *:* ]] && tmux select-window -t "=$target"
-    tmux display-message -d 2500 "✦ 切換至 ${sess}" 2>/dev/null || true
+    if [[ "$target" == *:* ]]; then
+      tmux select-window -t "=$target"
+      local wname=""
+      wname="$(tmux display-message -t "=$target" -p '#{window_name}' 2>/dev/null || true)"
+      tmux display-message -d 2500 "✦ 切換至 ${sess}:${wname:-${target#*:}}" 2>/dev/null || true
+    else
+      tmux display-message -d 2500 "✦ 切換至 ${sess}" 2>/dev/null || true
+    fi
   elif [[ -n "$cmd_file" ]]; then
     printf 'attach\t%s\n' "$target" >"$cmd_file"
   else
@@ -195,8 +201,11 @@ prompt_new_workspace() {
 
 build_workspace_rows() {
   local mode="$1"
-  local current=""
-  [[ -n "${TMUX:-}" ]] && current="$(tmux display-message -p '#S' 2>/dev/null || true)"
+  local current="" current_win=""
+  if [[ -n "${TMUX:-}" ]]; then
+    current="$(tmux display-message -p '#S' 2>/dev/null || true)"
+    current_win="$(tmux display-message -p '#I' 2>/dev/null || true)"
+  fi
   local raw_lines=""
   local name wins attached path gs
 
@@ -224,9 +233,9 @@ build_workspace_rows() {
   fi
 
   local win_lines=""
-  win_lines="$(tmux list-windows -a -F '#{session_name}	#{window_index}	#{window_name}	#{@ai_status}' 2>/dev/null || true)"
+  win_lines="$(tmux list-windows -a -F '#{session_name}	#{window_index}	#{window_name}	#{window_id}	#{pane_id}	#{pane_current_command}	#{pane_current_path}	#{@ai_status}' 2>/dev/null || true)"
 
-  TMUX_HUB_HOME="$HOME" TMUX_AI_JSON="$ai_json" TMUX_WIN_LINES="$win_lines" python3 - "$raw_lines" <<'PY'
+  TMUX_HUB_HOME="$HOME" TMUX_CUR_SESS="$current" TMUX_CUR_WIN="$current_win" TMUX_AI_JSON="$ai_json" TMUX_WIN_LINES="$win_lines" python3 - "$raw_lines" <<'PY'
 import json, os, sys, unicodedata
 
 R, B, D = "\033[0m", "\033[1m", "\033[2m"
@@ -235,8 +244,12 @@ SKY   = "\033[38;2;137;220;235m"  # Catppuccin Sky       (#89dceb)
 MAUVE = "\033[38;2;203;166;247m"  # Catppuccin Mauve     (#cba6f7)
 LAV   = "\033[38;2;180;190;254m"  # Catppuccin Lavender  (#b4befe)
 TEAL  = "\033[38;2;148;226;213m"  # Catppuccin Teal      (#94e2d5)
+TEXT  = "\033[38;2;205;214;244m"  # Catppuccin Text      (#cdd6f4)
 SUB   = "\033[38;2;166;173;200m"  # Catppuccin Subtext0  (#a6adc8)
 MUTED = "\033[38;2;108;112;134m"  # Catppuccin Overlay0  (#6c7086)
+
+FIXED_ORDER = {"assistant": 0, "livepilot": 1, "janenut": 2}
+AI_CMDS = {"agy", "claude", "codex", "gemini", "opencode", "aider"}
 
 def pad(s, width, color="", prefix="", suffix=""):
     cut, cur = "", 0
@@ -251,41 +264,67 @@ def pad(s, width, color="", prefix="", suffix=""):
         cur += cw
     return f"{prefix}{color}{cut}{suffix}{R if color or prefix or suffix else ''}{' ' * max(0, width - cur)}"
 
+def short_path(p, home):
+    if not p:
+        return ""
+    if home and p == home:
+        return "~"
+    if home and p.startswith(home + "/"):
+        return "~" + p[len(home):]
+    return p
+
 home = os.environ.get("TMUX_HUB_HOME", "")
+cur_sess = os.environ.get("TMUX_CUR_SESS", "")
+cur_win = os.environ.get("TMUX_CUR_WIN", "")
+
 try:
     agents = json.loads(os.environ.get("TMUX_AI_JSON", "[]"))
 except Exception:
     agents = []
 
-# Per-session window list (skips chief-popup)
-sess_wins = {}
-for wl in os.environ.get("TMUX_WIN_LINES", "").splitlines():
-    wparts = wl.split("\t")
-    if len(wparts) < 3:
-        continue
-    ws, wi, wn = wparts[0], wparts[1], wparts[2]
-    wst = wparts[3] if len(wparts) > 3 else ""
-    if not ws or ws == "chief-popup":
-        continue
-    tag = wn or wi
-    if wst == "waiting":
-        tag = f"●{tag}"
-    elif wst == "working":
-        tag = f"◐{tag}"
-    sess_wins.setdefault(ws, []).append(tag)
-
-# Aggregate best (highest-priority) AI status & snippet per session
-prio_map = {"waiting": 0, "done": 1, "working": 2, "idle": 3}
-sess_ai = {}
+prio_map = {"waiting": 0, "working": 1, "done": 2, "idle": 3}
+win_ai = {}   # window_id -> best agent dict
+sess_ai = {}  # session_name -> best agent dict
 for a in agents:
     s = a.get("session", "")
-    if s == "chief-popup":
+    wid = a.get("window_id", "")
+    if not s or s == "chief-popup":
         continue
     st = a.get("status", "idle")
+    if wid and (wid not in win_ai or prio_map.get(st, 9) < prio_map.get(win_ai[wid]["status"], 9)):
+        win_ai[wid] = a
     if s not in sess_ai or prio_map.get(st, 9) < prio_map.get(sess_ai[s]["status"], 9):
         sess_ai[s] = a
 
-sess_rows = []
+# Parse all windows grouped by session (skip chief-popup)
+sess_windows = {}
+for wl in os.environ.get("TMUX_WIN_LINES", "").splitlines():
+    parts = wl.split("\t")
+    if len(parts) < 8:
+        continue
+    ws, wi, wn, wid, pid, wcmd, wpath, wattr = parts[:8]
+    if not ws or ws == "chief-popup":
+        continue
+    try:
+        wi_num = int(wi)
+    except ValueError:
+        wi_num = 999
+    sess_windows.setdefault(ws, []).append({
+        "session": ws,
+        "index": wi,
+        "index_num": wi_num,
+        "name": wn,
+        "window_id": wid,
+        "pane_id": pid,
+        "cmd": wcmd,
+        "path": wpath,
+        "attr_status": wattr,
+    })
+
+for ws in sess_windows:
+    sess_windows[ws].sort(key=lambda w: w["index_num"])
+
+sessions = []
 proj_rows = []
 
 for ln in sys.argv[1].splitlines():
@@ -295,47 +334,104 @@ for ln in sys.argv[1].splitlines():
     kind = cols[0]
     if kind == "sess":
         _, name, wins, attached, current, gs, path = cols
-        ai = sess_ai.get(name)
-        ai_st = ai["status"] if ai else None
-        ai_pane = (ai.get("pane_id") or "") if ai else ""
-        elapsed = (ai.get("elapsed_str") or "") if ai else ""
-        is_cur = (name == current)
-
-        if ai_st == "waiting":
-            rank, icon, st_col, st_txt = 0, f"{PINK}●{R}", PINK + B, f"wait {elapsed}"
-        elif ai_st == "working":
-            rank, icon, st_col, st_txt = 1, f"{SKY}◐{R}", SKY, f"work {elapsed}"
-        elif ai_st == "done":
-            rank, icon, st_col, st_txt = 2, f"{MAUVE}✦{R}", MAUVE, "ready"
-        elif is_cur:
-            rank, icon, st_col, st_txt = 3, f"{LAV}✦{R}", LAV, "active"
-        elif ai_st == "idle":
-            rank, icon, st_col, st_txt = 4, f"{MUTED}✦{R}", MUTED, "idle"
-        else:
-            rank, icon, st_col, st_txt = 5, f"{MUTED}·{R}", MUTED, "shell"
-
-        wlist = sess_wins.get(name, [])
-        win_summary = f"{wins}w: {', '.join(wlist)}" if wlist else f"{wins}w"
-        if gs:
-            meta = f"{win_summary}  ({gs})"
-        else:
-            meta = win_summary
-        meta_col = SUB if (is_cur or ai_st in ("waiting", "working", "done")) else MUTED
-
-        if name == "assistant" and rank > 0:
-            rank = 0.5
-        row = f"{icon} {pad(name, 14, LAV if is_cur else B)}  {pad(st_txt, 11, st_col)}  {pad(meta, 50, meta_col)}"
-        sess_rows.append((rank, name, f"sess\t{name}|{ai_pane}\t{row}"))
+        sessions.append({
+            "name": name,
+            "wins": wins,
+            "gs": gs,
+            "path": path,
+            "is_cur": (name == current),
+        })
     elif kind == "proj":
         _, target, pname, pdesc, gs = cols
-        icon = f"{LAV}＋{R}"
         meta = f"({gs})  {pdesc}" if gs else pdesc
-        row = f"{icon} {pad(pname, 14, LAV)}  {pad('launch', 11, MUTED)}  {pad(meta, 50, MUTED)}"
+        row = f"{MUTED}＋{R} {pad(pname, 17, MUTED)}  {pad('launch', 10, MUTED)}  {pad(meta, 46, MUTED)}"
         proj_rows.append(f"proj\t{target}\t{row}")
 
-sess_rows.sort(key=lambda x: (x[0], x[1]))
-for _, _, line in sess_rows:
+def make_win_row(w, urgent=False):
+    ws, wi, wn = w["session"], w["index"], w["name"]
+    ai = win_ai.get(w["window_id"])
+    st = ai["status"] if ai else (w["attr_status"] or None)
+    pane_id = (ai.get("pane_id") if ai else None) or w["pane_id"]
+    elapsed = (ai.get("elapsed_str") or "") if ai else ""
+    is_cur_w = (ws == cur_sess and wi == cur_win)
+    is_ai = bool(ai) or (w["cmd"].strip().lower() in AI_CMDS)
+
+    if st == "waiting":
+        icon, st_col, st_txt = f"{PINK}●{R}", PINK + B, f"wait {elapsed}"
+    elif st == "working":
+        icon, st_col, st_txt = f"{SKY}◐{R}", SKY, f"work {elapsed}"
+    elif st == "done":
+        icon, st_col, st_txt = f"{MAUVE}✦{R}", MAUVE, "ready"
+    elif is_cur_w:
+        icon, st_col, st_txt = f"{LAV}✦{R}", LAV, "active"
+    elif is_ai:
+        icon, st_col, st_txt = f"{MUTED}✦{R}", MUTED, "idle"
+    else:
+        icon, st_col, st_txt = f"{MUTED}·{R}", MUTED, w["cmd"] or "shell"
+
+    snip = (ai.get("snippet") or "") if ai else ""
+    detail = snip if snip else short_path(w["path"], home)
+    detail_col = SUB if (st in ("waiting", "working", "done") or is_cur_w) else MUTED
+
+    win_lbl = f"{wi}:{wn}"
+    if urgent:
+        row = (
+            f"{icon} {pad(f'{ws}:{win_lbl}', 19, PINK + B)}  "
+            f"{pad(st_txt, 10, st_col)}  {pad(detail, 44, SUB)}"
+        )
+    else:
+        name_col = LAV + B if is_cur_w else (TEXT if st in ("waiting", "working", "done") else SUB)
+        row = (
+            f"  {icon} {pad(win_lbl, 15, name_col)}  "
+            f"{pad(st_txt, 10, st_col)}  {pad(ws, 10, MUTED)}  {pad(detail, 34, detail_col)}"
+        )
+    return f"win\t{ws}:{wi}|{pane_id}\t{row}"
+
+# 1. Float any WAITING windows to the very top so they are never missed
+urgent_rows = []
+for s in sorted(sessions, key=lambda x: (FIXED_ORDER.get(x["name"], 99), x["name"])):
+    for w in sess_windows.get(s["name"], []):
+        ai = win_ai.get(w["window_id"])
+        st = ai["status"] if ai else w["attr_status"]
+        if st == "waiting":
+            urgent_rows.append(make_win_row(w, urgent=True))
+
+for line in urgent_rows:
     print(line)
+
+# 2. Fixed muscle-memory session tree: assistant -> livepilot -> janenut -> others
+sessions.sort(key=lambda x: (FIXED_ORDER.get(x["name"], 99), x["name"]))
+for s in sessions:
+    name = s["name"]
+    ai = sess_ai.get(name)
+    ai_pane = (ai.get("pane_id") or "") if ai else ""
+    ai_st = ai["status"] if ai else None
+
+    if ai_st == "waiting":
+        h_icon = f"{PINK}●{R}"
+    elif ai_st == "working":
+        h_icon = f"{SKY}✦{R}"
+    elif ai_st == "done":
+        h_icon = f"{MAUVE}✦{R}"
+    elif name == "assistant" or s["is_cur"]:
+        h_icon = f"{LAV}✦{R}"
+    else:
+        h_icon = f"{MAUVE}✦{R}"
+
+    tag_parts = [f"{s['wins']}w"]
+    if name == "assistant":
+        tag_parts.append("總控")
+    if s["gs"]:
+        tag_parts.append(s["gs"])
+    meta = " · ".join(tag_parts)
+    hdr_col = LAV + B if s["is_cur"] else (MAUVE + B if name == "assistant" else TEXT + B)
+    hdr_row = f"{h_icon} {pad(name, 17, hdr_col)}  {pad('', 10)}  {pad(meta, 46, MUTED)}"
+    print(f"sess\t{name}|{ai_pane}\t{hdr_row}")
+
+    for w in sess_windows.get(name, []):
+        print(make_win_row(w, urgent=False))
+
+# 3. Unlaunched projects quietly at the bottom in dim gray
 for line in proj_rows:
     print(line)
 PY
@@ -344,34 +440,73 @@ PY
 preview_target() {
   local kind="$1" target="$2"
   case "$kind" in
+    win)
+      local win_ref="${target%%|*}" pane_id="${target#*|}"
+      [[ "$pane_id" == "$target" ]] && pane_id=""
+      local cap_tgt="${pane_id:-=${win_ref}}"
+      local meta sname widx wname wcmd wpath gs
+      meta="$(tmux display-message -t "$cap_tgt" -p '#{session_name}	#{window_index}	#{window_name}	#{pane_current_command}	#{pane_current_path}' 2>/dev/null || true)"
+      IFS=$'\t' read -r sname widx wname wcmd wpath <<<"$meta"
+      if [[ -z "$sname" ]]; then
+        printf '\n  %s(window unavailable: %s)%s\n' "$C_DIM" "$win_ref" "$C_RESET"
+        return 0
+      fi
+      gs="$(git_summary "$wpath")"
+      printf '\n  %s%s✦ %s:%s %s%s  %s[%s]%s' "$C_BOLD" "$C_PURPLE" "$sname" "$widx" "$wname" "$C_RESET" "$C_DIM" "$wcmd" "$C_RESET"
+      [[ -n "$gs" ]] && printf '   %s(%s)%s' "$C_CYAN" "$gs" "$C_RESET"
+      printf '\n  %s%s%s\n' "$C_DIM" "${wpath/#"$HOME"/\~}" "$C_RESET"
+      printf '  %s────────────────────────────────────────────────────────%s\n' "$C_DIM" "$C_RESET"
+      tmux capture-pane -p -J -t "$cap_tgt" -S -80 2>/dev/null |
+        python3 -c 'import sys
+SEP = set("─━═-=_~·•╭╮╰╯┌┐└┘├┤┬┴┼│┃║ ")
+lines = []
+for raw in sys.stdin.read().splitlines():
+    ln = raw.rstrip()
+    s = ln.strip()
+    if not s or set(s) <= SEP:
+        continue
+    lines.append(ln)
+print("\n".join("  " + l for l in lines[-16:]) if lines else "  (empty)")' || true
+      ;;
     sess)
       local sname="${target%%|*}" pane_id="${target#*|}"
       [[ "$pane_id" == "$target" ]] && pane_id=""
       local cap_tgt="${pane_id:-=${sname}:}"
       local path gs
       path="$(tmux display-message -t "$cap_tgt" -p '#{pane_current_path}' 2>/dev/null || true)"
+      if [[ -z "$path" ]]; then
+        printf '\n  %s(session unavailable: %s)%s\n' "$C_DIM" "$sname" "$C_RESET"
+        return 0
+      fi
       gs="$(git_summary "$path")"
-      printf '\n  %s%s✦ Workspace: %s%s' "$C_BOLD" "$C_BLUE" "$sname" "$C_RESET"
-      [[ -n "$gs" ]] && printf '   %s⎇ %s%s' "$C_PURPLE" "$gs" "$C_RESET"
-      printf '\n  %sPath: %s%s\n' "$C_DIM" "${path/#"$HOME"/\~}" "$C_RESET"
-      printf '  %s────────────────────────────────────────────────%s\n' "$C_DIM" "$C_RESET"
+      printf '\n  %s%s✦ Workspace: %s%s' "$C_BOLD" "$C_PURPLE" "$sname" "$C_RESET"
+      [[ -n "$gs" ]] && printf '   %s(%s)%s' "$C_CYAN" "$gs" "$C_RESET"
+      printf '\n  %s%s%s\n' "$C_DIM" "${path/#"$HOME"/\~}" "$C_RESET"
+      printf '  %s────────────────────────────────────────────────────────%s\n' "$C_DIM" "$C_RESET"
       tmux list-windows -t "=$sname" \
-        -F '  #{?window_active,▸, } #{window_index}: #{window_name}  (#{window_panes}p)  [#{pane_current_command}]' 2>/dev/null || true
-      printf '\n  %sLive Output%s\n' "$C_DIM" "$C_RESET"
-      printf '  %s────────────────────────────────────────────────%s\n' "$C_DIM" "$C_RESET"
-      tmux capture-pane -ep -t "$cap_tgt" -S -25 2>/dev/null |
-        python3 -c 'import sys; lines=[l.rstrip() for l in sys.stdin.read().splitlines()]
-while lines and not lines[-1]: lines.pop()
-print("\n".join("  "+l for l in lines[-12:]))' || true
+        -F '  #{?window_active,▸, } #{window_index}:#{window_name}  [#{pane_current_command}]' 2>/dev/null || true
+      printf '\n  %sLatest Output%s\n' "$C_DIM" "$C_RESET"
+      printf '  %s────────────────────────────────────────────────────────%s\n' "$C_DIM" "$C_RESET"
+      tmux capture-pane -p -J -t "$cap_tgt" -S -60 2>/dev/null |
+        python3 -c 'import sys
+SEP = set("─━═-=_~·•╭╮╰╯┌┐└┘├┤┬┴┼│┃║ ")
+lines = []
+for raw in sys.stdin.read().splitlines():
+    ln = raw.rstrip()
+    s = ln.strip()
+    if not s or set(s) <= SEP:
+        continue
+    lines.append(ln)
+print("\n".join("  " + l for l in lines[-12:]) if lines else "  (empty)")' || true
       ;;
     proj)
       local pname="${target%%|*}" pdir="${target#*|}" gs
       gs="$(git_summary "$pdir")"
       printf '\n  %s%s＋ Project: %s%s' "$C_BOLD" "$C_PURPLE" "$pname" "$C_RESET"
-      [[ -n "$gs" ]] && printf '   %s⎇ %s%s' "$C_PURPLE" "$gs" "$C_RESET"
-      printf '\n  %sPath: %s%s\n' "$C_DIM" "${pdir/#"$HOME"/\~}" "$C_RESET"
-      printf '  %s────────────────────────────────────────────────%s\n' "$C_DIM" "$C_RESET"
-      printf '  Press Enter to launch "%s%s%s" (1 clean AI window)\n\n' "$C_GREEN" "$pname" "$C_RESET"
+      [[ -n "$gs" ]] && printf '   %s(%s)%s' "$C_CYAN" "$gs" "$C_RESET"
+      printf '\n  %s%s%s\n' "$C_DIM" "${pdir/#"$HOME"/\~}" "$C_RESET"
+      printf '  %s────────────────────────────────────────────────────────%s\n' "$C_DIM" "$C_RESET"
+      printf '  Enter 開啟 "%s%s%s" 工作區\n\n' "$C_PURPLE" "$pname" "$C_RESET"
       if git -C "$pdir" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
         printf '  %sRecent Commits:%s\n' "$C_DIM" "$C_RESET"
         git -C "$pdir" log -n 6 --oneline 2>/dev/null | sed 's/^/  /' || true
@@ -421,10 +556,21 @@ cmd_workspace() {
     sel_line="$(printf '%s\n' "$out" | sed -n '2p')"
     IFS=$'\t' read -r kind target _ <<<"$sel_line"
 
-    local sname="$target" pane_id=""
-    if [[ "$kind" == "sess" && "$target" == *"|"* ]]; then
-      sname="${target%%|*}"
+    local sname="$target" win_ref="" pane_id="" tgt_pane="" disp_lbl="$target"
+    if [[ "$kind" == "win" ]]; then
+      win_ref="${target%%|*}"
       pane_id="${target#*|}"
+      [[ "$pane_id" == "$target" ]] && pane_id=""
+      sname="${win_ref%%:*}"
+      tgt_pane="${pane_id:-=${win_ref}}"
+      disp_lbl="$win_ref"
+    elif [[ "$kind" == "sess" ]]; then
+      if [[ "$target" == *"|"* ]]; then
+        sname="${target%%|*}"
+        pane_id="${target#*|}"
+      fi
+      tgt_pane="${pane_id:-=${sname}:}"
+      disp_lbl="$sname"
     fi
 
     case "$key" in
@@ -433,60 +579,85 @@ cmd_workspace() {
         exit 0
         ;;
       ctrl-s)
-        [[ "$kind" == "sess" ]] || continue
-        local tgt_pane="${pane_id:-=${sname}:}"
+        [[ "$kind" == "sess" || "$kind" == "win" ]] || continue
         local msg=""
-        printf '\n  %s✦ Send prompt to [%s]%s (empty to cancel): ' "$C_CYAN" "$sname" "$C_RESET"
+        printf '\n  %s✦ 傳送指令至 [%s]%s (留空取消): ' "$C_PURPLE" "$disp_lbl" "$C_RESET"
         IFS= read -r msg || continue
         [[ -z "$msg" ]] && continue
         "$HOME/.config/debian/tmux-ai-engine.py" send "$tgt_pane" "$msg" >/dev/null 2>&1 || true
         ;;
       ctrl-y)
-        [[ "$kind" == "sess" ]] || continue
-        local tgt_pane="${pane_id:-=${sname}:}"
+        [[ "$kind" == "sess" || "$kind" == "win" ]] || continue
         "$HOME/.config/debian/tmux-ai-engine.py" approve "$tgt_pane" >/dev/null 2>&1 || true
         ;;
       ctrl-k)
-        [[ "$kind" == "sess" ]] || continue
-        local tgt_pane="${pane_id:-=${sname}:}"
+        [[ "$kind" == "sess" || "$kind" == "win" ]] || continue
         "$HOME/.config/debian/tmux-ai-engine.py" cancel "$tgt_pane" >/dev/null 2>&1 || true
         ;;
       ctrl-n)
         prompt_new_workspace "$mode" "$cmd_file" && [[ "$mode" == "--popup" ]] && exit 0 || true
         ;;
       ctrl-r)
-        [[ "$kind" == "sess" ]] || continue
+        [[ "$kind" == "sess" || "$kind" == "win" ]] || continue
         local new_name=""
-        printf '\n  Rename workspace %s%s%s to (empty to cancel): ' "$C_CYAN" "$sname" "$C_RESET"
+        if [[ "$kind" == "win" ]]; then
+          printf '\n  重新命名視窗 %s%s%s 為 (留空取消): ' "$C_PURPLE" "$win_ref" "$C_RESET"
+        else
+          printf '\n  重新命名工作區 %s%s%s 為 (留空取消): ' "$C_PURPLE" "$sname" "$C_RESET"
+        fi
         IFS= read -r new_name || continue
         new_name="${new_name#"${new_name%%[![:space:]]*}"}"
         new_name="${new_name%"${new_name##*[![:space:]]}"}"
         [[ -z "$new_name" ]] && continue
         if [[ "$new_name" =~ ^[[:alnum:]_-]+$ ]]; then
-          tmux rename-session -t "=$sname" "$new_name" 2>/dev/null || true
+          if [[ "$kind" == "win" ]]; then
+            tmux rename-window -t "=$win_ref" "$new_name" 2>/dev/null || true
+          else
+            tmux rename-session -t "=$sname" "$new_name" 2>/dev/null || true
+          fi
         else
-          printf '  %sInvalid name (letters, digits, _ or - only)%s\n' "$C_RED" "$C_RESET"
+          printf '  %s名稱僅限英數字、_ 或 -%s\n' "$C_RED" "$C_RESET"
           sleep 1
         fi
         ;;
       ctrl-x)
-        [[ "$kind" == "sess" ]] || continue
-        printf '\n  %sKill workspace "%s"? All processes inside will stop [y/N]: %s' "$C_RED" "$sname" "$C_RESET"
-        local ans=""
-        IFS= read -r ans || continue
-        if [[ "$ans" == "y" || "$ans" == "Y" ]]; then
-          local cur_s=""
-          [[ -n "${TMUX:-}" ]] && cur_s="$(tmux display-message -p '#S' 2>/dev/null || true)"
-          if [[ "$mode" == "--popup" && "$sname" == "$cur_s" ]]; then
-            local alt
-            alt="$(tmux list-sessions -F '#S' | grep -vxF "$sname" | grep -vxF "chief-popup" | head -n 1 || true)"
-            [[ -n "$alt" ]] && tmux switch-client -t "=$alt"
+        [[ "$kind" == "sess" || "$kind" == "win" ]] || continue
+        if [[ "$kind" == "win" ]]; then
+          if [[ "$win_ref" == "assistant:1" ]]; then
+            printf '\n  %s✦ 不可關閉總管主視窗 (assistant:1)%s\n' "$C_RED" "$C_RESET"
+            sleep 1
+            continue
           fi
-          tmux kill-session -t "=$sname" 2>/dev/null || true
+          printf '\n  %s關閉視窗 "%s"? [y/N]: %s' "$C_RED" "$win_ref" "$C_RESET"
+          local ans=""
+          IFS= read -r ans || continue
+          if [[ "$ans" == "y" || "$ans" == "Y" ]]; then
+            "$HOME/.config/debian/tmux-ai-engine.py" dismiss "$win_ref" >/dev/null 2>&1 || true
+          fi
+        else
+          printf '\n  %s關閉整個工作區 "%s"? 內部所有視窗都會停止 [y/N]: %s' "$C_RED" "$sname" "$C_RESET"
+          local ans=""
+          IFS= read -r ans || continue
+          if [[ "$ans" == "y" || "$ans" == "Y" ]]; then
+            local cur_s=""
+            [[ -n "${TMUX:-}" ]] && cur_s="$(tmux display-message -p '#S' 2>/dev/null || true)"
+            if [[ "$mode" == "--popup" && "$sname" == "$cur_s" ]]; then
+              local alt
+              alt="$(tmux list-sessions -F '#S' | grep -vxF "$sname" | grep -vxF "chief-popup" | head -n 1 || true)"
+              [[ -n "$alt" ]] && tmux switch-client -t "=$alt"
+            fi
+            tmux kill-session -t "=$sname" 2>/dev/null || true
+          fi
         fi
         ;;
       *)
         case "$kind" in
+          win)
+            attach_or_switch "$win_ref" "$mode" "$cmd_file"
+            [[ "$mode" == "--popup" && -n "$pane_id" ]] && tmux select-pane -t "$pane_id" 2>/dev/null || true
+            [[ -n "$pane_id" ]] && "$HOME/.config/debian/tmux-ai-engine.py" mark-read "$pane_id" 2>/dev/null || true
+            exit 0
+            ;;
           sess)
             attach_or_switch "$sname" "$mode" "$cmd_file"
             [[ "$mode" == "--popup" && -n "$pane_id" ]] && tmux select-pane -t "$pane_id" 2>/dev/null || true
