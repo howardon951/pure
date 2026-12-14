@@ -623,7 +623,7 @@ def pad(s, w):
 sync_lbl, zoom_lbl = sys.argv[1], sys.argv[2]
 rows = [
     ("assist",  CYAN,   "[AI]",     "✦ Chief of Staff (Toggle / Return)",      "F1 / Alt+i"),
-    ("memory",  PURPLE, "[AI]",     "✦ Chief Tasks & Memory Board",            "F5 / Alt+m"),
+    ("memory",  PURPLE, "[AI]",     "✦ Chief Tasks & Memory Board",            "F5 / Ctrl+b m"),
     ("proj_lp", BLUE,   "[PROJ]",   "→ livepilot (core)",                      "Session"),
     ("proj_jn", GREEN,  "[PROJ]",   "→ janenut (dev / marketing)",             "Session"),
     ("init_pj", YELLOW, "[PROJ]",   "Bootstrap Project Sessions",              "Init"),
