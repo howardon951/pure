@@ -124,9 +124,11 @@ bind '"\e[A": history-search-backward'
 bind '"\e[B": history-search-forward'
 
 # =============================================================================
-# tmux: update the terminal title
+# tmux: update the terminal title & reset leaked mouse tracking modes
 # =============================================================================
 __update_terminal_title() {
+    # Disable any stale mouse tracking modes left behind by crashed/interrupted TUIs
+    printf '\e[?1000l\e[?1002l\e[?1003l\e[?1006l'
     [[ -n "${TMUX:-}" ]] && printf '\e]2;%s\e\\' "${PWD/#"$HOME"/\~}"
 }
 
@@ -155,7 +157,7 @@ __tmux_session_picker() {
             exec tmux attach-session -t "=$target"
         elif [[ "$action" == "project" && -n "$target" && -n "$extra" ]]; then
             clear
-            exec tmux new-session -s "$target" -c "$extra" -n "main" \; new-window -d -c "$extra" -n "shell"
+            exec tmux new-session -s "$target" -c "$extra" -n "ai" "bash -lc 'command -v agy >/dev/null 2>&1 && agy --dangerously-skip-permissions; exec bash -l'"
         fi
         return
     fi
@@ -166,8 +168,17 @@ __tmux_session_picker() {
     [[ "$name" =~ ^[[:alnum:]_-]+$ ]] && exec tmux new-session -s "$name"
 }
 
-# Set DISABLE_AUTO_TMUX=1 before starting Bash to skip this menu.
+# =============================================================================
+# tmux Chief-of-Staff Command Center (auto-attach to `assistant` on SSH login)
+# Set DISABLE_AUTO_TMUX=1 to skip; set TMUX_LOGIN_MENU=1 for legacy picker.
+# =============================================================================
 if [[ -z "${TMUX:-}" && "${DISABLE_AUTO_TMUX:-0}" != 1 && -t 0 && -t 1 ]] &&
    command -v tmux >/dev/null 2>&1; then
-    __tmux_session_picker
+    if [[ "${TMUX_LOGIN_MENU:-0}" == 1 ]]; then
+        __tmux_session_picker
+    elif [[ -x "$HOME/.config/debian/tmux-hub" ]]; then
+        "$HOME/.config/debian/tmux-hub" --assistant-boot
+    else
+        __tmux_session_picker
+    fi
 fi

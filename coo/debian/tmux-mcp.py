@@ -1,0 +1,563 @@
+#!/usr/bin/env python3
+"""Minimal zero-dependency MCP stdio server for native tmux control in Antigravity CLI."""
+
+import json
+import os
+import subprocess
+import sys
+from typing import Any
+
+PROTECTED_CMDS = {"agy", "claude", "codex"}
+
+
+def run_tmux(args: list[str], timeout: float = 10.0) -> tuple[int, str, str]:
+    try:
+        proc = subprocess.run(
+            ["tmux", *args],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        return proc.returncode, proc.stdout, proc.stderr
+    except FileNotFoundError:
+        return 127, "", "tmux executable not found"
+    except subprocess.TimeoutExpired:
+        return 124, "", f"tmux command timed out: {' '.join(args)}"
+
+
+def current_pane_id() -> str:
+    return os.environ.get("TMUX_PANE", "").strip()
+
+
+def inspect_pane(target: str) -> tuple[dict[str, str] | None, str | None]:
+    rc, out, err = run_tmux(
+        [
+            "display-message",
+            "-p",
+            "-t",
+            target,
+            "#{session_name}\t#{window_index}\t#{window_name}\t#{pane_index}\t#{pane_id}\t#{pane_current_command}\t#{pane_current_path}",
+        ]
+    )
+    if rc != 0:
+        return None, (err.strip() or f"target not found: {target}")
+    parts = out.rstrip("\n").split("\t")
+    if len(parts) < 7:
+        return None, f"unexpected tmux output for target {target}: {out!r}"
+    return (
+        {
+            "session": parts[0],
+            "window_index": parts[1],
+            "window_name": parts[2],
+            "pane_index": parts[3],
+            "pane_id": parts[4],
+            "command": parts[5],
+            "cwd": parts[6],
+        },
+        None,
+    )
+
+
+def list_target_panes(target: str, kind: str) -> tuple[list[dict[str, str]] | None, str | None]:
+    if kind == "pane":
+        info, err = inspect_pane(target)
+        if err or info is None:
+            return None, err
+        return [info], None
+    rc, out, err = run_tmux(
+        [
+            "list-panes",
+            "-t",
+            target,
+            "-F",
+            "#{session_name}\t#{window_index}\t#{window_name}\t#{pane_index}\t#{pane_id}\t#{pane_current_command}\t#{pane_current_path}",
+        ]
+    )
+    if rc != 0:
+        return None, (err.strip() or f"window not found: {target}")
+    panes: list[dict[str, str]] = []
+    for line in out.splitlines():
+        parts = line.split("\t")
+        if len(parts) >= 7:
+            panes.append(
+                {
+                    "session": parts[0],
+                    "window_index": parts[1],
+                    "window_name": parts[2],
+                    "pane_index": parts[3],
+                    "pane_id": parts[4],
+                    "command": parts[5],
+                    "cwd": parts[6],
+                }
+            )
+    return panes, None
+
+
+def is_protected_pane(pane: dict[str, str]) -> bool:
+    cur = current_pane_id()
+    if cur and pane.get("pane_id") == cur:
+        return True
+    return pane.get("command", "") in PROTECTED_CMDS
+
+
+def tool_status(args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    session_filter = str(args.get("session") or "").strip()
+    tmux_args = [
+        "list-panes",
+        "-a",
+        "-F",
+        "#{session_name}\t#{session_attached}\t#{window_index}\t#{window_name}\t#{window_active}\t#{pane_index}\t#{pane_id}\t#{pane_active}\t#{pane_current_command}\t#{pane_current_path}",
+    ]
+    if session_filter:
+        tmux_args = [
+            "list-panes",
+            "-s",
+            "-t",
+            session_filter,
+            "-F",
+            "#{session_name}\t#{session_attached}\t#{window_index}\t#{window_name}\t#{window_active}\t#{pane_index}\t#{pane_id}\t#{pane_active}\t#{pane_current_command}\t#{pane_current_path}",
+        ]
+    rc, out, err = run_tmux(tmux_args)
+    if rc != 0:
+        return {"error": err.strip() or "failed to list tmux panes"}, True
+
+    panes = []
+    for line in out.splitlines():
+        parts = line.split("\t")
+        if len(parts) < 10:
+            continue
+        panes.append(
+            {
+                "session": parts[0],
+                "attached": parts[1] != "0",
+                "window_index": int(parts[2]),
+                "window_name": parts[3],
+                "window_active": parts[4] == "1",
+                "pane_index": int(parts[5]),
+                "pane_id": parts[6],
+                "pane_active": parts[7] == "1",
+                "command": parts[8],
+                "cwd": parts[9],
+                "target": f"{parts[0]}:{parts[2]}.{parts[5]}",
+            }
+        )
+    return {"current_pane": current_pane_id() or None, "panes": panes}, False
+
+
+def tool_capture(args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    target = str(args.get("target") or "").strip()
+    if not target:
+        return {"error": "target is required"}, True
+    lines = int(args.get("lines") or 100)
+    lines = max(1, min(lines, 2000))
+
+    info, err = inspect_pane(target)
+    if err or info is None:
+        return {"error": err}, True
+
+    rc, out, cap_err = run_tmux(["capture-pane", "-p", "-J", "-t", target, "-S", f"-{lines}"])
+    if rc != 0:
+        return {"error": cap_err.strip() or f"failed to capture {target}"}, True
+    return {"pane": info, "lines": lines, "content": out}, False
+
+
+def tool_send(args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    target = str(args.get("target") or "").strip()
+    keys = args.get("keys")
+    if not target:
+        return {"error": "target is required"}, True
+    if keys is None:
+        return {"error": "keys is required"}, True
+    keys_str = str(keys)
+    literal = bool(args.get("literal", True))
+    enter = bool(args.get("enter", literal))
+    allow_agent = bool(args.get("allow_agent_pane", False))
+
+    info, err = inspect_pane(target)
+    if err or info is None:
+        return {"error": err}, True
+
+    if is_protected_pane(info) and not allow_agent:
+        return (
+            {
+                "error": (
+                    f"blocked: target pane {info['pane_id']} ({info['session']}:{info['window_index']}.{info['pane_index']}) "
+                    f"is running protected agent '{info['command']}'. Pass allow_agent_pane=true only if explicitly intended."
+                )
+            },
+            True,
+        )
+
+    if keys_str:
+        send_args = ["send-keys", "-t", info["pane_id"]]
+        if literal:
+            send_args.append("-l")
+        send_args.append(keys_str)
+        rc, _, send_err = run_tmux(send_args)
+        if rc != 0:
+            return {"error": send_err.strip() or "send-keys failed"}, True
+
+    if enter:
+        rc, _, enter_err = run_tmux(["send-keys", "-t", info["pane_id"], "Enter"])
+        if rc != 0:
+            return {"error": enter_err.strip() or "failed to send Enter"}, True
+
+    return {"sent": True, "pane": info, "literal": literal, "enter": enter}, False
+
+
+def tool_new_window(args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    session = str(args.get("session") or "").strip()
+    name = str(args.get("name") or "").strip()
+    cwd = str(args.get("cwd") or "").strip()
+    command = str(args.get("command") or "").strip()
+    focus = bool(args.get("focus", False))
+    keep_open = bool(args.get("keep_open", True))
+
+    tmux_args = ["new-window", "-P", "-F", "#{session_name}\t#{window_index}\t#{window_name}\t#{pane_id}"]
+    if not focus:
+        tmux_args.append("-d")
+    if session:
+        tmux_args.extend(["-t", f"{session}:"])
+    if name:
+        tmux_args.extend(["-n", name])
+    if cwd:
+        tmux_args.extend(["-c", cwd])
+    if command:
+        if keep_open:
+            tmux_args.extend(["bash", "-lc", f"{command}; exec bash -l"])
+        else:
+            tmux_args.extend(["bash", "-lc", command])
+
+    rc, out, err = run_tmux(tmux_args)
+    if rc != 0:
+        return {"error": err.strip() or "failed to create window"}, True
+    parts = out.strip().split("\t")
+    return (
+        {
+            "session": parts[0] if len(parts) > 0 else session,
+            "window_index": int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else None,
+            "window_name": parts[2] if len(parts) > 2 else name,
+            "pane_id": parts[3] if len(parts) > 3 else None,
+        },
+        False,
+    )
+
+
+def tool_split_pane(args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    target = str(args.get("target") or "").strip()
+    direction = str(args.get("direction") or "horizontal").strip().lower()
+    cwd = str(args.get("cwd") or "").strip()
+    command = str(args.get("command") or "").strip()
+    focus = bool(args.get("focus", False))
+    keep_open = bool(args.get("keep_open", True))
+
+    if direction not in ("horizontal", "vertical"):
+        return {"error": "direction must be 'horizontal' or 'vertical'"}, True
+
+    tmux_args = [
+        "split-window",
+        "-h" if direction == "horizontal" else "-v",
+        "-P",
+        "-F",
+        "#{session_name}\t#{window_index}\t#{pane_index}\t#{pane_id}",
+    ]
+    if not focus:
+        tmux_args.append("-d")
+    if target:
+        tmux_args.extend(["-t", target])
+    if cwd:
+        tmux_args.extend(["-c", cwd])
+    if command:
+        if keep_open:
+            tmux_args.extend(["bash", "-lc", f"{command}; exec bash -l"])
+        else:
+            tmux_args.extend(["bash", "-lc", command])
+
+    rc, out, err = run_tmux(tmux_args)
+    if rc != 0:
+        return {"error": err.strip() or "failed to split pane"}, True
+    parts = out.strip().split("\t")
+    return (
+        {
+            "session": parts[0] if len(parts) > 0 else None,
+            "window_index": int(parts[1]) if len(parts) > 1 and parts[1].isdigit() else None,
+            "pane_index": int(parts[2]) if len(parts) > 2 and parts[2].isdigit() else None,
+            "pane_id": parts[3] if len(parts) > 3 else None,
+        },
+        False,
+    )
+
+
+def tool_switch(args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    target = str(args.get("target") or "").strip()
+    if not target:
+        return {"error": "target is required"}, True
+
+    rc, _, err = run_tmux(["switch-client", "-t", target])
+    if rc != 0:
+        # Fallback: select-window / select-pane if no active client
+        rc2, _, err2 = run_tmux(["select-window", "-t", target])
+        if rc2 != 0:
+            return {"error": err.strip() or err2.strip() or f"failed to switch to {target}"}, True
+    return {"switched": True, "target": target}, False
+
+
+def tool_kill(args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    target = str(args.get("target") or "").strip()
+    kind = str(args.get("kind") or "pane").strip().lower()
+    force = bool(args.get("force", False))
+    if not target:
+        return {"error": "target is required"}, True
+    if kind not in ("pane", "window"):
+        return {"error": "kind must be 'pane' or 'window'"}, True
+
+    panes, err = list_target_panes(target, kind)
+    if err or panes is None:
+        return {"error": err}, True
+
+    protected = [p for p in panes if is_protected_pane(p)]
+    if protected and not force:
+        desc = ", ".join(f"{p['pane_id']}({p['command']})" for p in protected)
+        return (
+            {
+                "error": (
+                    f"blocked: target contains protected agent pane(s): {desc}. "
+                    "Pass force=true only if the user explicitly asked to kill it."
+                )
+            },
+            True,
+        )
+
+    cmd = "kill-pane" if kind == "pane" else "kill-window"
+    rc, _, kill_err = run_tmux([cmd, "-t", target])
+    if rc != 0:
+        return {"error": kill_err.strip() or f"{cmd} failed"}, True
+    return {"killed": True, "kind": kind, "target": target}, False
+
+
+TOOLS = [
+    {
+        "name": "tmux_status",
+        "description": "List tmux sessions, windows, and panes with current commands, working directories, and active flags.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "session": {
+                    "type": "string",
+                    "description": "Optional session name to filter by (omit to list all sessions).",
+                }
+            },
+        },
+    },
+    {
+        "name": "tmux_capture",
+        "description": "Capture recent terminal output from a tmux pane (e.g. 'hermes:2.1', 'hermes:shell', or '%29').",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {
+                    "type": "string",
+                    "description": "tmux target pane or window (e.g. 'hermes:shell', 'hermes:2.1', '%29').",
+                },
+                "lines": {
+                    "type": "integer",
+                    "description": "Number of scrollback lines to capture (default 100, max 2000).",
+                },
+            },
+            "required": ["target"],
+        },
+    },
+    {
+        "name": "tmux_send",
+        "description": "Send a command or keystrokes to a tmux pane. Blocks sending to active agent panes (agy/claude/codex) by default.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {"type": "string", "description": "Target pane (e.g. 'hermes:shell' or '%29')."},
+                "keys": {"type": "string", "description": "Text or tmux key name (e.g. 'git status' or 'C-c')."},
+                "literal": {
+                    "type": "boolean",
+                    "description": "Send keys literally (default true). Set false for special keys like 'C-c'.",
+                },
+                "enter": {
+                    "type": "boolean",
+                    "description": "Press Enter after sending keys (default true when literal=true, false otherwise).",
+                },
+                "allow_agent_pane": {
+                    "type": "boolean",
+                    "description": "Override safety guard for agent panes (default false).",
+                },
+            },
+            "required": ["target", "keys"],
+        },
+    },
+    {
+        "name": "tmux_new_window",
+        "description": "Create a new tmux window in a session, optionally running a command.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "session": {"type": "string", "description": "Target session name (optional if inside tmux)."},
+                "name": {"type": "string", "description": "Window name."},
+                "cwd": {"type": "string", "description": "Starting directory."},
+                "command": {"type": "string", "description": "Optional command to run inside the new window."},
+                "focus": {"type": "boolean", "description": "Switch focus to the new window (default false)."},
+                "keep_open": {"type": "boolean", "description": "Keep bash open after command finishes (default true)."},
+            },
+        },
+    },
+    {
+        "name": "tmux_split_pane",
+        "description": "Split a tmux pane horizontally (side-by-side) or vertically (top/bottom).",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {"type": "string", "description": "Target pane to split (optional)."},
+                "direction": {
+                    "type": "string",
+                    "enum": ["horizontal", "vertical"],
+                    "description": "Split direction: horizontal (side-by-side) or vertical (top/bottom).",
+                },
+                "cwd": {"type": "string", "description": "Starting directory."},
+                "command": {"type": "string", "description": "Optional command to run in the new pane."},
+                "focus": {"type": "boolean", "description": "Focus the new pane (default false)."},
+                "keep_open": {"type": "boolean", "description": "Keep bash open after command finishes (default true)."},
+            },
+        },
+    },
+    {
+        "name": "tmux_switch",
+        "description": "Switch the active tmux client to a target session, window, or pane.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {"type": "string", "description": "Target session/window/pane (e.g. 'janenut' or 'hermes:2')."}
+            },
+            "required": ["target"],
+        },
+    },
+    {
+        "name": "tmux_kill",
+        "description": "Kill a tmux pane or window. Blocks killing panes running agy/claude/codex unless force=true.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "target": {"type": "string", "description": "Target pane or window."},
+                "kind": {"type": "string", "enum": ["pane", "window"], "description": "Kill pane or window (default pane)."},
+                "force": {"type": "boolean", "description": "Override safety guard for agent panes (default false)."},
+            },
+            "required": ["target"],
+        },
+    },
+]
+
+DISPATCH = {
+    "tmux_status": tool_status,
+    "tmux_capture": tool_capture,
+    "tmux_send": tool_send,
+    "tmux_new_window": tool_new_window,
+    "tmux_split_pane": tool_split_pane,
+    "tmux_switch": tool_switch,
+    "tmux_kill": tool_kill,
+}
+
+
+def write_msg(msg: dict[str, Any]) -> None:
+    sys.stdout.write(json.dumps(msg, ensure_ascii=False) + "\n")
+    sys.stdout.flush()
+
+
+def handle_request(req: dict[str, Any]) -> None:
+    method = req.get("method")
+    req_id = req.get("id")
+    params = req.get("params") or {}
+
+    if method == "initialize":
+        proto = params.get("protocolVersion") or "2024-11-05"
+        write_msg(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "protocolVersion": proto,
+                    "capabilities": {"tools": {}},
+                    "serverInfo": {"name": "tmux", "version": "1.0.0"},
+                },
+            }
+        )
+        return
+
+    if method == "notifications/initialized":
+        return
+
+    if method == "ping":
+        if req_id is not None:
+            write_msg({"jsonrpc": "2.0", "id": req_id, "result": {}})
+        return
+
+    if method == "tools/list":
+        write_msg({"jsonrpc": "2.0", "id": req_id, "result": {"tools": TOOLS}})
+        return
+
+    if method == "tools/call":
+        name = params.get("name")
+        arguments = params.get("arguments") or {}
+        fn = DISPATCH.get(name)
+        if fn is None:
+            write_msg(
+                {
+                    "jsonrpc": "2.0",
+                    "id": req_id,
+                    "result": {
+                        "content": [{"type": "text", "text": json.dumps({"error": f"unknown tool: {name}"})}],
+                        "isError": True,
+                    },
+                }
+            )
+            return
+        payload, is_error = fn(arguments)
+        write_msg(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "result": {
+                    "content": [{"type": "text", "text": json.dumps(payload, ensure_ascii=False)}],
+                    "isError": is_error,
+                },
+            }
+        )
+        return
+
+    if req_id is not None:
+        write_msg(
+            {
+                "jsonrpc": "2.0",
+                "id": req_id,
+                "error": {"code": -32601, "message": f"Method not found: {method}"},
+            }
+        )
+
+
+def main() -> None:
+    for raw in sys.stdin:
+        line = raw.strip()
+        if not line:
+            continue
+        try:
+            req = json.loads(line)
+        except json.JSONDecodeError as exc:
+            write_msg(
+                {
+                    "jsonrpc": "2.0",
+                    "id": None,
+                    "error": {"code": -32700, "message": f"Parse error: {exc}"},
+                }
+            )
+            continue
+        if isinstance(req, dict):
+            handle_request(req)
+
+
+if __name__ == "__main__":
+    main()

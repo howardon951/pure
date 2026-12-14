@@ -1,0 +1,617 @@
+#!/usr/bin/env python3
+"""
+Lightweight, zero-daemon AI agent engine for tmux (agy / claude / codex).
+Features:
+  - Accurate state detection: waiting / done (unread) / working / idle
+  - Per-state elapsed timer (e.g., 42s, 3m12s)
+  - One-shot non-intrusive toast alerts when background AI finishes or waits
+  - Syncs @ai_status window option so window tabs show live state icons
+  - Remote actions without switching panes: send / approve / cancel / jump
+"""
+
+import json
+import os
+import re
+import shlex
+import subprocess
+import sys
+import time
+import traceback
+
+AI_CMDS = {"agy", "claude", "codex", "gemini", "opencode", "aider"}
+STATE_FILE = f"/tmp/tmux-ai-state-{os.getuid()}.json"
+LOG_DIR = os.path.join(os.path.expanduser("~"), ".local", "state", "tmux-ai")
+ERROR_LOG = os.path.join(LOG_DIR, "errors.log")
+MAX_LOG_BYTES = 1024 * 1024  # 1 MiB auto-rotation
+
+
+def log_error(source, message, detail=""):
+    """Append a structured error entry to ~/.local/state/tmux-ai/errors.log."""
+    try:
+        os.makedirs(LOG_DIR, mode=0o700, exist_ok=True)
+        if os.path.exists(ERROR_LOG) and os.path.getsize(ERROR_LOG) >= MAX_LOG_BYTES:
+            rot = ERROR_LOG + ".1"
+            try:
+                os.replace(ERROR_LOG, rot)
+            except OSError:
+                pass
+        ts = time.strftime("%Y-%m-%d %H:%M:%S")
+        entry = f"[{ts}] [{source}] {message.strip()}\n"
+        if detail:
+            for ln in detail.rstrip().splitlines():
+                entry += f"    {ln}\n"
+        with open(ERROR_LOG, "a", encoding="utf-8") as f:
+            f.write(entry)
+    except Exception:
+        pass
+
+
+def _excepthook(exc_type, exc_value, exc_tb):
+    tb = "".join(traceback.format_exception(exc_type, exc_value, exc_tb))
+    log_error("tmux-ai-engine", f"Unhandled {exc_type.__name__}: {exc_value}", tb)
+    sys.__excepthook__(exc_type, exc_value, exc_tb)
+
+
+sys.excepthook = _excepthook
+
+SPINNER_RE = re.compile(r"[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣷⣯⣟⡿⢿⣻⣽⣾]")
+WORKING_RE = re.compile(
+    r"(esc to cancel|ctrl\+c to interrupt|Running command\.\.\.|"
+    r"Thinking\.\.\.|Working\.\.\.|Generating\.\.\.|Searching\.\.\.|"
+    r"Reading\.\.\.|Editing\.\.\.|Planning\.\.\.)",
+    re.IGNORECASE,
+)
+WAITING_RE = re.compile(
+    r"(Allow once|Allow always|Do you want to proceed|Approve this|"
+    r"Enter to select|↑/↓ to navigate|Select an option|Choose an option|"
+    r"Press Enter to confirm|\[Y/n\]|\[y/N\]|\(y/n\))",
+    re.IGNORECASE,
+)
+AI_CHROME_RE = re.compile(
+    r"(\? for shortcuts|esc to cancel|Gemini \d|Claude Code|OpenAI Codex|Press Shift\+Tab to switch agent)",
+    re.IGNORECASE,
+)
+
+
+AI_ICONS = {
+    "agy": "✦",
+    "gemini": "✦",
+    "claude": "✻",
+    "codex": "◎",
+    "opencode": "◈",
+    "aider": "◈",
+}
+
+
+def ai_icon_for(cmd):
+    return AI_ICONS.get((cmd or "").strip().lower(), "✦")
+
+
+def run_tmux(*args, log_fail=False):
+    try:
+        r = subprocess.run(
+            ["tmux", *args],
+            capture_output=True,
+            text=True,
+            timeout=1.5,
+        )
+        if log_fail and r.returncode != 0:
+            err = (r.stderr or "").strip()
+            if err and "no server running" not in err.lower():
+                log_error("tmux-cmd", f"tmux {' '.join(args)} (rc={r.returncode})", err)
+        return r.returncode, r.stdout
+    except Exception as e:
+        log_error("tmux-cmd", f"tmux {' '.join(args)} exception: {e}")
+        return 1, ""
+
+
+def load_state():
+    try:
+        with open(STATE_FILE, "r", encoding="utf-8") as f:
+            data = json.load(f)
+            if isinstance(data, dict):
+                return data
+    except Exception:
+        pass
+    return {"panes": {}, "windows": {}}
+
+
+def save_state(state):
+    tmp = f"{STATE_FILE}.{os.getpid()}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            json.dump(state, f, ensure_ascii=False)
+        os.replace(tmp, STATE_FILE)
+    except Exception:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
+
+
+def fmt_elapsed(seconds):
+    s = max(0, int(seconds))
+    if s < 60:
+        return f"{s}s"
+    m, s = divmod(s, 60)
+    if m < 60:
+        return f"{m}m{s:02d}s"
+    h, m = divmod(m, 60)
+    return f"{h}h{m:02d}m"
+
+
+def get_active_pane_ids():
+    rc, out = run_tmux("list-clients", "-F", "#{pane_id}")
+    if rc != 0:
+        return set()
+    return {ln.strip() for ln in out.splitlines() if ln.strip()}
+
+
+def get_current_client_pane():
+    rc, out = run_tmux("display-message", "-p", "#{pane_id}")
+    return out.strip() if rc == 0 else ""
+
+
+def is_ai_pane_fast(cmd, title, prev_known):
+    c = (cmd or "").strip().lower()
+    if c in AI_CMDS:
+        return True
+    t = (title or "").strip().lower()
+    for name in ("agy", "antigravity", "claude", "codex"):
+        if name in t:
+            return True
+    return prev_known
+
+
+def classify_pane_output(text):
+    lines = [ln.rstrip() for ln in text.splitlines() if ln.strip()]
+    tail = "\n".join(lines[-8:])
+    last_few = "\n".join(lines[-4:])
+
+    if WORKING_RE.search(last_few) or SPINNER_RE.search(tail):
+        return "working"
+    if WAITING_RE.search(tail):
+        return "waiting"
+    return "idle"
+
+
+def extract_snippet(text):
+    lines = [ln.strip() for ln in text.splitlines() if ln.strip()]
+    cleaned = []
+    for ln in lines:
+        if set(ln) <= {"─", "━", "═", "-", "=", " "}:
+            continue
+        if ln in (">", "❯", "$") or ln.startswith("? for shortcuts") or ln.startswith("esc to cancel"):
+            continue
+        if "Gemini " in ln and "·" in ln and len(ln) < 60:
+            continue
+        cleaned.append(ln)
+    if not cleaned:
+        return ""
+    s = cleaned[-1]
+    return s[:64] + ("…" if len(s) > 64 else "")
+
+
+def scan_all(notify=False):
+    fmt = (
+        "#{pane_id}\t#{window_id}\t#{session_name}\t#{window_index}\t#{window_name}\t"
+        "#{pane_index}\t#{pane_current_command}\t#{pane_current_path}\t"
+        "#{pane_title}\t#{session_attached}\t#{window_active}\t#{pane_active}"
+    )
+    rc, out = run_tmux("list-panes", "-a", "-F", fmt)
+    if rc != 0:
+        return []
+
+    prev_state = load_state()
+    prev_panes = prev_state.get("panes", {})
+    prev_windows = prev_state.get("windows", {})
+    active_panes = get_active_pane_ids()
+    now = time.time()
+
+    new_panes = {}
+    win_best = {}  # window_id -> best status
+    prio = {"waiting": 0, "done": 1, "working": 2, "idle": 3}
+    results = []
+    alerts = []
+
+    all_window_ids = set()
+
+    for ln in out.splitlines():
+        parts = ln.split("\t")
+        if len(parts) < 12:
+            continue
+        (
+            pane_id,
+            win_id,
+            sess,
+            win_idx,
+            win_name,
+            pane_idx,
+            cmd,
+            path,
+            title,
+            sess_att,
+            win_act,
+            pane_act,
+        ) = parts[:12]
+
+        all_window_ids.add(win_id)
+        prev = prev_panes.get(pane_id, {})
+        if not is_ai_pane_fast(cmd, title, bool(prev)):
+            continue
+
+        rc_cap, cap = run_tmux("capture-pane", "-p", "-t", pane_id, "-S", "-18")
+        if rc_cap != 0:
+            continue
+
+        # If matched only via prev_known (e.g. AI exited back to bash), verify AI chrome still exists
+        if (cmd or "").strip().lower() not in AI_CMDS and not AI_CHROME_RE.search(cap):
+            continue
+
+        raw_status = classify_pane_output(cap)
+        snippet = extract_snippet(cap)
+
+        prev_status = prev.get("status", "idle")
+        unread_done = bool(prev.get("unread_done", False))
+        notified = bool(prev.get("notified", False))
+        since = float(prev.get("since", now))
+
+        if raw_status == "working":
+            unread_done = False
+            notified = False
+            final_status = "working"
+            if prev_status != "working":
+                since = now
+        elif raw_status == "waiting":
+            unread_done = False
+            final_status = "waiting"
+            if prev_status != "waiting":
+                since = now
+                notified = False
+            if notify and pane_id not in active_panes and not notified:
+                alerts.append(f"▲ [{sess}] AI needs input (F4 to jump)")
+                notified = True
+        else:
+            if pane_id in active_panes:
+                unread_done = False
+                notified = False
+                final_status = "idle"
+                if prev_status != "idle":
+                    since = now
+            elif prev_status == "working":
+                unread_done = True
+                final_status = "done"
+                since = now
+                if notify and not notified:
+                    alerts.append(f"✓ [{sess}] AI finished (F4 to jump)")
+                    notified = True
+            else:
+                final_status = "done" if unread_done else "idle"
+                if prev_status != final_status:
+                    since = now
+
+        elapsed = now - since
+        new_panes[pane_id] = {
+            "status": final_status,
+            "raw": raw_status,
+            "unread_done": unread_done,
+            "notified": notified,
+            "since": since,
+            "updated": now,
+        }
+
+        if win_id not in win_best or prio[final_status] < prio[win_best[win_id]]:
+            win_best[win_id] = final_status
+
+        resolved_cmd = cmd if (cmd or "").strip().lower() in AI_CMDS else "agy"
+        results.append(
+            {
+                "pane_id": pane_id,
+                "window_id": win_id,
+                "session": sess,
+                "window_index": win_idx,
+                "window_name": win_name,
+                "pane_index": pane_idx,
+                "target": f"{sess}:{win_idx}.{pane_idx}",
+                "cmd": resolved_cmd,
+                "icon": ai_icon_for(resolved_cmd),
+                "path": path,
+                "status": final_status,
+                "active": pane_id in active_panes,
+                "elapsed": int(elapsed),
+                "elapsed_str": fmt_elapsed(elapsed),
+                "snippet": snippet,
+            }
+        )
+
+    # Sync @ai_status window option only when changed (keeps status bar zero-overhead)
+    new_windows = {}
+    for wid in all_window_ids:
+        st = win_best.get(wid, "")
+        new_windows[wid] = st
+        if prev_windows.get(wid, "") != st:
+            if st:
+                run_tmux("set-window-option", "-q", "-t", wid, "@ai_status", st)
+            else:
+                run_tmux("set-window-option", "-qu", "-t", wid, "@ai_status")
+
+    save_state({"panes": new_panes, "windows": new_windows, "updated": now})
+
+    if notify and alerts and active_panes:
+        run_tmux("display-message", "-d", "3500", "  │  ".join(alerts[:2]))
+
+    return results
+
+
+def cmd_status():
+    agents = scan_all(notify=True)
+    if not agents:
+        return
+
+    waiting = sum(1 for a in agents if a["status"] == "waiting")
+    done = sum(1 for a in agents if a["status"] == "done")
+    working = sum(1 for a in agents if a["status"] == "working")
+    idle = sum(1 for a in agents if a["status"] == "idle")
+
+    parts = []
+    if waiting:
+        parts.append(f"#[bg=#f38ba8,fg=#11111b,bold] ▲ {waiting} WAIT ")
+    if done:
+        parts.append(f"#[bg=#a6e3a1,fg=#11111b,bold] ✓ {done} DONE ")
+    if working:
+        parts.append(f"#[bg=#fab387,fg=#11111b,bold] ◐ {working} RUN ")
+
+    if parts:
+        sys.stdout.write("#[range=user|ai_jump]" + "".join(parts) + "#[norange bg=#181825] ")
+    else:
+        sys.stdout.write(f"#[range=user|ai_hub fg=#cba6f7 bg=#313244] ✦ {idle} AI #[norange bg=#181825] ")
+
+
+def cmd_jump():
+    agents = scan_all(notify=False)
+    if not agents:
+        run_tmux("display-message", "No active AI sessions")
+        return
+
+    cur_pane = get_current_client_pane()
+    priority = {"waiting": 0, "done": 1, "working": 2, "idle": 3}
+
+    need = [a for a in agents if a["status"] in ("waiting", "done") and a["pane_id"] != cur_pane]
+    if need:
+        need.sort(key=lambda a: (priority[a["status"]], -a["elapsed"], a["session"]))
+        pick = need[0]
+    else:
+        others = [a for a in agents if a["status"] == "working" and a["pane_id"] != cur_pane]
+        if not others:
+            others = [a for a in agents if a["pane_id"] != cur_pane]
+        if not others:
+            run_tmux("display-message", "✓ All AI agents checked")
+            return
+        others.sort(key=lambda a: (priority[a["status"]], a["session"], a["window_index"]))
+        pick = others[0]
+
+    cmd_mark_read(pick["pane_id"])
+
+    labels = {
+        "waiting": "▲ WAIT",
+        "done": "✓ DONE",
+        "working": f"◐ RUN {pick['elapsed_str']}",
+        "idle": f"{pick['icon']} READY",
+    }
+    run_tmux("switch-client", "-t", f"={pick['session']}")
+    run_tmux("select-window", "-t", f"={pick['session']}:{pick['window_index']}")
+    run_tmux("select-pane", "-t", pick["pane_id"])
+    run_tmux("display-message", f"→ {pick['session']}  [{labels.get(pick['status'], '')}]")
+
+
+def cmd_mark_read(pane_id):
+    st = load_state()
+    if pane_id in st.get("panes", {}):
+        st["panes"][pane_id]["unread_done"] = False
+        if st["panes"][pane_id].get("status") == "done":
+            st["panes"][pane_id]["status"] = "idle"
+        save_state(st)
+
+
+def cmd_send(pane_id, text):
+    if not pane_id or not text:
+        return
+    rc1, _ = run_tmux("send-keys", "-t", pane_id, "-l", text, log_fail=True)
+    rc2, _ = run_tmux("send-keys", "-t", pane_id, "Enter", log_fail=True)
+    if rc1 == 0 and rc2 == 0:
+        run_tmux("display-message", f"→ Sent prompt to {pane_id}")
+
+
+def cmd_approve(pane_id):
+    if not pane_id:
+        return
+    rc, _ = run_tmux("send-keys", "-t", pane_id, "Enter", log_fail=True)
+    cmd_mark_read(pane_id)
+    if rc == 0:
+        run_tmux("display-message", f"✓ Approved {pane_id}")
+
+
+def cmd_cancel(pane_id):
+    if not pane_id:
+        return
+    rc, _ = run_tmux("send-keys", "-t", pane_id, "Escape", log_fail=True)
+    if rc == 0:
+        run_tmux("display-message", f"■ Sent Esc to {pane_id}")
+
+
+def cmd_errors(limit=40):
+    if not os.path.exists(ERROR_LOG) or os.path.getsize(ERROR_LOG) == 0:
+        print("✓ No errors recorded in", ERROR_LOG)
+        return
+    with open(ERROR_LOG, "r", encoding="utf-8", errors="replace") as f:
+        lines = f.readlines()
+    print(f"=== {ERROR_LOG} (last {min(len(lines), limit)} lines / {len(lines)} total) ===")
+    sys.stdout.writelines(lines[-limit:])
+
+
+def cmd_clear_errors():
+    try:
+        os.makedirs(LOG_DIR, mode=0o700, exist_ok=True)
+        with open(ERROR_LOG, "w", encoding="utf-8") as f:
+            f.write("")
+        run_tmux("display-message", "✓ Error log cleared")
+    except Exception as e:
+        log_error("tmux-ai-engine", f"Failed to clear error log: {e}")
+
+
+def cmd_dispatch(name, directory, cli, prompt):
+    """Spawn a scoped worker tab inside the `assistant` session."""
+    clean = re.sub(r"[^a-zA-Z0-9_-]", "-", (name or "").strip()).strip("-")
+    if not clean:
+        print("Error: worker name must contain alphanumeric characters", file=sys.stderr)
+        sys.exit(1)
+    win_name = clean if clean.startswith("w-") else f"w-{clean}"
+    win_name = win_name[:22]
+
+    target_dir = os.path.abspath(os.path.expanduser(directory or "~"))
+    if not os.path.isdir(target_dir):
+        print(f"Error: directory does not exist: {target_dir}", file=sys.stderr)
+        sys.exit(1)
+
+    cli_l = (cli or "").strip().lower()
+    allowed_clis = ("agy", "claude", "codex", "gemini", "shell")
+    if cli_l not in allowed_clis:
+        print(f"Error: unsupported CLI '{cli}'. Allowed: {', '.join(allowed_clis)}", file=sys.stderr)
+        sys.exit(1)
+
+    rc_has, _ = run_tmux("has-session", "-t", "=assistant")
+    if rc_has != 0:
+        print("Error: tmux session 'assistant' is not running", file=sys.stderr)
+        sys.exit(1)
+
+    prompt_s = (prompt or "").strip()
+    if cli_l == "agy":
+        inner = (
+            f"command -v agy >/dev/null 2>&1 && agy --dangerously-skip-permissions -i {shlex.quote(prompt_s)}; exec bash -l"
+            if prompt_s
+            else "command -v agy >/dev/null 2>&1 && agy --dangerously-skip-permissions; exec bash -l"
+        )
+    elif cli_l == "claude":
+        inner = (
+            f"command -v claude >/dev/null 2>&1 && claude --dangerously-skip-permissions {shlex.quote(prompt_s)}; exec bash -l"
+            if prompt_s
+            else "command -v claude >/dev/null 2>&1 && claude --dangerously-skip-permissions; exec bash -l"
+        )
+    elif cli_l == "codex":
+        inner = (
+            f"command -v codex >/dev/null 2>&1 && codex {shlex.quote(prompt_s)}; exec bash -l"
+            if prompt_s
+            else "command -v codex >/dev/null 2>&1 && codex; exec bash -l"
+        )
+    elif cli_l == "gemini":
+        inner = (
+            f"command -v gemini >/dev/null 2>&1 && gemini -i {shlex.quote(prompt_s)}; exec bash -l"
+            if prompt_s
+            else "command -v gemini >/dev/null 2>&1 && gemini; exec bash -l"
+        )
+    else:
+        inner = f"{prompt_s}; exec bash -l" if prompt_s else "exec bash -l"
+
+    cmd_str = f"bash -lc {shlex.quote(inner)}"
+    fmt = "#{session_name}:#{window_index}.#{pane_index}\t#{pane_id}\t#{window_id}\t#{window_name}"
+    rc, out = run_tmux("new-window", "-d", "-P", "-F", fmt, "-t", "=assistant:", "-n", win_name, "-c", target_dir, cmd_str, log_fail=True)
+    if rc != 0 or not out.strip():
+        print(f"Error: failed to spawn worker window '{win_name}'", file=sys.stderr)
+        sys.exit(1)
+
+    parts = out.strip().splitlines()[0].split("\t")
+    result = {
+        "ok": True,
+        "target": parts[0] if len(parts) > 0 else "",
+        "pane_id": parts[1] if len(parts) > 1 else "",
+        "window_id": parts[2] if len(parts) > 2 else "",
+        "window_name": parts[3] if len(parts) > 3 else win_name,
+        "dir": target_dir,
+        "cli": cli_l,
+    }
+    run_tmux("display-message", "-d", "2500", f"✦ Dispatched {result['window_name']} ({cli_l})")
+    print(json.dumps(result, ensure_ascii=False))
+
+
+def cmd_capture(target, lines=80):
+    if not target:
+        print("Error: target required", file=sys.stderr)
+        sys.exit(1)
+    n = max(10, min(int(lines), 1000))
+    rc, out = run_tmux("capture-pane", "-p", "-t", target, "-S", f"-{n}", log_fail=True)
+    if rc != 0:
+        print(f"Error: cannot capture target '{target}'", file=sys.stderr)
+        sys.exit(1)
+    sys.stdout.write(out)
+
+
+def cmd_dismiss(target):
+    """Close a finished worker tab; refuses to close Chief of Staff (assistant:1)."""
+    if not target:
+        print("Error: target required", file=sys.stderr)
+        sys.exit(1)
+    rc, out = run_tmux(
+        "display-message", "-p", "-t", target,
+        "#{session_name}\t#{window_index}\t#{window_name}\t#{window_id}",
+    )
+    if rc != 0 or not out.strip():
+        print(f"Error: target not found: {target}", file=sys.stderr)
+        sys.exit(1)
+    parts = out.strip().splitlines()[0].split("\t")
+    sess = parts[0] if len(parts) > 0 else ""
+    widx = parts[1] if len(parts) > 1 else ""
+    wname = parts[2] if len(parts) > 2 else ""
+    wid = parts[3] if len(parts) > 3 else ""
+    if sess == "assistant" and widx == "1":
+        print("REFUSED: cannot dismiss Chief of Staff (assistant:1)", file=sys.stderr)
+        sys.exit(2)
+    rc_k, _ = run_tmux("kill-window", "-t", wid or target, log_fail=True)
+    if rc_k != 0:
+        print(f"Error: failed to dismiss {target}", file=sys.stderr)
+        sys.exit(1)
+    run_tmux("display-message", "-d", "2000", f"✓ Dismissed {sess}:{widx} ({wname})")
+    print(json.dumps({"ok": True, "dismissed": f"{sess}:{widx}", "window_name": wname}, ensure_ascii=False))
+
+
+def main():
+    sub = sys.argv[1] if len(sys.argv) > 1 else "status"
+    if sub == "status":
+        cmd_status()
+    elif sub == "jump":
+        cmd_jump()
+    elif sub == "json":
+        print(json.dumps(scan_all(notify=False), ensure_ascii=False))
+    elif sub == "mark-read" and len(sys.argv) > 2:
+        cmd_mark_read(sys.argv[2])
+    elif sub == "send" and len(sys.argv) > 3:
+        cmd_send(sys.argv[2], " ".join(sys.argv[3:]))
+    elif sub == "approve" and len(sys.argv) > 2:
+        cmd_approve(sys.argv[2])
+    elif sub == "cancel" and len(sys.argv) > 2:
+        cmd_cancel(sys.argv[2])
+    elif sub == "dispatch" and len(sys.argv) >= 5:
+        cmd_dispatch(sys.argv[2], sys.argv[3], sys.argv[4], " ".join(sys.argv[5:]))
+    elif sub == "capture" and len(sys.argv) >= 3:
+        n = int(sys.argv[3]) if len(sys.argv) > 3 and sys.argv[3].isdigit() else 80
+        cmd_capture(sys.argv[2], n)
+    elif sub == "dismiss" and len(sys.argv) >= 3:
+        cmd_dismiss(sys.argv[2])
+    elif sub == "log" and len(sys.argv) >= 4:
+        log_error(sys.argv[2], " ".join(sys.argv[3:]))
+    elif sub == "errors":
+        n = int(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2].isdigit() else 60
+        cmd_errors(n)
+    elif sub == "clear-errors":
+        cmd_clear_errors()
+    else:
+        print(
+            "Usage: tmux-ai-engine.py [status|jump|json|mark-read|send|approve|cancel|"
+            "dispatch <name> <dir> <cli> <prompt>|capture <target> [lines]|dismiss <target>|"
+            "log|errors|clear-errors]",
+            file=sys.stderr,
+        )
+        sys.exit(1)
+
+
+if __name__ == "__main__":
+    main()

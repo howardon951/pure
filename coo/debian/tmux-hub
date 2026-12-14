@@ -1,5 +1,19 @@
 #!/usr/bin/env bash
 set -uo pipefail
+set -o errtrace
+
+TMUX_AI_LOG_DIR="$HOME/.local/state/tmux-ai"
+TMUX_AI_ERR_LOG="$TMUX_AI_LOG_DIR/errors.log"
+
+__tmux_hub_log_err() {
+  local rc="$1" line="$2" cmd="$3" fn="${FUNCNAME[1]:-main}"
+  # Ignore normal interactive cancel (fzf Esc/Ctrl-C = 130)
+  [[ "$rc" -eq 130 ]] && return 0
+  mkdir -p -m 0700 "$TMUX_AI_LOG_DIR" 2>/dev/null || true
+  printf '[%s] [tmux-hub] rc=%s fn=%s line=%s cmd=%s\n' \
+    "$(date '+%Y-%m-%d %H:%M:%S')" "$rc" "$fn" "$line" "$cmd" >>"$TMUX_AI_ERR_LOG" 2>/dev/null || true
+}
+trap '__tmux_hub_log_err "$?" "$LINENO" "$BASH_COMMAND"' ERR
 
 # =============================================================================
 # Windows XP Luna Blue tmux OS Workstation Hub
@@ -36,15 +50,15 @@ FZF_THEME=(
   --padding=1,2
   --info=inline-right
   --pointer='▸ '
-  --color='bg:#0d1b3e,bg+:#316ac5,fg:#e6edf7,fg+:#ffffff,hl:#ffd54f,hl+:#ffffff,info:#7dd3fc,prompt:#4caf50,pointer:#ffd54f,header:#93c5fd,border:#245edb,gutter:#0d1b3e'
+  --color='bg:#1e1e2e,bg+:#313244,fg:#cdd6f4,fg+:#cdd6f4,hl:#f38ba8,hl+:#f38ba8,info:#cba6f7,prompt:#cba6f7,pointer:#f5e0dc,marker:#b4befe,spinner:#f5e0dc,header:#a6adc8,border:#b4befe,gutter:#1e1e2e'
 )
 
 PROJECTS=(
-  "taiwan-proxy|$HOME/Taiwan-proxy/Taiwan-proxy|LivePilot 與代理後台"
-  "janenut|$HOME/janenut|珍兒堅果商店系統"
-  "hermes|$HOME/hermes|經營方向與業務紀錄"
-  "xhs|$HOME/xhs|自媒體內容工具"
-  "go_straight3|$HOME/go_straight3|觀眾端錄影工具"
+  "taiwan-proxy|$HOME/Taiwan-proxy/Taiwan-proxy|LivePilot & Proxy Backend"
+  "janenut|$HOME/janenut|Janenut Store"
+  "hermes|$HOME/hermes|Ops & Business Docs"
+  "xhs|$HOME/xhs|Social Media Tools"
+  "go_straight3|$HOME/go_straight3|Stream Monitor"
 )
 
 has_session() {
@@ -85,12 +99,12 @@ cmd_status() {
     gs="$(git_summary "$dir")"
     if [[ -n "$gs" ]]; then
       if [[ "$gs" == *\* ]]; then
-        loc_txt="#[fg=#ffffff,bg=#1296e8] 📁 ${bname} #[fg=#fff59d,bg=#1296e8](${gs}) "
+        loc_txt="#[fg=#cdd6f4,bg=#181825] ${bname} #[fg=#f9e2af,bg=#181825](${gs}) "
       else
-        loc_txt="#[fg=#ffffff,bg=#1296e8] 📁 ${bname} #[fg=#e0f2fe,bg=#1296e8](${gs}) "
+        loc_txt="#[fg=#cdd6f4,bg=#181825] ${bname} #[fg=#94e2d5,bg=#181825](${gs}) "
       fi
     else
-      loc_txt="#[fg=#ffffff,bg=#1296e8] 📁 ${bname} "
+      loc_txt="#[fg=#cdd6f4,bg=#181825] ${bname} "
     fi
   fi
 
@@ -98,14 +112,14 @@ cmd_status() {
   mem_pct="$(awk '/MemTotal:/{t=$2} /MemAvailable:/{a=$2} END{if(t>0) printf "%d", (t-a)*100/t; else print 0}' /proc/meminfo 2>/dev/null || echo 0)"
   disk_pct="$(df / 2>/dev/null | awk 'NR==2 {gsub(/%/,"",$5); print $5+0}' || echo 0)"
   if ((mem_pct >= 85)); then
-    alert_txt+="#[fg=#ffeb3b,bg=#1296e8,bold] ⚠ 記憶體 ${mem_pct}% #[nobold]"
+    alert_txt+="#[fg=#11111b,bg=#f9e2af,bold] ⚠ RAM ${mem_pct}% #[nobold,bg=#181825] "
   fi
   if ((disk_pct >= 90)); then
-    alert_txt+="#[fg=#ffeb3b,bg=#1296e8,bold] ⚠ 磁碟 ${disk_pct}% #[nobold]"
+    alert_txt+="#[fg=#11111b,bg=#f38ba8,bold] ⚠ DISK ${disk_pct}% #[nobold,bg=#181825] "
   fi
 
-  [[ -n "$loc_txt" ]] && out+="${loc_txt}#[fg=#0b66b2,bg=#1296e8]│ "
-  [[ -n "$alert_txt" ]] && out+="${alert_txt}#[fg=#0b66b2,bg=#1296e8]│ "
+  [[ -n "$loc_txt" ]] && out+="${loc_txt}"
+  [[ -n "$alert_txt" ]] && out+="${alert_txt}"
   printf '%s' "$out"
 }
 
@@ -129,33 +143,33 @@ attach_or_switch() {
 
 launch_project_or_session() {
   local name="$1" dir="$2" mode="$3" cmd_file="$4"
+  local main_cmd='command -v agy >/dev/null 2>&1 && agy --dangerously-skip-permissions; exec bash -l'
   if has_session "$name"; then
     attach_or_switch "$name" "$mode" "$cmd_file"
     return
   fi
   if [[ "$mode" == "--popup" ]]; then
-    tmux new-session -d -s "$name" -c "$dir" -n "main"
-    tmux new-window -d -t "=$name" -c "$dir" -n "shell"
+    tmux new-session -d -s "$name" -c "$dir" -n "ai" "bash -lc '$main_cmd'"
     tmux switch-client -t "=$name"
   elif [[ -n "$cmd_file" ]]; then
     printf 'project\t%s\t%s\n' "$name" "$dir" >"$cmd_file"
   else
     clear
-    exec tmux new-session -s "$name" -c "$dir" -n "main" \; new-window -d -c "$dir" -n "shell"
+    exec tmux new-session -s "$name" -c "$dir" -n "ai" "bash -lc '$main_cmd'"
   fi
 }
 
 prompt_new_workspace() {
   local mode="$1" cmd_file="$2" name
-  printf '\n  %s%s新增工作區 (Session)%s\n' "$C_BOLD" "$C_CYAN" "$C_RESET"
-  printf '  %s名稱限英數、_ 或 -（直接 Enter 自動命名，q 取消）：%s' "$C_DIM" "$C_RESET"
+  printf '\n  %s%s✦ New AI Workspace%s\n' "$C_BOLD" "$C_CYAN" "$C_RESET"
+  printf '  %sName [a-z0-9_-] (Enter for auto, q to cancel): %s' "$C_DIM" "$C_RESET"
   IFS= read -r name || return 1
   name="${name#"${name%%[![:space:]]*}"}"
   name="${name%"${name##*[![:space:]]}"}"
   [[ "$name" == "q" || "$name" == "Q" || "$name" == "-" ]] && return 1
   [[ -z "$name" ]] && name="$(next_auto_name)"
   if [[ ! "$name" =~ ^[[:alnum:]_-]+$ ]]; then
-    printf '  %s名稱格式不正確（僅限英文字母、數字、_ 與 -）%s\n' "$C_RED" "$C_RESET"
+    printf '  %sInvalid name (use letters, digits, _ or -)%s\n' "$C_RED" "$C_RESET"
     sleep 1
     return 1
   fi
@@ -187,21 +201,18 @@ build_workspace_rows() {
     fi
   done
 
-  if [[ "$mode" == "--popup" ]]; then
-    raw_lines+="app	files	檔案總管	搜尋與預覽目前目錄檔案 (fd + bat)"$'\n'
-    raw_lines+="app	taskmgr	工作管理員	即時 CPU / 記憶體 / 磁碟與進程監控"$'\n'
-    raw_lines+="app	doctor	系統健檢	自動實測滑鼠、工作列、外掛與 pure 同步"$'\n'
-    raw_lines+="app	palette	控制台面板	分割排版 / 畫面抓詞 / 工作區快照"$'\n'
-    raw_lines+="app	help	使用說明	Windows XP tmux 快捷鍵與滑鼠總表"$'\n'
+  local ai_json="[]"
+  if [[ -x "$HOME/.config/debian/tmux-ai-engine.py" ]]; then
+    ai_json="$("$HOME/.config/debian/tmux-ai-engine.py" json 2>/dev/null || echo '[]')"
   fi
 
-  TMUX_HUB_HOME="$HOME" python3 - "$raw_lines" <<'PY'
-import os, sys, unicodedata
+  TMUX_HUB_HOME="$HOME" TMUX_AI_JSON="$ai_json" python3 - "$raw_lines" <<'PY'
+import json, os, sys, unicodedata
 
 R, B, D = "\033[0m", "\033[1m", "\033[2m"
-GREEN, CYAN, YELLOW, PURPLE, BLUE = (
-    "\033[38;5;114m", "\033[38;5;117m", "\033[38;5;221m",
-    "\033[38;5;183m", "\033[38;5;111m",
+RED, GREEN, CYAN, YELLOW, PURPLE, BLUE = (
+    "\033[38;5;203m", "\033[38;5;114m", "\033[38;5;117m",
+    "\033[38;5;221m", "\033[38;5;183m", "\033[38;5;111m",
 )
 
 def pad(s, width, color="", prefix="", suffix=""):
@@ -218,6 +229,23 @@ def pad(s, width, color="", prefix="", suffix=""):
     return f"{prefix}{color}{cut}{suffix}{R if color or prefix or suffix else ''}{' ' * max(0, width - cur)}"
 
 home = os.environ.get("TMUX_HUB_HOME", "")
+try:
+    agents = json.loads(os.environ.get("TMUX_AI_JSON", "[]"))
+except Exception:
+    agents = []
+
+# Aggregate best (highest-priority) AI status & snippet per session
+prio_map = {"waiting": 0, "done": 1, "working": 2, "idle": 3}
+sess_ai = {}
+for a in agents:
+    s = a.get("session", "")
+    st = a.get("status", "idle")
+    if s not in sess_ai or prio_map.get(st, 9) < prio_map.get(sess_ai[s]["status"], 9):
+        sess_ai[s] = a
+
+sess_rows = []
+proj_rows = []
+
 for ln in sys.argv[1].splitlines():
     if not ln.strip():
         continue
@@ -225,28 +253,49 @@ for ln in sys.argv[1].splitlines():
     kind = cols[0]
     if kind == "sess":
         _, name, wins, attached, current, gs, path = cols
-        if name == current:
-            icon, st_col, st_txt = f"{GREEN}●{R}", GREEN, "目前使用"
-        elif int(attached or 0) > 0:
-            icon, st_col, st_txt = f"{CYAN}◉{R}", CYAN, "連線中"
+        ai = sess_ai.get(name)
+        ai_st = ai["status"] if ai else None
+        ai_ic = (ai.get("icon") or "✦") if ai else "❯"
+        ai_pane = (ai.get("pane_id") or "") if ai else ""
+        elapsed = (ai.get("elapsed_str") or "") if ai else ""
+        is_cur = (name == current)
+
+        if ai_st == "waiting":
+            rank, icon, st_col, st_txt = 0, f"{RED}▲{R}", RED + B, f"WAIT {elapsed}"
+        elif ai_st == "done":
+            rank, icon, st_col, st_txt = 1, f"{GREEN}✓{R}", GREEN + B, f"DONE {elapsed}"
+        elif ai_st == "working":
+            rank, icon, st_col, st_txt = 2, f"{YELLOW}◐{R}", YELLOW, f"RUN  {elapsed}"
+        elif is_cur:
+            rank, icon, st_col, st_txt = 3, f"{CYAN}{ai_ic}{R}", CYAN, "ACTIVE"
+        elif ai_st == "idle":
+            rank, icon, st_col, st_txt = 4, f"{D}{ai_ic}{R}", D, "READY"
         else:
-            icon, st_col, st_txt = f"{D}○{R}", D, "背景中"
-        meta = f"⎇ {gs}" if gs else (path.replace(home, "~", 1) if home and path.startswith(home) else path)
-        meta_col = PURPLE if gs else D
-        row = f"{icon} {pad(name, 14, B)}  {pad(wins + '頁', 4, D)}  {pad(st_txt, 8, st_col)}  {pad(meta, 24, meta_col)}"
-        print(f"sess\t{name}\t{row}")
+            rank, icon, st_col, st_txt = 5, f"{D}❯{R}", D, "SHELL"
+
+        snip = (ai.get("snippet") or "") if ai else ""
+        if snip:
+            meta, meta_col = snip, (CYAN if ai_st in ("waiting", "done") else D)
+        elif gs:
+            meta, meta_col = f"⎇ {gs}", PURPLE
+        else:
+            meta = path.replace(home, "~", 1) if home and path.startswith(home) else path
+            meta_col = D
+
+        row = f"{icon} {pad(name, 14, B)}  {pad(st_txt, 11, st_col)}  {pad(wins + 'w', 3, D)}  {pad(meta, 46, meta_col)}"
+        sess_rows.append((rank, name, f"sess\t{name}|{ai_pane}\t{row}"))
     elif kind == "proj":
         _, target, pname, pdesc, gs = cols
         icon = f"{YELLOW}＋{R}"
-        meta = f"⎇ {gs}" if gs else pdesc
-        meta_col = PURPLE if gs else D
-        row = f"{icon} {pad(pname, 14, YELLOW)}  {pad('專案', 4, D)}  {pad('開啟新區', 8, D)}  {pad(meta, 24, meta_col)}"
-        print(f"proj\t{target}\t{row}")
-    elif kind == "app":
-        _, app_id, title, desc = cols
-        icon = f"{BLUE}⌘{R}"
-        row = f"{icon} {pad(title, 14, CYAN)}  {pad('程式', 4, D)}  {pad('系統工具', 8, BLUE)}  {pad(desc, 34, D)}"
-        print(f"app\t{app_id}\t{row}")
+        meta = f"⎇ {gs}  {pdesc}" if gs else pdesc
+        row = f"{icon} {pad(pname, 14, YELLOW)}  {pad('LAUNCH AI', 11, D)}  {pad('DIR', 3, D)}  {pad(meta, 46, D)}"
+        proj_rows.append(f"proj\t{target}\t{row}")
+
+sess_rows.sort(key=lambda x: (x[0], x[1]))
+for _, _, line in sess_rows:
+    print(line)
+for line in proj_rows:
+    print(line)
 PY
 }
 
@@ -254,18 +303,21 @@ preview_target() {
   local kind="$1" target="$2"
   case "$kind" in
     sess)
+      local sname="${target%%|*}" pane_id="${target#*|}"
+      [[ "$pane_id" == "$target" ]] && pane_id=""
+      local cap_tgt="${pane_id:-=${sname}:}"
       local path gs
-      path="$(tmux display-message -t "=${target}:" -p '#{pane_current_path}' 2>/dev/null || true)"
+      path="$(tmux display-message -t "$cap_tgt" -p '#{pane_current_path}' 2>/dev/null || true)"
       gs="$(git_summary "$path")"
-      printf '\n  %s%s工作區：%s%s' "$C_BOLD" "$C_BLUE" "$target" "$C_RESET"
+      printf '\n  %s%s✦ Workspace: %s%s' "$C_BOLD" "$C_BLUE" "$sname" "$C_RESET"
       [[ -n "$gs" ]] && printf '   %s⎇ %s%s' "$C_PURPLE" "$gs" "$C_RESET"
-      printf '\n  %s路徑：%s%s\n' "$C_DIM" "${path/#"$HOME"/\~}" "$C_RESET"
+      printf '\n  %sPath: %s%s\n' "$C_DIM" "${path/#"$HOME"/\~}" "$C_RESET"
       printf '  %s────────────────────────────────────────────────%s\n' "$C_DIM" "$C_RESET"
-      tmux list-windows -t "=$target" \
-        -F '  #{?window_active,▸, } #{window_index}: #{window_name}  (#{window_panes}窗格)  [#{pane_current_command}]' 2>/dev/null || true
-      printf '\n  %s即時畫面%s\n' "$C_DIM" "$C_RESET"
+      tmux list-windows -t "=$sname" \
+        -F '  #{?window_active,▸, } #{window_index}: #{window_name}  (#{window_panes}p)  [#{pane_current_command}]' 2>/dev/null || true
+      printf '\n  %sLive Output%s\n' "$C_DIM" "$C_RESET"
       printf '  %s────────────────────────────────────────────────%s\n' "$C_DIM" "$C_RESET"
-      tmux capture-pane -ep -t "=${target}:" -S -25 2>/dev/null |
+      tmux capture-pane -ep -t "$cap_tgt" -S -25 2>/dev/null |
         python3 -c 'import sys; lines=[l.rstrip() for l in sys.stdin.read().splitlines()]
 while lines and not lines[-1]: lines.pop()
 print("\n".join("  "+l for l in lines[-12:]))' || true
@@ -273,26 +325,15 @@ print("\n".join("  "+l for l in lines[-12:]))' || true
     proj)
       local pname="${target%%|*}" pdir="${target#*|}" gs
       gs="$(git_summary "$pdir")"
-      printf '\n  %s%s專案：%s%s' "$C_BOLD" "$C_YELLOW" "$pname" "$C_RESET"
+      printf '\n  %s%s＋ Project: %s%s' "$C_BOLD" "$C_YELLOW" "$pname" "$C_RESET"
       [[ -n "$gs" ]] && printf '   %s⎇ %s%s' "$C_PURPLE" "$gs" "$C_RESET"
-      printf '\n  %s路徑：%s%s\n' "$C_DIM" "${pdir/#"$HOME"/\~}" "$C_RESET"
+      printf '\n  %sPath: %s%s\n' "$C_DIM" "${pdir/#"$HOME"/\~}" "$C_RESET"
       printf '  %s────────────────────────────────────────────────%s\n' "$C_DIM" "$C_RESET"
-      printf '  按下 Enter 建立「%s%s%s」工作區（開 1:main + 2:shell）\n\n' "$C_GREEN" "$pname" "$C_RESET"
+      printf '  Press Enter to launch "%s%s%s" (1 clean AI window)\n\n' "$C_GREEN" "$pname" "$C_RESET"
       if git -C "$pdir" rev-parse --is-inside-work-tree >/dev/null 2>&1; then
-        printf '  %s最近提交：%s\n' "$C_DIM" "$C_RESET"
+        printf '  %sRecent Commits:%s\n' "$C_DIM" "$C_RESET"
         git -C "$pdir" log -n 6 --oneline 2>/dev/null | sed 's/^/  /' || true
       fi
-      ;;
-    app)
-      printf '\n  %s%s系統內建程式%s\n' "$C_BOLD" "$C_CYAN" "$C_RESET"
-      printf '  %s────────────────────────────────────────────────%s\n' "$C_DIM" "$C_RESET"
-      case "$target" in
-        files) printf '  用 fd 快速搜尋目前目錄檔案，右側/下方使用 bat 預覽，\n  按下 Enter 直接以 nvim 在新分頁開啟，Ctrl-Y 複製路徑。\n' ;;
-        taskmgr) printf '  Windows XP 風格即時工作管理員：每 2 秒自動更新\n  CPU / 記憶體 / 磁碟 / 熱門程序與 tmux 工作區，可一鍵切進 htop。\n' ;;
-        doctor) printf '  自動健檢 tmux 滑鼠、工作列按鈕、外掛、快照與 pure 同步狀態，\n  並可一鍵重新激活終端滑鼠與重載設定。\n' ;;
-        palette) printf '  統一系統控制台：分割視窗、開發雙欄排版、抓字、抓網址、\n  儲存與還原工作區快照都集中在此。\n' ;;
-        help) printf '  查看全部滑鼠手勢、Windows XP 熱鍵與外掛操作速查表。\n' ;;
-      esac
       ;;
   esac
 }
@@ -301,6 +342,8 @@ cmd_workspace() {
   local mode="$1" cmd_file="$2"
   local self
   self="$(realpath "$0" 2>/dev/null || printf '%s' "$0")"
+  # Disable XON/XOFF flow control so Ctrl+S works cleanly in fzf
+  [[ -t 0 ]] && stty -ixon 2>/dev/null || true
 
   while true; do
     local rows
@@ -310,10 +353,10 @@ cmd_workspace() {
     fi
 
     local expect_keys="ctrl-n,ctrl-r,ctrl-x"
-    local hint="Enter 開啟  │  ^N 新增  │  ^R 改名  │  ^X 關閉"
+    local hint="Enter Switch │ Ctrl+S Send │ Ctrl+Y Approve │ Ctrl+K Stop │ Ctrl+N New │ Ctrl+R Rename │ Ctrl+X Kill"
     if [[ "$mode" == "--popup" ]]; then
-      expect_keys="ctrl-n,ctrl-r,ctrl-x,ctrl-p"
-      hint="$hint  │  ^P 控制台"
+      expect_keys="ctrl-n,ctrl-r,ctrl-x,ctrl-p,ctrl-s,ctrl-y,ctrl-k"
+      hint="$hint │ Ctrl+P Tools"
     fi
 
     local out key sel_line kind target
@@ -322,7 +365,7 @@ cmd_workspace() {
         "${FZF_THEME[@]}" \
         --delimiter=$'\t' \
         --with-nth=3 \
-        --prompt='❖ 開始 > ' \
+        --prompt='✦ AI Hub > ' \
         --header="$hint" \
         --preview="bash $(printf '%q' "$self") --preview {1} {2}" \
         --preview-window='bottom,46%,border-top,nowrap' \
@@ -333,10 +376,35 @@ cmd_workspace() {
     sel_line="$(printf '%s\n' "$out" | sed -n '2p')"
     IFS=$'\t' read -r kind target _ <<<"$sel_line"
 
+    local sname="$target" pane_id=""
+    if [[ "$kind" == "sess" && "$target" == *"|"* ]]; then
+      sname="${target%%|*}"
+      pane_id="${target#*|}"
+    fi
+
     case "$key" in
       ctrl-p)
         cmd_palette
         exit 0
+        ;;
+      ctrl-s)
+        [[ "$kind" == "sess" ]] || continue
+        local tgt_pane="${pane_id:-=${sname}:}"
+        local msg=""
+        printf '\n  %s✦ Send prompt to [%s]%s (empty to cancel): ' "$C_CYAN" "$sname" "$C_RESET"
+        IFS= read -r msg || continue
+        [[ -z "$msg" ]] && continue
+        "$HOME/.config/debian/tmux-ai-engine.py" send "$tgt_pane" "$msg" >/dev/null 2>&1 || true
+        ;;
+      ctrl-y)
+        [[ "$kind" == "sess" ]] || continue
+        local tgt_pane="${pane_id:-=${sname}:}"
+        "$HOME/.config/debian/tmux-ai-engine.py" approve "$tgt_pane" >/dev/null 2>&1 || true
+        ;;
+      ctrl-k)
+        [[ "$kind" == "sess" ]] || continue
+        local tgt_pane="${pane_id:-=${sname}:}"
+        "$HOME/.config/debian/tmux-ai-engine.py" cancel "$tgt_pane" >/dev/null 2>&1 || true
         ;;
       ctrl-n)
         prompt_new_workspace "$mode" "$cmd_file" && [[ "$mode" == "--popup" ]] && exit 0 || true
@@ -344,38 +412,40 @@ cmd_workspace() {
       ctrl-r)
         [[ "$kind" == "sess" ]] || continue
         local new_name=""
-        printf '\n  將工作區 %s%s%s 改名為（留空取消）：' "$C_CYAN" "$target" "$C_RESET"
+        printf '\n  Rename workspace %s%s%s to (empty to cancel): ' "$C_CYAN" "$sname" "$C_RESET"
         IFS= read -r new_name || continue
         new_name="${new_name#"${new_name%%[![:space:]]*}"}"
         new_name="${new_name%"${new_name##*[![:space:]]}"}"
         [[ -z "$new_name" ]] && continue
         if [[ "$new_name" =~ ^[[:alnum:]_-]+$ ]]; then
-          tmux rename-session -t "=$target" "$new_name" 2>/dev/null || true
+          tmux rename-session -t "=$sname" "$new_name" 2>/dev/null || true
         else
-          printf '  %s僅限英數字、_ 與 -%s\n' "$C_RED" "$C_RESET"
+          printf '  %sInvalid name (letters, digits, _ or - only)%s\n' "$C_RED" "$C_RESET"
           sleep 1
         fi
         ;;
       ctrl-x)
         [[ "$kind" == "sess" ]] || continue
-        printf '\n  %s確定關閉工作區 "%s"？裡面程式會結束 [y/N]：%s' "$C_RED" "$target" "$C_RESET"
+        printf '\n  %sKill workspace "%s"? All processes inside will stop [y/N]: %s' "$C_RED" "$sname" "$C_RESET"
         local ans=""
         IFS= read -r ans || continue
         if [[ "$ans" == "y" || "$ans" == "Y" ]]; then
           local cur_s=""
           [[ -n "${TMUX:-}" ]] && cur_s="$(tmux display-message -p '#S' 2>/dev/null || true)"
-          if [[ "$mode" == "--popup" && "$target" == "$cur_s" ]]; then
+          if [[ "$mode" == "--popup" && "$sname" == "$cur_s" ]]; then
             local alt
-            alt="$(tmux list-sessions -F '#S' | grep -vxF "$target" | head -n 1 || true)"
+            alt="$(tmux list-sessions -F '#S' | grep -vxF "$sname" | head -n 1 || true)"
             [[ -n "$alt" ]] && tmux switch-client -t "=$alt"
           fi
-          tmux kill-session -t "=$target" 2>/dev/null || true
+          tmux kill-session -t "=$sname" 2>/dev/null || true
         fi
         ;;
       *)
         case "$kind" in
           sess)
-            attach_or_switch "$target" "$mode" "$cmd_file"
+            attach_or_switch "$sname" "$mode" "$cmd_file"
+            [[ "$mode" == "--popup" && -n "$pane_id" ]] && tmux select-pane -t "$pane_id" 2>/dev/null || true
+            [[ -n "$pane_id" ]] && "$HOME/.config/debian/tmux-ai-engine.py" mark-read "$pane_id" 2>/dev/null || true
             exit 0
             ;;
           proj)
@@ -383,19 +453,85 @@ cmd_workspace() {
             launch_project_or_session "$pname" "$pdir" "$mode" "$cmd_file"
             exit 0
             ;;
-          app)
-            case "$target" in
-              files) cmd_files; exit 0 ;;
-              taskmgr) cmd_taskmgr; exit 0 ;;
-              doctor) cmd_doctor; exit 0 ;;
-              palette) cmd_palette; exit 0 ;;
-              help) cmd_help; exit 0 ;;
-            esac
-            ;;
         esac
         ;;
     esac
   done
+}
+
+ensure_assistant_session() {
+  local dir="$HOME/hermes"
+  [[ -d "$dir" ]] || dir="$HOME"
+  if ! has_session "assistant"; then
+    local boot_prompt="Read ~/.config/debian/assistant-brief.md, ~/.local/state/assistant/MEMORY.md, ~/.local/state/assistant/TASKS.md, ~/.local/state/assistant/HANDOFF.md, and ~/hermes/AGENTS.md, then run ~/.config/debian/tmux-ai-engine.py json. Greet me concisely in Traditional Chinese with 1-line status of each active worker/agent and top pending items from TASKS.md. Stay ready to orchestrate."
+    local boot_cmd
+    printf -v boot_cmd 'command -v agy >/dev/null 2>&1 && agy --dangerously-skip-permissions -i %q; exec bash -l' "$boot_prompt"
+    tmux new-session -d -s "assistant" -c "$dir" -n "chief" "bash -lc $(printf '%q' "$boot_cmd")"
+  fi
+}
+
+cmd_assistant() {
+  local cur_s="" cur_w="" win_cnt=""
+  if [[ -n "${TMUX:-}" ]]; then
+    cur_s="$(tmux display-message -p '#S' 2>/dev/null || true)"
+    cur_w="$(tmux display-message -p '#I' 2>/dev/null || true)"
+    win_cnt="$(tmux display-message -p '#{session_windows}' 2>/dev/null || echo 1)"
+  fi
+  if [[ "$cur_s" == "assistant" ]]; then
+    if [[ "$cur_w" != "1" ]]; then
+      tmux select-window -t "=assistant:1" 2>/dev/null || true
+      tmux display-message "✦ Chief of Staff (F1 to toggle back)"
+      return 0
+    fi
+    if [[ "${win_cnt:-1}" -gt 1 ]]; then
+      tmux last-window 2>/dev/null || tmux switch-client -l 2>/dev/null || tmux display-message "✦ Already in Chief of Staff"
+    else
+      tmux switch-client -l 2>/dev/null || tmux display-message "✦ Already in Chief of Staff"
+    fi
+    return 0
+  fi
+
+  ensure_assistant_session
+  tmux switch-client -t "=assistant"
+  tmux select-window -t "=assistant:1" 2>/dev/null || true
+  tmux display-message "✦ Chief of Staff (F1 to toggle back)"
+}
+
+cmd_assistant_boot() {
+  ensure_assistant_session
+  clear
+  exec tmux attach-session -t "=assistant" \; select-window -t "=assistant:1"
+}
+
+cmd_memory() {
+  local mem_dir="$HOME/.local/state/assistant"
+  if [[ ! -d "$mem_dir" ]]; then
+    printf '\033[1;33mNo assistant memory found in %s\033[0m\n' "$mem_dir"
+    read -r -n1 -s -p "Press any key to close..."
+    return 0
+  fi
+  local tmp
+  tmp="$(mktemp)"
+  {
+    printf '══════════════════════════════════════════════════════════════\n'
+    printf '  ✦ CHIEF OF STAFF — LIVE TASKS, HANDOFF & PERMANENT MEMORY\n'
+    printf '══════════════════════════════════════════════════════════════\n\n'
+    for f in TASKS.md HANDOFF.md MEMORY.md; do
+      if [[ -f "$mem_dir/$f" ]]; then
+        printf '━━━ %s ━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━\n' "$f"
+        cat "$mem_dir/$f"
+        printf '\n\n'
+      fi
+    done
+  } >"$tmp"
+  if command -v batcat >/dev/null 2>&1; then
+    batcat --language=markdown --style=plain --paging=always --color=always "$tmp" || true
+  elif command -v bat >/dev/null 2>&1; then
+    bat --language=markdown --style=plain --paging=always --color=always "$tmp" || true
+  else
+    less -R "$tmp" || true
+  fi
+  rm -f -- "$tmp"
 }
 
 cmd_files() {
@@ -424,8 +560,8 @@ cmd_files() {
       fi
     } | fzf \
       "${FZF_THEME[@]}" \
-      --prompt="📁 ${dir/#"$HOME"/\~} > " \
-      --header='Enter 用 nvim 開啟新分頁  │  Ctrl-Y 複製完整路徑  │  Esc 關閉' \
+      --prompt="◈ Files ${dir/#"$HOME"/\~} > " \
+      --header='Enter Open in nvim  │  Ctrl-Y Copy Path  │  Esc Close' \
       --preview="$preview_cmd" \
       --preview-window='right,55%,border-left' \
       --expect=ctrl-y
@@ -437,7 +573,7 @@ cmd_files() {
   local full="${dir%/}/${file}"
   if [[ "$key" == "ctrl-y" ]]; then
     printf '%s' "$full" | tmux load-buffer -w - 2>/dev/null || tmux set-buffer -- "$full"
-    tmux display-message "✓ 已複製路徑：${full/#"$HOME"/\~}"
+    tmux display-message "✓ Copied path: ${full/#"$HOME"/\~}"
   else
     tmux new-window -c "$dir" -n "$(basename "$file")" "nvim $(printf '%q' "$full")"
   fi
@@ -447,8 +583,8 @@ cmd_palette() {
   local self
   self="$(realpath "$0" 2>/dev/null || printf '%s' "$0")"
   local sync_state zoom_state
-  sync_state="$(tmux display-message -p '#{?pane_synchronized,關閉同步輸入,開啟同步輸入}' 2>/dev/null || echo '開關同步輸入')"
-  zoom_state="$(tmux display-message -p '#{?window_zoomed_flag,還原目前窗格,放大目前窗格}' 2>/dev/null || echo '放大／還原窗格')"
+  sync_state="$(tmux display-message -p '#{?pane_synchronized,Disable Sync Input,Enable Sync Input}' 2>/dev/null || echo 'Toggle Sync Input')"
+  zoom_state="$(tmux display-message -p '#{?window_zoomed_flag,Unzoom Current Pane,Zoom Current Pane}' 2>/dev/null || echo 'Toggle Zoom Pane')"
 
   local items
   items="$(python3 - "$sync_state" "$zoom_state" <<'PY'
@@ -466,31 +602,37 @@ def pad(s, w):
 
 sync_lbl, zoom_lbl = sys.argv[1], sys.argv[2]
 rows = [
-    ("ws",      BLUE,   "[開始]",   "工作區切換 / 開啟專案與系統程式",        "Alt+s / Ctrl-B s"),
-    ("taskmgr", GREEN,  "[管理員]", "開啟 Windows XP 即時工作管理員",         "Ctrl-B i / t"),
-    ("doctor",  GREEN,  "[健檢]",   "系統自我健檢與滑鼠一鍵修復 (Doctor)",    "Ctrl-B g"),
-    ("files",   BLUE,   "[檔案]",   "檔案總管搜尋與預覽 (fd + bat → nvim)",   "Ctrl-B f"),
-    ("grab",    PURPLE, "[剪貼]",   "抓取畫面路徑 / SHA / 詞彙 (extrakto)",   "Ctrl-B Tab"),
-    ("urls",    PURPLE, "[剪貼]",   "抓取畫面網址並複製 (fzf-url)",           "Ctrl-B u"),
-    ("save",    GREEN,  "[保存]",   "立即儲存所有工作區快照 (resurrect)",     "Ctrl-B ^s"),
-    ("restore", YELLOW, "[保存]",   "還原上次儲存的工作區快照 (resurrect)",   "Ctrl-B ^r"),
-    ("split_h", CYAN,   "[視窗]",   "左右分割窗格",                           "Alt+\\"),
-    ("split_v", CYAN,   "[視窗]",   "上下分割窗格",                           "Alt+-"),
-    ("dev_2",   CYAN,   "[視窗]",   "開發雙欄（左 68% 主畫面 + 右 32% 終端）", "一鍵排版"),
-    ("zoom",    YELLOW, "[視窗]",   zoom_lbl,                                "Alt+z"),
-    ("even",    CYAN,   "[視窗]",   "平均整理所有窗格",                       "Alt+="),
-    ("sync",    RED,    "[視窗]",   sync_lbl,                                "Ctrl-B S"),
-    ("new_win", GREEN,  "[分頁]",   "開新分頁（停在目前目錄）",               "Ctrl+t"),
-    ("ren_win", GREEN,  "[分頁]",   "重新命名目前分頁",                       "Alt+r"),
-    ("ren_ses", BLUE,   "[工作區]", "重新命名目前工作區",                     "Ctrl-B $"),
-    ("kill_pn", RED,    "[分頁]",   "關閉目前分割窗格",                       "Alt+x"),
-    ("kill_wn", RED,    "[分頁]",   "關閉目前分頁",                           "Alt+w"),
-    ("reload",  PURPLE, "[系統]",   "重新載入 Windows XP tmux 設定",          "Ctrl-B r"),
-    ("detach",  D,      "[系統]",   "暫時離線（工作區在背景繼續執行）",       "Ctrl-B d"),
-    ("help",    YELLOW, "[說明]",   "快捷鍵與滑鼠操作完整手冊",               "Alt+?"),
+    ("assist",  CYAN,   "[AI]",     "✦ Chief of Staff (Toggle / Return)",      "F1 / Alt+i"),
+    ("memory",  PURPLE, "[AI]",     "✦ Chief Tasks & Memory Board",            "F5 / Alt+m"),
+    ("ws",      BLUE,   "[AI]",     "✦ AI Hub & Workspaces",                   "F2 / Alt+s"),
+    ("jump",    GREEN,  "[AI]",     "▲ Jump Next Waiting / Done AI",           "F4 / Alt+a"),
+    ("dual_ai", CYAN,   "[AI]",     "✦ Dual AI Split (Side-by-side agy)",      "One-click"),
+    ("new_ai",  CYAN,   "[AI]",     "✦ New AI Window in Current Workspace",    "One-click"),
+    ("dev_2",   BLUE,   "[LAYOUT]", "❯ Side Shell (68% Main + 32% Shell)",     "One-click"),
+    ("files",   BLUE,   "[FILES]",  "◈ File Explorer (fd + bat -> nvim)",      "Ctrl+b f"),
+    ("grab",    PURPLE, "[CLIP]",   "Grab Path / SHA / Word (extrakto)",       "Ctrl+b Tab"),
+    ("urls",    PURPLE, "[CLIP]",   "Grab & Copy URL (fzf-url)",               "Ctrl+b u"),
+    ("split_h", CYAN,   "[PANE]",   "Split Right",                             "Alt+\\"),
+    ("split_v", CYAN,   "[PANE]",   "Split Down",                              "Alt+-"),
+    ("zoom",    YELLOW, "[PANE]",   zoom_lbl,                                  "Alt+z"),
+    ("even",    CYAN,   "[PANE]",   "Balance Pane Layout",                     "Alt+="),
+    ("sync",    RED,    "[PANE]",   sync_lbl,                                  "Ctrl+b S"),
+    ("new_win", GREEN,  "[TAB]",    "New Shell Tab (Current Dir)",             "Ctrl+t"),
+    ("ren_win", GREEN,  "[TAB]",    "Rename Current Tab",                      "Alt+r"),
+    ("ren_ses", BLUE,   "[SPACE]",  "Rename Current Workspace",                "Ctrl+b $"),
+    ("kill_pn", RED,    "[PANE]",   "Close Current Pane",                      "Alt+x"),
+    ("kill_wn", RED,    "[TAB]",    "Close Current Tab",                       "Alt+w"),
+    ("save",    GREEN,  "[SNAP]",   "Save Workspace Snapshot (resurrect)",     "Ctrl+b ^s"),
+    ("restore", YELLOW, "[SNAP]",   "Restore Last Snapshot (resurrect)",       "Ctrl+b ^r"),
+    ("taskmgr", GREEN,  "[SYS]",    "System Monitor (CPU / RAM / Disk)",       "Ctrl+b i"),
+    ("doctor",  GREEN,  "[SYS]",    "System Doctor & Mouse Check",             "Ctrl+b g"),
+    ("errors",  RED,    "[LOG]",    "View Error Log (~/.local/state/tmux-ai)", "Self-diagnose"),
+    ("reload",  PURPLE, "[SYS]",    "Reload tmux Config",                      "Ctrl+b r"),
+    ("detach",  D,      "[SYS]",    "Detach Client (Keep Running)",            "Ctrl+b d"),
+    ("help",    YELLOW, "[HELP]",   "AI Workbench Shortcuts Reference",        "Alt+?"),
 ]
 for code, col, cat, title, key in rows:
-    print(f"{code}\t{col}{pad(cat, 8)}{R}  {pad(title, 38)}  {D}{key}{R}")
+    print(f"{code}\t{col}{pad(cat, 9)}{R}  {pad(title, 40)}  {D}{key}{R}")
 PY
 )"
 
@@ -500,8 +642,8 @@ PY
       "${FZF_THEME[@]}" \
       --delimiter=$'\t' \
       --with-nth=2 \
-      --prompt='⌘ 控制台 > ' \
-      --header='輸入關鍵字搜尋，或直接點選要執行的系統功能'
+      --prompt='⌘ Palette > ' \
+      --header='Type to filter commands  │  Enter Run  │  Esc Close'
   )" || exit 0
 
   act="${sel%%$'\t'*}"
@@ -509,9 +651,15 @@ PY
   win_id="$(tmux display-message -p '#{window_id}' 2>/dev/null || true)"
   pane_id="$(tmux display-message -p '#{pane_id}' 2>/dev/null || true)"
   case "$act" in
+    assist) cmd_assistant ;;
+    memory) exec bash "$self" --memory ;;
     ws) exec bash "$self" --workspace --popup ;;
+    jump) "$HOME/.config/debian/tmux-ai-engine.py" jump ;;
+    dual_ai) tmux split-window -h -c "$cur_path" "bash -lc 'command -v agy >/dev/null 2>&1 && agy --dangerously-skip-permissions; exec bash -l'" ;;
+    new_ai) tmux new-window -c "$cur_path" -n "ai" "bash -lc 'command -v agy >/dev/null 2>&1 && agy --dangerously-skip-permissions; exec bash -l'" ;;
     taskmgr) exec bash "$self" --taskmgr ;;
     doctor) exec bash "$self" --doctor ;;
+    errors) exec bash "$self" --errors ;;
     files) exec bash "$self" --files "$cur_path" ;;
     grab) tmux run-shell -b "\"$HOME/.tmux/plugins/extrakto/scripts/open.sh\" \"$pane_id\"" ;;
     urls) tmux run-shell -b "$HOME/.tmux/plugins/tmux-fzf-url/fzf-url.sh 2000 '$HOME/.config/debian/tmux-copy-url' 'tmux load-buffer -w -'" ;;
@@ -529,13 +677,13 @@ PY
       ;;
     zoom) tmux resize-pane -Z ;;
     even) tmux select-layout -E ;;
-    sync) tmux setw synchronize-panes \; display-message "#{?pane_synchronized,⚡ 已開啟同步輸入,✓ 已關閉同步輸入}" ;;
+    sync) tmux setw synchronize-panes \; display-message "#{?pane_synchronized,⚡ Sync Input ON,✓ Sync Input OFF}" ;;
     new_win) tmux new-window -c "$cur_path" ;;
     ren_win) tmux command-prompt -F -I "#W" "rename-window -t '${win_id}' '%%'" ;;
     ren_ses) tmux command-prompt -I "#S" "rename-session '%%'" ;;
-    kill_pn) tmux confirm-before -p "關閉目前分割窗格? (y/n)" kill-pane ;;
-    kill_wn) tmux confirm-before -p "關閉目前分頁 #I:#W ? (y/n)" "kill-window -t '${win_id}'" ;;
-    reload) tmux source-file "$HOME/.tmux.conf" \; display-message "✓ Windows XP tmux 系統設定已重載" ;;
+    kill_pn) tmux confirm-before -p "Close current pane? (y/n)" kill-pane ;;
+    kill_wn) tmux confirm-before -p "Close tab #I:#W? (y/n)" "kill-window -t '${win_id}'" ;;
+    reload) tmux source-file "$HOME/.tmux.conf" \; display-message "✓ tmux config reloaded" ;;
     detach) tmux detach-client ;;
   esac
 }
@@ -699,6 +847,12 @@ cmd_close_tab() {
   local range="${1:-}"
   local idx="${range#close_}"
   [[ "$idx" =~ ^[0-9]+$ ]] || exit 0
+  local cur_s
+  cur_s="$(tmux display-message -p '#S' 2>/dev/null || true)"
+  if [[ "$cur_s" == "assistant" && "$idx" == "1" ]]; then
+    tmux display-message "✦ Chief of Staff (assistant:1) is protected"
+    exit 0
+  fi
   local wname
   wname="$(tmux display-message -t ":=${idx}" -p '#W' 2>/dev/null || printf '%s' "$idx")"
   tmux confirm-before -p "關閉分頁 ${idx}:${wname} ? (y/n)" "kill-window -t ':${idx}'"
@@ -937,6 +1091,23 @@ cmd_doctor() {
   done
 }
 
+cmd_errors() {
+  while true; do
+    clear
+    printf '\n  %s%s✦ AI Workbench Error Log%s\n' "$C_BOLD" "$C_CYAN" "$C_RESET"
+    printf '  %s────────────────────────────────────────────────────────────────────%s\n\n' "$C_DIM" "$C_RESET"
+    "$HOME/.config/debian/tmux-ai-engine.py" errors 40 2>/dev/null || printf '  (No error log yet)\n'
+    printf '\n  %s[r] Refresh  │  [c] Clear Log  │  [q / Esc] Close%s\n' "$C_DIM" "$C_RESET"
+    local ch=""
+    ch="$(read_key_safe || true)"
+    case "$ch" in
+      c|C) "$HOME/.config/debian/tmux-ai-engine.py" clear-errors ;;
+      r|R) continue ;;
+      q|Q|ESC) break ;;
+    esac
+  done
+}
+
 cmd_help() {
   clear
   python3 - <<'PY'
@@ -951,39 +1122,38 @@ def pad(s, w):
     cur = sum(2 if unicodedata.east_asian_width(c) in ("W", "F") else 1 for c in s)
     return s + " " * max(0, w - cur)
 
-print(f"\n  {B}{BLUE}❖ Windows XP tmux 作業系統快捷鍵手冊{R}")
+print(f"\n  {B}{CYAN}✦ AI Multi-Agent tmux Workbench — Quick Reference{R}")
 print(f"  {D}{'─' * 68}{R}")
 
 sections = [
-    ("作業系統入口（點工作列或按快捷鍵）", GREEN, [
-        ("Alt+S / Ctrl+B s / 點左上 ❖ 開始",     "開啟 XP 開始功能表（工作區＋專案＋程式）"),
-        ("Alt+P / Ctrl+B Space / 點右上 ⌘ 面板", "開啟系統控制台（排版 / 外掛 / 快照）"),
-        ("Ctrl+B i / Ctrl+B t / 點右下工作列",   "開啟即時 XP 工作管理員（可轉 htop）"),
-        ("Ctrl+B g",                            "開啟系統自我健檢與一鍵修復滑鼠"),
-        ("Ctrl+B f",                            "開啟專案檔案總管（fd + bat → nvim）"),
+    ("AI Command Center (works in ALL modes & IMEs)", GREEN, [
+        ("F1 / Alt+i / Ctrl+b o",          "✦ Toggle Personal AI Assistant (~/hermes)"),
+        ("F2 / Alt+s / Ctrl+b s",          "✦ AI Hub (live status, timers, remote send/approve)"),
+        ("F3 / Alt+p / Ctrl+b Space",      "⌘ Command Palette (Dual AI, Side Shell, Tools)"),
+        ("F4 / Alt+a / Ctrl+b a",          "▲ Jump Next Waiting / Done / Running AI"),
+        ("Alt+q / Ctrl+b L",               "⇄ Toggle Last Workspace"),
     ]),
-    ("分頁與視窗操作", CYAN, [
-        ("Ctrl+T / Ctrl+B c / 點 [+]",          "開新分頁（停在目前目錄）"),
-        ("Alt+1~9 / Ctrl+B 1~9 / 點分頁",       "跳到第 1～9 個分頁"),
-        ("Alt+R / 雙擊分頁 / 右鍵分頁",         "重新命名分頁"),
-        ("Alt+W / 中鍵分頁 / 點分頁 [×]",       "安全關閉分頁（先確認）"),
-        ("Alt+\\  /  Alt+-  /  Alt+Z",          "左右分割 / 上下分割 / 放大還原"),
-        ("Alt+方向鍵 / 直接點擊 / Alt+=",       "切換窗格 / 平均整理版面"),
+    ("Inside AI Hub (F2)", CYAN, [
+        ("Enter",                          "Switch to workspace & focus AI pane"),
+        ("Ctrl+S / Ctrl+Y / Ctrl+K",       "Remote Send prompt / Approve (Enter) / Stop (Esc)"),
+        ("Ctrl+N / Ctrl+R / Ctrl+X",       "New clean AI workspace / Rename / Kill"),
     ]),
-    ("剪貼簿、抓字與自動快照", PURPLE, [
-        ("滑鼠滾輪往上 / 拖曳 / 雙擊",          "看歷史並即時同步複製到本機剪貼簿"),
-        ("Shift + 滑鼠拖曳",                    "在 agy / nvim 內強制終端選字"),
-        ("Ctrl+B Tab (extrakto) / Ctrl+B u",    "抓畫面路徑／SHA／網址一鍵複製"),
-        ("Ctrl+B Ctrl+s / Ctrl+B Ctrl+r",       "手動存／還原快照（每 15 分鐘自動保存）"),
+    ("Tabs, Panes & Clipboard", PURPLE, [
+        ("Ctrl+t / Alt+1~9 / Alt+w",       "New tab / Switch tab 1-9 / Close tab"),
+        ("Alt+\\  /  Alt+-  /  Alt+z",     "Split right / Split down / Zoom pane"),
+        ("Alt+Arrows / Alt+= / Alt+x",     "Move pane / Balance layout / Close pane"),
+        ("Ctrl+b Tab / Ctrl+b u / Ctrl+b f", "extrakto grab / fzf-url / File explorer"),
+        ("Ctrl+b ^s / Ctrl+b ^r",          "Save / Restore workspace snapshot"),
     ]),
 ]
 
 for title, col, rows in sections:
     print(f"\n  {B}{col}{title}{R}")
     for key, desc in rows:
-        print(f"    {YELLOW}{pad(key, 39)}{R}  {desc}")
+        print(f"    {YELLOW}{pad(key, 34)}{R}  {desc}")
 
-print(f"\n  {D}按任意鍵（或 q / Esc）關閉...{R}")
+print(f"\n  {D}Icons: ✦ agy/gemini  ✻ claude  ◎ codex  ◈ other AI  ✎ nvim  ❯ shell{R}")
+print(f"  {D}Press any key (or q / Esc) to close...{R}")
 PY
   while true; do
     local k=""
@@ -997,6 +1167,18 @@ MODE=""
 CMD_FILE=""
 
 case "${1:-}" in
+  --assistant)
+    cmd_assistant
+    exit 0
+    ;;
+  --assistant-boot)
+    cmd_assistant_boot
+    exit 0
+    ;;
+  --memory)
+    cmd_memory
+    exit 0
+    ;;
   --status)
     shift
     cmd_status "${1:-}" "${2:-}"
@@ -1021,6 +1203,10 @@ case "${1:-}" in
     cmd_doctor "${1:-interactive}"
     exit $?
     ;;
+  --errors)
+    cmd_errors
+    exit 0
+    ;;
   --close-tab)
     shift
     cmd_close_tab "${1:-}"
@@ -1040,7 +1226,7 @@ case "${1:-}" in
     url="${1:-}"
     if [[ -n "$url" ]]; then
       printf '%s' "$url" | tmux load-buffer -w - 2>/dev/null || tmux set-buffer -- "$url"
-      tmux display-message "✓ 已複製網址：$url"
+      tmux display-message "✓ Copied URL: $url"
     fi
     exit 0
     ;;

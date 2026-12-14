@@ -66,13 +66,14 @@ install_dotfiles_and_tmux() {
 
   if [ -d "$PURE_DIR/coo/debian" ]; then
     local f
-    for f in tmux.conf bashrc dialogrc; do
+    for f in tmux.conf bashrc dialogrc assistant-brief.md; do
       [ -f "$PURE_DIR/coo/debian/$f" ] && install_dotfile "$PURE_DIR/coo/debian/$f" "$HOME/.config/debian/$f" 644
     done
-    for f in tmux-hub tmux-session-picker tmux-help tmux-status-git tmux-copy-url; do
+    for f in tmux-hub tmux-ai-engine.py tmux-mcp.py tmux-session-picker tmux-help tmux-status-git tmux-copy-url; do
       [ -f "$PURE_DIR/coo/debian/$f" ] && install_dotfile "$PURE_DIR/coo/debian/$f" "$HOME/.config/debian/$f" 755
     done
   fi
+  mkdir -p -m 700 "$HOME/.local/state/assistant" "$HOME/.local/state/tmux-ai"
 
   [ -f "$PURE_DIR/coo/bin/tmux-net-speed" ] && install_dotfile "$PURE_DIR/coo/bin/tmux-net-speed" "$HOME/.local/bin/tmux-net-speed" 755
   [ -f "$PURE_DIR/coo/.tmux.conf" ] && install_dotfile "$PURE_DIR/coo/.tmux.conf" "$HOME/.tmux.conf" 644
