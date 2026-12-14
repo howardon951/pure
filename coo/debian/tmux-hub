@@ -349,8 +349,7 @@ for ln in sys.argv[1].splitlines():
         })
     elif kind == "proj":
         _, target, pname, pdesc, gs = cols
-        meta = f"({gs})" if gs else pdesc
-        row = f"{MUTED}＋{R} {pad(pname, 15, MUTED)} {pad('launch', 8, MUTED)} {pad(meta, 18, MUTED)}"
+        row = f"{MUTED}＋{R} {pad(pname, 16, MUTED)} {pad('open', 6, MUTED)}"
         proj_rows.append(f"proj\t{target}\t{row}")
 
 def make_win_row(w, urgent=False):
@@ -363,29 +362,29 @@ def make_win_row(w, urgent=False):
     is_ai = bool(ai) or (w["cmd"].strip().lower() in AI_CMDS)
 
     if st == "waiting":
-        icon, st_col, st_txt = f"{PINK}●{R}", PINK + B, f"wait {elapsed}"
+        icon, st_col, st_txt = f"{PINK}●{R}", PINK + B, "wait"
     elif st == "working":
-        icon, st_col, st_txt = f"{SKY}◐{R}", SKY, f"work {elapsed}"
+        icon, st_col, st_txt = f"{SKY}◐{R}", SKY, elapsed or "run"
     elif st == "done":
         icon, st_col, st_txt = f"{MAUVE}✦{R}", MAUVE, "ready"
     elif is_cur_w:
-        icon, st_col, st_txt = f"{LAV}✦{R}", LAV, "active"
+        icon, st_col, st_txt = f"{LAV}●{R}", LAV, "here"
     elif is_ai:
         icon, st_col, st_txt = f"{MUTED}✦{R}", MUTED, "idle"
     else:
-        icon, st_col, st_txt = f"{MUTED}·{R}", MUTED, w["cmd"] or "shell"
+        icon, st_col, st_txt = f"{MUTED}·{R}", MUTED, (w["cmd"] or "sh")[:6]
 
     win_lbl = f"{wi}:{wn}"
     if urgent:
         row = (
-            f"{icon} {pad(f'{ws}:{win_lbl}', 22, PINK + B)} "
-            f"{pad(st_txt, 10, st_col)}"
+            f"{icon} {pad(f'{ws}:{win_lbl}', 19, PINK + B)} "
+            f"{pad(st_txt, 6, st_col)}"
         )
     else:
         name_col = LAV + B if is_cur_w else (TEXT if st in ("waiting", "working", "done") else SUB)
         row = (
             f"  {icon} {pad(win_lbl, 16, name_col)} "
-            f"{pad(st_txt, 10, st_col)} {pad(ws, 10, MUTED)}"
+            f"{pad(st_txt, 6, st_col)}"
         )
     return f"win\t{ws}:{wi}|{pane_id}\t{row}"
 
@@ -420,14 +419,9 @@ for s in sessions:
     else:
         h_icon = f"{MAUVE}✦{R}"
 
-    tag_parts = [f"{s['wins']}w"]
-    if name == "assistant":
-        tag_parts.append("總控")
-    if s["gs"]:
-        tag_parts.append(s["gs"])
-    meta = " · ".join(tag_parts)
+    meta = "總控" if name == "assistant" else (f"{s['wins']}w {s['gs']}" if s["gs"] else f"{s['wins']}w")
     hdr_col = LAV + B if s["is_cur"] else (MAUVE + B if name == "assistant" else TEXT + B)
-    hdr_row = f"{h_icon} {pad(name, 14, hdr_col)} {pad(meta, 26, MUTED)}"
+    hdr_row = f"{h_icon} {pad(name, 14, hdr_col)} {pad(meta, 10, MUTED)}"
     print(f"sess\t{name}|{ai_pane}\t{hdr_row}")
 
     for w in sess_windows.get(name, []):
@@ -791,7 +785,7 @@ else:
         print(f"{MUTED}✦ 無法讀取目標：{target}{R}")
     else:
         pid = sel["pane_id"]
-        rc_c, cap = run_cmd(["tmux", "capture-pane", "-e", "-p", "-J", "-t", pid, "-S", "-120"], 1.2)
+        rc_c, cap = run_cmd(["tmux", "capture-pane", "-e", "-p", "-J", "-t", pid, "-S", "-160"], 1.2)
         cap = cap if rc_c == 0 else ""
         cap_plain = ANSI_RE.sub("", cap)
 
@@ -833,7 +827,7 @@ else:
 
         # Section 2: Core Substantive Progress (flush-left, paragraph breaks preserved, ANSI + per-line reset)
         print()
-        real_lines = clean_progress_lines(cap, limit=30)
+        real_lines = clean_progress_lines(cap, limit=34)
         if real_lines:
             for ln in real_lines:
                 if not ln:
@@ -940,38 +934,112 @@ cmd_workspace() {
   # Disable XON/XOFF flow control so Ctrl+S works cleanly in fzf
   [[ -t 0 ]] && stty -ixon 2>/dev/null || true
 
+  local ws_sock_dir="" ws_sock="" ws_ticker_pid="" last_sel_key=""
+  __ws_cleanup() {
+    if [[ -n "${ws_ticker_pid:-}" ]]; then
+      kill "$ws_ticker_pid" 2>/dev/null || true
+      wait "$ws_ticker_pid" 2>/dev/null || true
+      ws_ticker_pid=""
+    fi
+    if [[ -n "${ws_sock:-}" ]]; then
+      rm -f -- "$ws_sock" 2>/dev/null || true
+      ws_sock=""
+    fi
+    if [[ -n "${ws_sock_dir:-}" && -d "$ws_sock_dir" ]]; then
+      rm -rf -- "$ws_sock_dir" 2>/dev/null || true
+      ws_sock_dir=""
+    fi
+  }
+  trap '__ws_cleanup' EXIT HUP INT TERM
+
   while true; do
     local rows
     rows="$(build_workspace_rows "$mode")"
     if [[ -z "$rows" ]]; then
+      __ws_cleanup
       prompt_new_workspace "$mode" "$cmd_file" && exit 0 || exit 0
     fi
 
-    local expect_keys="n,ctrl-n,r,ctrl-r,x,ctrl-x"
-    local hint="j/k 上下 │ l/Enter 進入 │ h/q 關閉 │ J/K 捲右欄 │ n 新增 │ r 改名 │ x 關閉"
+    local expect_keys="i,s,ctrl-s,n,ctrl-n,r,ctrl-r,x,ctrl-x"
+    local hint="j/k 上下 │ i 傳令 │ l 進入 │ h/q 關閉 │ 滾輪/J/K 捲右欄 │ n 新增 │ x 關閉"
     if [[ "$mode" == "--popup" ]]; then
-      expect_keys="p,ctrl-p,s,ctrl-s,y,ctrl-y,ctrl-k,n,ctrl-n,r,ctrl-r,x,ctrl-x"
-      hint="j/k 上下 │ l/Enter 進入 │ h/q 關閉 │ J/K 捲右欄 │ s 傳令 │ y 放行 │ p 工具"
+      expect_keys="i,s,ctrl-s,p,ctrl-p,y,ctrl-y,ctrl-k,n,ctrl-n,r,ctrl-r,x,ctrl-x"
+      hint="j/k 上下 │ i 傳令 │ l 進入 │ h/q 關閉 │ 滾輪/J/K 捲右欄 │ y 放行 │ p 工具"
     fi
 
-    local out key sel_line kind target
-    out="$(
-      printf '%s\n' "$rows" | fzf \
-        "${FZF_THEME[@]}" \
-        --no-input \
-        --wrap-sign='' \
-        --delimiter=$'\t' \
-        --with-nth=3 \
-        --header="$hint" \
-        --bind='j:down,k:up,l:accept,h:abort,q:abort,g:first,G:last,J:preview-down,K:preview-up,ctrl-d:preview-half-page-down,ctrl-u:preview-half-page-up' \
-        --preview="bash $(printf '%q' "$self") --live-board {1} {2}" \
-        --preview-window='right,58%,border-left,wrap' \
-        --expect="$expect_keys"
-    )" || exit 0
+    # Private 0700 socket dir for fzf --listen live preview ticker (zero leftover on exit)
+    __ws_cleanup
+    ws_sock_dir="$(mktemp -d -t tmux-hub-fzf.XXXXXX)"
+    chmod 0700 "$ws_sock_dir" 2>/dev/null || true
+    ws_sock="${TMUX_HUB_SOCK_OVERRIDE:-$ws_sock_dir/fzf.sock}"
+    local sock="$ws_sock"
+    local out_file="$ws_sock_dir/out"
+    rm -f -- "$sock" "$out_file" 2>/dev/null || true
 
+    # Preserve cursor on the same row after inline Vim `i` send / approve
+    local start_bind=""
+    if [[ -n "$last_sel_key" ]]; then
+      local pos_n=""
+      pos_n="$(printf '%s\n' "$rows" | awk -F '\t' -v k="$last_sel_key" '($1 "\t" $2) == k { print NR; exit }')"
+      if [[ "$pos_n" =~ ^[0-9]+$ ]] && ((pos_n > 1)); then
+        start_bind=",start:pos(${pos_n})"
+      fi
+    fi
+
+    # Lightweight live-preview ticker (2s refresh-preview, dies immediately when fzf closes)
+    (
+      trap - ERR
+      parent_pid=$$
+      sleep_pid=""
+      trap '[[ -n "$sleep_pid" ]] && kill "$sleep_pid" 2>/dev/null || true; exit 0' TERM INT HUP
+      for _ in 1 2 3 4 5 6 7 8 9 10 11 12; do
+        [[ -S "$sock" ]] && break
+        kill -0 "$parent_pid" 2>/dev/null || exit 0
+        sleep 0.25 &
+        sleep_pid=$!
+        wait "$sleep_pid" 2>/dev/null || true
+      done
+      while [[ -S "$sock" ]]; do
+        sleep 2 &
+        sleep_pid=$!
+        wait "$sleep_pid" 2>/dev/null || true
+        [[ -S "$sock" ]] || break
+        kill -0 "$parent_pid" 2>/dev/null || break
+        curl --unix-socket "$sock" -s -o /dev/null -m 1 -X POST http://localhost -d 'refresh-preview' 2>/dev/null || break
+      done
+    ) </dev/null >/dev/null 2>&1 &
+    ws_ticker_pid=$!
+
+    local fzf_rc=0
+    printf '%s\n' "$rows" | fzf \
+      "${FZF_THEME[@]}" \
+      --margin=0,0 \
+      --padding=0,1 \
+      --listen="$sock" \
+      --no-input \
+      --wrap-sign='' \
+      --delimiter=$'\t' \
+      --with-nth=3 \
+      --header="$hint" \
+      --bind="j:down,k:up,l:accept,h:abort,q:abort,g:first,G:last,J:preview-down,K:preview-up,ctrl-d:preview-half-page-down,ctrl-u:preview-half-page-up,R:refresh-preview${start_bind}" \
+      --preview="bash $(printf '%q' "$self") --live-board {1} {2}" \
+      --preview-window='right,72%,border-left,wrap,follow' \
+      --expect="$expect_keys" \
+      >"$out_file" || fzf_rc=$?
+
+    local out=""
+    [[ -f "$out_file" ]] && out="$(cat "$out_file")"
+    __ws_cleanup
+
+    if [[ "$fzf_rc" -ne 0 || -z "$out" ]]; then
+      exit 0
+    fi
+
+    local key sel_line kind target
     key="$(printf '%s\n' "$out" | sed -n '1p')"
     sel_line="$(printf '%s\n' "$out" | sed -n '2p')"
     IFS=$'\t' read -r kind target _ <<<"$sel_line"
+    last_sel_key="${kind}	${target}"
 
     local sname="$target" win_ref="" pane_id="" tgt_pane="" disp_lbl="$target"
     if [[ "$kind" == "win" ]]; then
@@ -995,13 +1063,15 @@ cmd_workspace() {
         cmd_palette
         exit 0
         ;;
-      s|ctrl-s)
+      i|s|ctrl-s)
         [[ "$kind" == "sess" || "$kind" == "win" ]] || continue
+        printf '\033[2J\033[H'
+        printf '\n  %s%s✦ Insert → [%s]%s\n' "$C_BOLD" "$C_PURPLE" "$disp_lbl" "$C_RESET"
+        printf '  %s輸入指令按 Enter 立即送出（留空返回 Alt+s 即時監看）:%s\n\n  %s❯%s ' "$C_DIM" "$C_RESET" "$C_CYAN" "$C_RESET"
         local msg=""
-        printf '\n  %s✦ 傳送指令至 [%s]%s (留空取消): ' "$C_PURPLE" "$disp_lbl" "$C_RESET"
         IFS= read -r msg || continue
         [[ -z "$msg" ]] && continue
-        "$HOME/.config/debian/tmux-ai-engine.py" send "$tgt_pane" "$msg" >/dev/null 2>&1 || true
+        printf '%s' "$msg" | "$HOME/.config/debian/tmux-ai-engine.py" send "$tgt_pane" --stdin >/dev/null 2>&1 || true
         ;;
       y|ctrl-y)
         [[ "$kind" == "sess" || "$kind" == "win" ]] || continue
