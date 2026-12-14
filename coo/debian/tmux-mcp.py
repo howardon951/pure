@@ -463,6 +463,20 @@ def tool_toast(args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
     return {"ok": True, "message": message, "duration_ms": duration_ms}, False
 
 
+def tool_chief_notify(args: dict[str, Any]) -> tuple[dict[str, Any], bool]:
+    summary = str(args.get("summary") or "").strip()
+    if not summary:
+        return {"error": "summary is required"}, True
+    try:
+        duration_ms = max(500, min(int(args.get("duration_ms") or 3500), 15000))
+    except (TypeError, ValueError):
+        return {"error": "duration_ms must be an integer"}, True
+    rc, _, err = run_engine(["chief-notify", summary, str(duration_ms)], timeout=5.0)
+    if rc != 0:
+        return {"error": err.strip() or f"chief-notify failed (rc={rc})"}, True
+    return {"ok": True, "summary": summary, "duration_ms": duration_ms}, False
+
+
 TOOLS = [
     {
         "name": "tmux_status",
@@ -665,6 +679,18 @@ TOOLS = [
             "required": ["message"],
         },
     },
+    {
+        "name": "tmux_chief_notify",
+        "description": "Send a centered top-bar Chief notification AND light the persistent '● Chief' unread lamp when the user is viewing another window.",
+        "inputSchema": {
+            "type": "object",
+            "properties": {
+                "summary": {"type": "string", "description": "Concise 1-line summary (e.g. 'livepilot P0-P4 已完成部署')."},
+                "duration_ms": {"type": "integer", "description": "Toast display duration in milliseconds (default 3500, 500..15000)."},
+            },
+            "required": ["summary"],
+        },
+    },
 ]
 
 DISPATCH = {
@@ -682,6 +708,7 @@ DISPATCH = {
     "tmux_dismiss": tool_dismiss,
     "tmux_fleet": tool_fleet,
     "tmux_toast": tool_toast,
+    "tmux_chief_notify": tool_chief_notify,
 }
 
 

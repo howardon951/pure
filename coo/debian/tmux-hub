@@ -1113,9 +1113,11 @@ cmd_assistant() {
   if [[ "$cur_s" == "assistant" ]]; then
     if [[ "$cur_w" != "1" ]]; then
       tmux select-window -t "=assistant:1" 2>/dev/null || true
+      ("$HOME/.config/debian/tmux-ai-engine.py" chief-read &>/dev/null &) || true
       toast_msg "✦ Chief of Staff" 2500
       return 0
     fi
+    ("$HOME/.config/debian/tmux-ai-engine.py" chief-read &>/dev/null &) || true
     if [[ "${win_cnt:-1}" -gt 1 ]]; then
       tmux last-window 2>/dev/null || tmux switch-client -l 2>/dev/null || toast_msg "✦ Already in Chief" 2500
     else
@@ -1127,6 +1129,7 @@ cmd_assistant() {
   ensure_assistant_session
   tmux switch-client -t "=assistant"
   tmux select-window -t "=assistant:1" 2>/dev/null || true
+  ("$HOME/.config/debian/tmux-ai-engine.py" chief-read &>/dev/null &) || true
   toast_msg "✦ 切換至 Chief of Staff" 2500
 }
 
@@ -1138,6 +1141,7 @@ cmd_assistant_boot() {
 
 cmd_chief_popup() {
   ("$HOME/.config/debian/tmux-ai-engine.py" track chief_popup &>/dev/null &) || true
+  ("$HOME/.config/debian/tmux-ai-engine.py" chief-read &>/dev/null &) || true
   ensure_assistant_session
   if ! has_session "chief-popup"; then
     tmux new-session -d -t "=assistant" -s "chief-popup"

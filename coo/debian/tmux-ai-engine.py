@@ -26,6 +26,7 @@ import unicodedata
 
 AI_CMDS = {"agy", "claude", "codex", "gemini", "opencode", "aider"}
 STATE_FILE = f"/tmp/tmux-ai-state-{os.getuid()}.json"
+CHIEF_UNREAD_FILE = f"/tmp/chief-unread-{os.getuid()}.json"
 LOG_DIR = os.path.join(os.path.expanduser("~"), ".local", "state", "tmux-ai")
 ERROR_LOG = os.path.join(LOG_DIR, "errors.log")
 USAGE_LOG = os.path.join(LOG_DIR, "usage.log")
@@ -269,6 +270,72 @@ def cmd_toast(message, duration_ms=3500):
     if not show_toast(message, duration_ms):
         print("Error: failed to display toast", file=sys.stderr)
         sys.exit(1)
+
+
+def is_viewing_chief():
+    rc, out = run_tmux("list-clients", "-F", "#{client_session}\t#{window_index}")
+    if rc != 0 or not out.strip():
+        return False
+    for ln in out.splitlines():
+        parts = ln.split("\t")
+        if len(parts) < 2:
+            continue
+        sess, widx = parts[0].strip(), parts[1].strip()
+        if sess == "chief-popup" or (sess == "assistant" and widx == "1"):
+            return True
+    return False
+
+
+def cmd_chief_notify(summary, duration_ms=3500):
+    clean = re.sub(r"[\r\n]+", " ", (summary or "").strip()).replace("✓", "✦")
+    if not clean:
+        print("Error: summary required", file=sys.stderr)
+        sys.exit(1)
+    toast_text = clean if clean.startswith("✦") else f"✦ {clean}"
+    show_toast(toast_text, duration_ms)
+
+    if is_viewing_chief():
+        return
+
+    count = 1
+    try:
+        if os.path.isfile(CHIEF_UNREAD_FILE):
+            with open(CHIEF_UNREAD_FILE, "r", encoding="utf-8") as f:
+                old = json.load(f)
+                if isinstance(old, dict):
+                    count = int(old.get("count", 0)) + 1
+    except Exception:
+        count = 1
+
+    payload = json.dumps(
+        {"count": count, "summary": clean, "ts": int(time.time())},
+        ensure_ascii=False,
+    ).encode("utf-8")
+    tmp = f"{CHIEF_UNREAD_FILE}.{os.getpid()}.tmp"
+    try:
+        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            os.write(fd, payload)
+        finally:
+            os.close(fd)
+        os.replace(tmp, CHIEF_UNREAD_FILE)
+    except Exception:
+        try:
+            if os.path.exists(tmp):
+                os.unlink(tmp)
+        except OSError:
+            pass
+    run_tmux("refresh-client", "-S")
+
+
+def cmd_chief_read():
+    try:
+        if os.path.exists(CHIEF_UNREAD_FILE):
+            os.unlink(CHIEF_UNREAD_FILE)
+    except OSError:
+        pass
+    run_tmux("refresh-client", "-S")
 
 
 def is_ai_pane_fast(cmd, title, prev_known):
@@ -521,6 +588,8 @@ def scan_all(notify=False):
 
         elapsed = now - since
         idle_output_sec = max(0, int(now - last_change_t))
+        last_progress_t = float(prev.get("last_progress_t", 0.0))
+        last_progress_hash = prev.get("last_progress_hash", "")
         new_panes[pane_id] = {
             "status": final_status,
             "raw": raw_status,
@@ -529,6 +598,8 @@ def scan_all(notify=False):
             "since": since,
             "output_hash": out_hash,
             "last_change_t": last_change_t,
+            "last_progress_t": last_progress_t,
+            "last_progress_hash": last_progress_hash,
             "last_err": last_err,
             "updated": now,
         }
@@ -553,8 +624,11 @@ def scan_all(notify=False):
                 "active": pane_id in active_panes,
                 "elapsed": int(elapsed),
                 "elapsed_str": fmt_elapsed(elapsed),
+                "output_hash": out_hash,
                 "last_change_t": last_change_t,
                 "idle_output_sec": idle_output_sec,
+                "last_progress_t": last_progress_t,
+                "last_progress_hash": last_progress_hash,
                 "snippet": snippet,
             }
         )
@@ -580,7 +654,20 @@ def scan_all(notify=False):
 
 def cmd_status():
     agents = scan_all(notify=True)
+
+    chief_prefix = ""
+    if os.path.isfile(CHIEF_UNREAD_FILE):
+        if is_viewing_chief():
+            try:
+                os.unlink(CHIEF_UNREAD_FILE)
+            except OSError:
+                pass
+        else:
+            chief_prefix = "#[range=user|chief_open fg=#f38ba8,bg=#181825]● #[fg=#cba6f7]Chief#[norange fg=#6c7086,bg=#181825]  "
+
     if not agents:
+        if chief_prefix:
+            sys.stdout.write(chief_prefix)
         return
 
     total = len(agents)
@@ -594,13 +681,13 @@ def cmd_status():
             out += f" #[fg=#f38ba8]· {waiting}!"
         if working:
             out += f" #[fg=#89dceb]· {working}"
-        sys.stdout.write(f"#[range=user|ai_jump]{out}#[norange fg=#6c7086,bg=#181825] ")
+        sys.stdout.write(f"{chief_prefix}#[range=user|ai_jump]{out}#[norange fg=#6c7086,bg=#181825] ")
     elif done:
         sys.stdout.write(
-            f"#[range=user|ai_jump]#[fg=#cba6f7,bg=#181825]✦ #[fg=#b4befe]{total} AI#[fg=#cba6f7]·#[norange fg=#6c7086,bg=#181825] "
+            f"{chief_prefix}#[range=user|ai_jump]#[fg=#cba6f7,bg=#181825]✦ #[fg=#b4befe]{total} AI#[fg=#cba6f7]·#[norange fg=#6c7086,bg=#181825] "
         )
     else:
-        sys.stdout.write(f"#[range=user|ai_hub fg=#b4befe,bg=#181825]✦ {total} AI#[norange fg=#6c7086,bg=#181825] ")
+        sys.stdout.write(f"{chief_prefix}#[range=user|ai_hub fg=#b4befe,bg=#181825]✦ {total} AI#[norange fg=#6c7086,bg=#181825] ")
 
 
 def cmd_jump():
@@ -1556,10 +1643,12 @@ def cmd_usage(days=7, as_json=False):
         print("  ✦ None detected")
 
 
-def _detect_watch_event(baseline, current_agents, cap_by_pane, now):
+def _detect_watch_event(baseline, current_agents, cap_by_pane, now, progress_interval=180.0):
     """Evaluate worker transitions against baseline; returns (event_dict_or_None, updated_baseline).
-    STALLED requires status == working AND screen unchanged (now - last_change_t) >= STALLED_SECONDS (180s).
-    Anti-repeat: panes already WAITING or STALLED at baseline do not re-trigger on re-arm.
+    - STALLED: status == working AND screen unchanged (now - last_change_t) >= STALLED_SECONDS (180s).
+    - PROGRESS: status == working AND actively changing (idle_out < STALLED_SECONDS) AND
+                working >= progress_interval AND (now - last_progress_t) >= progress_interval AND output_hash changed.
+    - Anti-repeat: panes already WAITING or STALLED at baseline do not re-trigger on re-arm.
     """
     next_base = dict(baseline)
     for a in current_agents:
@@ -1573,16 +1662,21 @@ def _detect_watch_event(baseline, current_agents, cap_by_pane, now):
         last_change_t = float(a.get("last_change_t", now - int(a.get("idle_output_sec", 0))))
         idle_out = max(0.0, now - last_change_t)
         cap = cap_by_pane.get(pid, "")
+        out_hash = a.get("output_hash") or (compute_output_hash(cap) if cap else "")
         err_line = detect_error_line(cap) if cap else ""
         recent = clean_substantive_lines(cap, 12) if cap else []
 
         prev = baseline.get(pid)
         if prev is None:
             work_start = (now - el) if st == "working" else now
+            lp_t = float(a.get("last_progress_t", 0.0)) or work_start
+            lp_h = a.get("last_progress_hash") or out_hash
             next_base[pid] = {
                 "status": st,
                 "work_start": work_start,
                 "last_change_t": last_change_t,
+                "last_progress_t": lp_t,
+                "last_progress_hash": lp_h,
                 "last_err": err_line,
                 "stalled_reported": (st == "working" and idle_out >= STALLED_SECONDS),
                 "waiting_reported": (st == "waiting"),
@@ -1610,6 +1704,11 @@ def _detect_watch_event(baseline, current_agents, cap_by_pane, now):
         prev_err = prev.get("last_err", "")
         stalled_rep = bool(prev.get("stalled_reported", False))
         waiting_rep = bool(prev.get("waiting_reported", False))
+        lp_t = float(prev.get("last_progress_t", work_start))
+        lp_h = prev.get("last_progress_hash", "")
+        if st != "working":
+            lp_t = now
+            lp_h = out_hash
 
         event_payload = None
         if st == "waiting" and not waiting_rep:
@@ -1658,11 +1757,34 @@ def _detect_watch_event(baseline, current_agents, cap_by_pane, now):
                 "detail": f"screen unchanged >= {STALLED_SECONDS}s",
                 "recent_lines": recent,
             }
+        elif (
+            progress_interval > 0
+            and st == "working"
+            and idle_out < STALLED_SECONDS
+            and (now - work_start) >= progress_interval
+            and (now - lp_t) >= progress_interval
+            and out_hash
+            and out_hash != lp_h
+        ):
+            lp_t = now
+            lp_h = out_hash
+            event_payload = {
+                "event": "PROGRESS",
+                "target": a["target"],
+                "window_name": a["window_name"],
+                "session": sess,
+                "pane_id": pid,
+                "elapsed_str": fmt_elapsed(now - work_start),
+                "detail": a.get("snippet") or "long task making progress",
+                "recent_lines": recent,
+            }
 
         next_base[pid] = {
             "status": st,
             "work_start": work_start,
             "last_change_t": last_change_t,
+            "last_progress_t": lp_t,
+            "last_progress_hash": lp_h,
             "last_err": err_line,
             "stalled_reported": stalled_rep if (st == "working" and idle_out >= STALLED_SECONDS) else False,
             "waiting_reported": waiting_rep if st == "waiting" else False,
@@ -1674,9 +1796,10 @@ def _detect_watch_event(baseline, current_agents, cap_by_pane, now):
 
 
 def cmd_wait_event(args):
-    """Event-driven local supervisor: block until a worker triggers DONE/WAITING/ERROR/STALLED or timeout (rc=124)."""
+    """Event-driven local supervisor: block until a worker triggers DONE/WAITING/ERROR/STALLED/PROGRESS or timeout (rc=124)."""
     timeout_s = 600.0
     interval_s = 2.0
+    progress_interval_s = 180.0
 
     i = 0
     while i < len(args):
@@ -1692,6 +1815,12 @@ def cmd_wait_event(args):
             i += 2
         elif tok.startswith("--interval="):
             interval_s = max(0.5, float(tok.split("=", 1)[1]))
+            i += 1
+        elif tok == "--progress-interval" and i + 1 < len(args):
+            progress_interval_s = max(0.0, float(args[i + 1]))
+            i += 2
+        elif tok.startswith("--progress-interval="):
+            progress_interval_s = max(0.0, float(tok.split("=", 1)[1]))
             i += 1
         else:
             i += 1
@@ -1723,10 +1852,16 @@ def cmd_wait_event(args):
         last_change_t = float(a.get("last_change_t", now0))
         idle_out = max(0.0, now0 - last_change_t)
         cap = init_caps.get(pid, "")
+        out_hash = a.get("output_hash") or (compute_output_hash(cap) if cap else "")
+        work_start = (now0 - el) if st == "working" else now0
+        lp_t = float(a.get("last_progress_t", 0.0)) or work_start
+        lp_h = a.get("last_progress_hash") or out_hash
         baseline[pid] = {
             "status": st,
-            "work_start": (now0 - el) if st == "working" else now0,
+            "work_start": work_start,
             "last_change_t": last_change_t,
+            "last_progress_t": lp_t,
+            "last_progress_hash": lp_h,
             "last_err": detect_error_line(cap) if cap else "",
             "stalled_reported": (st == "working" and idle_out >= STALLED_SECONDS),
             "waiting_reported": (st == "waiting"),
@@ -1738,13 +1873,18 @@ def cmd_wait_event(args):
             print(json.dumps({"event": "timeout", "timeout": int(timeout_s)}, ensure_ascii=False))
             sys.exit(124)
         time.sleep(min(interval_s, remaining))
-        if time.monotonic() >= deadline:
-            # Final poll right at deadline before timing out
-            pass
         cur_agents = scan_all(notify=False)
         cur_caps = capture_workers(cur_agents)
-        ev, baseline = _detect_watch_event(baseline, cur_agents, cur_caps, time.time())
+        now_cur = time.time()
+        ev, baseline = _detect_watch_event(baseline, cur_agents, cur_caps, now_cur, progress_interval=progress_interval_s)
         if ev is not None:
+            if ev.get("event") == "PROGRESS":
+                st_data = load_state()
+                p_entry = st_data.get("panes", {}).get(ev["pane_id"])
+                if isinstance(p_entry, dict):
+                    p_entry["last_progress_t"] = now_cur
+                    p_entry["last_progress_hash"] = baseline.get(ev["pane_id"], {}).get("last_progress_hash", "")
+                    save_state(st_data)
             print(json.dumps(ev, ensure_ascii=False))
             sys.exit(0)
         if time.monotonic() >= deadline:
@@ -1836,6 +1976,16 @@ def main():
         else:
             msg = " ".join(sys.argv[2:])
         cmd_toast(msg, dur)
+    elif sub == "chief-notify" and len(sys.argv) >= 3:
+        dur = 3500
+        if len(sys.argv) >= 4 and sys.argv[-1].isdigit():
+            dur = int(sys.argv[-1])
+            msg = " ".join(sys.argv[2:-1])
+        else:
+            msg = " ".join(sys.argv[2:])
+        cmd_chief_notify(msg, dur)
+    elif sub == "chief-read":
+        cmd_chief_read()
     elif sub == "wait-event":
         cmd_wait_event(sys.argv[2:])
     elif sub == "dismiss" and len(sys.argv) >= 3:
@@ -1851,7 +2001,8 @@ def main():
         print(
             "Usage: tmux-ai-engine.py [status|jump|json|inspect [session] [--lines N] [--json]|"
             "read <target> [lines]|audit [--json]|fleet [--remote] [--json]|track <event> [detail]|"
-            "usage [days] [--json]|toast <msg> [ms]|wait-event [--timeout N] [--interval N]|mark-read|send|approve|cancel|"
+            "usage [days] [--json]|toast <msg> [ms]|chief-notify <msg> [ms]|chief-read|"
+            "wait-event [--timeout N] [--interval N] [--progress-interval N]|mark-read|send|approve|cancel|"
             "dispatch <session> <window> <dir> <cli> [prompt]|capture <target> [lines]|dismiss <target>|"
             "log|errors|clear-errors]",
             file=sys.stderr,

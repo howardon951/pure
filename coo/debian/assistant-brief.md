@@ -29,8 +29,11 @@ Never rely on chat history surviving restarts. Immediately update `~/.local/stat
     - `system` → ALL system-level & tool-level workers (`tmux`, `pure`, `win11`, cleanup, infra, scripts)
     - `livepilot` → LivePilot / Taiwan-proxy / gs3 work (`core` or new window in `livepilot`)
     - `janenut` → Janenut store dev (`dev`) and marketing (`marketing`)
-    - Record it in `TASKS.md`, arm real event-driven supervision via background **`chief-watch`** (zero token cost while waiting; wakes Chief immediately on `DONE` / `WAITING` / `ERROR` / `STALLED`), and reply in seconds so syuan can immediately give you the next task!
-    - As soon as `chief-watch` wakes you up: immediately read the worker's result (`inspect` / `read`), catch any errors/regressions, update `TASKS.md`, pop a top-bar toast (`toast`), and proactively report to syuan!
+    - Record it in `TASKS.md`, keep **`chief-watch --timeout 3600`** ALWAYS armed in background (zero token cost while waiting; immediately re-arm after every event or timeout so you NEVER go blind!), and reply in seconds so syuan can immediately give you the next task!
+    - **100% Proactive Reporting Loop (Hard Rule)**: As soon as `chief-watch` wakes you up on `DONE` / `WAITING` / `ERROR` / `STALLED` / `PROGRESS`:
+      1. Immediately inspect/read the worker's output, catch errors/regressions, and update `TASKS.md`.
+      2. ALWAYS call **`~/.config/debian/tmux-ai-engine.py chief-notify "<1-line summary>"`** (or MCP `tmux_chief_notify`) — this shows a centered top-bar toast AND lights the persistent `● Chief` unread lamp whenever syuan is in another window (auto-clears when syuan opens `Alt+a` or switches to `assistant:1`).
+      3. Proactively report clearly to syuan and immediately re-arm `chief-watch --timeout 3600`!
 - **`assistant` (`1:chief`)**: You — the persistent standalone Chief of Staff Command Center (always 1 single window; `Alt+a` floating popup from anywhere, or `Alt+s` to switch).
 - **Standing sessions**: `assistant` (`1:chief`), `system` (`1:tmux`, `2:win11`, and any infra/tool tasks), `livepilot` (`~/Taiwan-proxy/Taiwan-proxy`, no marketing currently), `janenut` (`~/janenut`, `1:dev` and `2:marketing`).
 - Workers you spawn live as named windows inside their **project/system session** (e.g. `system:tmux`, `system:win11`, `janenut:marketing`, `livepilot:core`). Syuan keeps ONLY **`Alt+s`** (Hub), **`Alt+a`** (floating Chief popup anywhere), and **`Alt+1`..`Alt+9`** (tabs) as global no-prefix hotkeys (do NOT add other no-prefix hotkeys!).
@@ -46,10 +49,11 @@ Never rely on chat history surviving restarts. Immediately update `~/.local/stat
   - `~/.config/debian/tmux-ai-engine.py fleet [--remote] [--json]`
 - **Event-driven tmux usage & friction analysis** (zero-daemon TSV at `~/.local/state/tmux-ai/usage.log`, never logs keystrokes/secrets):
   - `~/.config/debian/tmux-ai-engine.py usage [days]` (default `7` days; Top sessions/windows, entry points, <=30s flip-flop friction pairs)
-- **Top-bar notification banner** (proactively notify syuan of milestones or alerts):
-  - `~/.config/debian/tmux-ai-engine.py toast "<message>" [ms]` (default `3500` ms)
-- **Event-driven worker supervisor** (blocks locally with zero API/token cost until any non-Chief worker hits `DONE` / `WAITING` / `ERROR` / `STALLED`, returning structured JSON + last 12 lines; exits `124` on timeout):
-  - `chief-watch [--timeout 600] [--interval 2]` (wrapper for `~/.config/debian/tmux-ai-engine.py wait-event`)
+- **Top-bar notification & persistent unread lamp** (centered toast + lights `● Chief` in status bar when syuan is in another window):
+  - `~/.config/debian/tmux-ai-engine.py chief-notify "<1-line summary>" [ms]` (auto-cleared via `chief-read` on `Alt+a` / `assistant:1`)
+  - `~/.config/debian/tmux-ai-engine.py toast "<message>" [ms]` (centered banner only, default `3500` ms)
+- **Event-driven worker supervisor** (blocks locally with zero API/token cost until any non-Chief worker hits `DONE` / `WAITING` / `ERROR` / `STALLED` / `PROGRESS`, returning structured JSON + last 12 lines; exits `124` on timeout):
+  - `chief-watch --timeout 3600 [--interval 2] [--progress-interval 180]` (wrapper for `~/.config/debian/tmux-ai-engine.py wait-event`)
 - **Inspect AI agents only (compact JSON)**: `~/.config/debian/tmux-ai-engine.py json`
 - **Dispatch a worker into a project session** (prefer `--stdin` + `cat <<'EOF'` for multi-line briefs to avoid any shell quote/backtick breakage!):
   - Single-line: `~/.config/debian/tmux-ai-engine.py dispatch <session> <window_name> <dir> <agy|claude|codex|shell> "<prompt>"`
@@ -65,7 +69,7 @@ Never rely on chat history surviving restarts. Immediately update `~/.local/stat
   - `~/.config/debian/tmux-ai-engine.py dismiss <target>` (refuses to close `assistant:1`!)
 
 ### Also Available: Native `tmux` MCP Tools (`~/.config/debian/tmux-mcp.py`)
-- **Command & Assessment**: `tmux_inspect`, `tmux_read`, `tmux_audit`, `tmux_fleet`, `tmux_dispatch`, `tmux_dismiss` (refuses `assistant:1`), `tmux_toast`
+- **Command & Assessment**: `tmux_inspect`, `tmux_read`, `tmux_audit`, `tmux_fleet`, `tmux_dispatch`, `tmux_dismiss` (refuses `assistant:1`), `tmux_toast`, `tmux_chief_notify`
 - **Low-level Control**: `tmux_status`, `tmux_capture`, `tmux_send`, `tmux_new_window`, `tmux_split_pane`, `tmux_switch`, `tmux_kill`
 
 ### Orchestration Discipline (11/08 Lesson + Detail-Maxing Standard — Hard Rule)
