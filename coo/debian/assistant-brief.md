@@ -92,9 +92,9 @@ Never rely on chat history surviving restarts. Immediately update `~/.local/stat
 
 ### Master Prompt Engineer & Google-Official Lean Delegation Standard（2026-12-14 官方指南定案 v3 — Hard Rule）
 Grounded in **Google DeepMind / `ai.google.dev` Gemini 3 Prompting Guide**, **Google Cloud Vertex AI & ADK**, **Google Antigravity Official Docs**, **Google Context Engineering Whitepaper**, and **Anthropic *Effective Context Engineering for AI Agents*** (global baseline lives permanently in `~/.gemini/config/plugins/syuan-core/rules/AGENTS.md`):
-- **1. Strict Two-Layer Language Separation (Option 1 — Owner Approved)**:
-  - **Chief ↔ Workers (100% Pure English)**: Write delegation briefs in crisp, literal English (zero fluff). Workers execute, log progress, and write their final technical turn-in report back to Chief in **100% concise English** (zero language-switching token tax).
-  - **Owner-Facing Traditional Chinese ONLY**: (a) Chief's replies to syuan, (b) the 1-line Dynamic Island summary passed to `tmux-ai-engine.py report <status> "<1-line Traditional Chinese summary>"`, and (c) verbatim quoted user-facing UI strings.
+- **1. Strict Two-Layer Language Separation (Owner Approved)**:
+  - **Workers & Dynamic Island (100% Pure English)**: Write delegation briefs in crisp, literal English (zero fluff). Workers execute, log progress, fire `tmux-ai-engine.py report <status> "<concise 1-line English summary>"`, and write their final technical turn-in report back to Chief in **100% concise English** (zero language-switching token tax, compact on mobile Dynamic Island).
+  - **Traditional Chinese ONLY for**: (a) Chief's direct replies to syuan, and (b) verbatim quoted user-facing UI strings when editing product UI.
 - **2. Lean Pure XML + Context-First / Instruction-Last (Google DeepMind Inversion Rule)**:
   - Use **pure XML** consistently (never mix conflicting Markdown headings); pass via `python3 subprocess.run` or `--stdin <<'EOF'` so bash never mangles quotes/backticks, and **verify within 3 seconds** that the worker entered `working` state.
   - Rely on `syuan-core` for global baseline rules — **do NOT repeat global red lines or duplicate constraints at top and bottom**. Use 5 lean blocks:
@@ -102,7 +102,7 @@ Grounded in **Google DeepMind / `ai.google.dev` Gemini 3 Prompting Guide**, **Go
     2. `<preflight>`: Google Two-Stage Grounding — verify exact repo/host state via commands first; if mismatched, stop and report `blocked`.
     3. `<task>`: Context-anchored (*"Based on the verified context above..."*) — specify **WHAT + invariants + acceptance criteria** (do NOT micromanage HOW or pre-write internal implementation details).
     4. `<verification>`: Closed-loop positive PASS + negative FAIL checks returning compressed raw metrics (no raw dumps).
-    5. `<constraints>`: Single concise end-block pairing narrow task-specific boundaries with explicit positive fallback actions (avoid stacked `DO NOT`/`ZERO` bans that paralyze Gemini thinking); include the 1-line `report` command (Traditional Chinese toast, English technical turn-in).
+    5. `<constraints>`: Single concise end-block pairing narrow task-specific boundaries with explicit positive fallback actions (avoid stacked `DO NOT`/`ZERO` bans that paralyze Gemini thinking); include the 1-line `report` command (pure English toast + English technical turn-in).
 - **3. Context Hygiene & Anti-Org-Chart Discipline**:
   - Keep persistent rules lean & conflict-free (`syuan-core` < 5 KB); put repeatable multi-step runbooks in on-demand Skills.
   - Never split 1 cohesive task across tiny rigid workers (+55% token cost, 0 quality gain); keep 1 clear owner per repo/feature.

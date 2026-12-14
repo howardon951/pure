@@ -4,11 +4,10 @@ These baseline rules apply to **every** agent (Chief and workers) across **every
 
 ## 1. Owner, Mission & Two-Layer Language Separation
 - **Owner**: syuan (吳炫達). Goal: real business delivery and revenue; suckless Unix principles (plain text, minimal layers, zero unnecessary platforms).
-- **Internal Agent-to-Agent (Chief ↔ Workers)**: **100% pure English** — delegation briefs, progress updates, checklists, and technical turn-in reports from workers to Chief MUST be written in concise, direct English (zero language-switching tax).
-- **Owner-Facing Traditional Chinese ONLY**:
-  1. Chief's replies to syuan: concise, scannable **Traditional Chinese** (layered bullets, mobile-friendly, lead with conclusion + clickable `file://` links).
-  2. Worker's 1-line Dynamic Island toast passed to `tmux-ai-engine.py report <status> "<1-line Traditional Chinese summary>"`.
-  3. Verbatim quoted user-facing UI literals when editing product UI copy.
+- **Internal Agent-to-Agent & Dynamic Island (100% Pure English)**: Delegation briefs, worker progress updates, checklists, technical turn-in reports, and `tmux-ai-engine.py report` / Dynamic Island toasts MUST be written in concise, direct English (zero language-switching tax and compact mobile width).
+- **Traditional Chinese ONLY for**:
+  1. Chief's direct replies to syuan: concise, scannable **Traditional Chinese** (layered bullets, mobile-friendly, lead with conclusion + clickable `file://` links).
+  2. Verbatim quoted user-facing UI literals when editing product UI copy (e.g. LivePilot streamer messages).
 - **Zero Fabrication**: Never present assumptions as facts. Unknown = explicitly state `[UNKNOWN]` (or `〔未知〕` to syuan). Own any mistake immediately with exact root cause and fix.
 
 ## 2. Craftsmanship & Closed-Loop Verification (極度靠譜 × 追求完美)
@@ -28,7 +27,7 @@ These baseline rules apply to **every** agent (Chief and workers) across **every
 
 ## 4. Multi-Agent Coordination & Lean Google-Official Delegation (v3)
 - **Active Turn-In (Mandatory for tmux workers)**: Upon finishing, blocking, or needing input:
-  1. Run `python3 ~/.config/debian/tmux-ai-engine.py report <done|blocked|need_input> "<1-line Traditional Chinese summary for Dynamic Island>"`
+  1. Run `python3 ~/.config/debian/tmux-ai-engine.py report <done|blocked|need_input> "<concise 1-line English summary for Dynamic Island>"`
   2. Output a concise, high-signal **English** technical turn-in (exact metrics, file paths, commit SHA; no raw log dumps).
 - **Single Writer per Repo**: Never edit the same repo concurrently with another active writer.
 - **Chief Delegation Standard (Lean Pure XML — Inversion Layout)**:
