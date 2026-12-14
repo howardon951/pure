@@ -479,11 +479,16 @@ NOISE_LINE_RE = re.compile(
     r"^press esc again to rewind|"
     r"^└\s*Tip:|"
     r"^Tip:|"
+    r"How's the CLI experience so far\?|"
+    r"\[1\]\s*Good\s+\[2\]\s*Fine|"
     r"Gemini \d+.*·\s*(high|medium|low|flash|pro)|"
     r"[▄▀█]{3,}|"
     r"^❯\s*$|^>\s*$|^\$\s*$|^▸\s*$)",
     re.IGNORECASE,
 )
+LEADING_ANSI_WS_RE = re.compile(r"^((?:\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\))*)[ \t]+")
+BLOCK_START_PREFIXES = ("> ", "▸ ", "● ", "○ ", "## ", "### ")
+TOOL_LINE_PREFIXES = ("● ", "○ ", "⎿ ", "✦ ")
 
 def run_cmd(cmd, timeout=1.5):
     try:
@@ -556,22 +561,48 @@ def classify_cap(text):
         return "waiting"
     return "idle"
 
-def clean_progress_lines(text, limit=10):
-    out = []
+def lstrip_keep_ansi(line):
+    while True:
+        updated = LEADING_ANSI_WS_RE.sub(r"\1", line)
+        if updated == line:
+            return line
+        line = updated
+
+def clean_progress_lines(text, limit=30):
+    out = []        # list of (plain_stripped, colored_flush_left) where ("", "") is a blank paragraph line
+    prev_blank = True
+    prev_plain = ""
     for raw in text.splitlines():
         plain = ANSI_RE.sub("", raw).rstrip()
         s = plain.strip()
-        if not s:
+        if not s or set(s) <= SEP_CHARS:
+            if not prev_blank:
+                out.append(("", ""))
+                prev_blank = True
+                prev_plain = ""
             continue
-        if set(s) <= SEP_CHARS:
+        if NOISE_LINE_RE.search(s) or "alt+m to send immediately" in s:
             continue
-        if NOISE_LINE_RE.search(s):
-            continue
-        if "alt+m to send immediately" in s:
-            continue
-        colored = raw.rstrip().replace("✓", "✦")
-        out.append(colored)
-    return out[-limit:]
+
+        # Add 1 breathing blank line before a new major block if previous line wasn't blank or same short tool group
+        if (
+            not prev_blank
+            and s.startswith(BLOCK_START_PREFIXES)
+            and not (s.startswith(("● ", "○ ")) and prev_plain.startswith(TOOL_LINE_PREFIXES))
+        ):
+            out.append(("", ""))
+
+        colored = lstrip_keep_ansi(raw.rstrip()).replace("✓", "✦")
+        out.append((s, colored))
+        prev_blank = False
+        prev_plain = s
+
+    while out and not out[-1][0]:
+        out.pop()
+    sliced = out[-limit:]
+    while sliced and not sliced[0][0]:
+        sliced.pop(0)
+    return [c for _, c in sliced]
 
 def git_info(path):
     if not path or not os.path.isdir(path):
@@ -729,27 +760,28 @@ now = time.time()
 if kind == "proj":
     pname, _, pdir = target.partition("|")
     gi = git_info(pdir)
-    print(f"  {LAV}{B}✦ 專案：{pname}{R}  {MUTED}[尚未開啟 · Enter 啟動]{R}")
+    print(f"{LAV}{B}✦ 專案：{pname}{R}  {MUTED}[尚未開啟 · Enter 啟動]{R}")
     if gi:
         d_col = TEAL if gi["dirty"] > 0 else MAUVE
         d_txt = f"{gi['dirty']} modified" if gi["dirty"] > 0 else "clean"
-        print(f"  {d_col}⎇ {gi['branch']}{R}  {MUTED}·{R}  {d_col}{d_txt}{R}  {MUTED}·  {short_path(pdir, home)}{R}")
+        print(f"{d_col}⎇ {gi['branch']}{R}  {MUTED}·{R}  {d_col}{d_txt}{R}  {MUTED}·  {short_path(pdir, home)}{R}")
         print()
         _, log3 = run_cmd(["git", "-C", pdir, "log", "-n", "3", "--format=%h %s"], 0.8)
         if log3.strip():
-            print(f"  {MAUVE}最近提交{R}")
+            print(f"{MAUVE}最近提交{R}")
             for cl in log3.strip().splitlines():
-                print(f"    {SUB}{cl}{R}")
+                print(f"{SUB}{cl}{R}")
         if gi["dirty_lines"]:
-            print(f"  {TEAL}工作目錄變動{R}")
+            print()
+            print(f"{TEAL}工作目錄變動{R}")
             for dl in gi["dirty_lines"][:5]:
-                print(f"    {MUTED}{dl}{R}")
+                print(f"{MUTED}{dl}{R}")
     else:
-        print(f"  {MUTED}{short_path(pdir, home)}{R}")
+        print(f"{MUTED}{short_path(pdir, home)}{R}")
 else:
     sel = resolve_selected_pane()
     if sel is None:
-        print(f"  {MUTED}✦ 無法讀取目標：{target}{R}")
+        print(f"{MUTED}✦ 無法讀取目標：{target}{R}")
     else:
         pid = sel["pane_id"]
         rc_c, cap = run_cmd(["tmux", "capture-pane", "-e", "-p", "-J", "-t", pid, "-S", "-120"], 1.2)
@@ -779,34 +811,37 @@ else:
         else:
             st_col, st_lbl = MUTED, sel["cmd"] or "shell"
 
-        # Line 1: Session:idx window_name + accurate AI status + elapsed
-        print(f"  {LAV}{B}✦ {sel['session']}:{sel['window_index']} {sel['window_name']}{R}  {st_col}[{st_lbl}]{R}")
+        # Line 1: Session:idx window_name + accurate AI status + elapsed (flush-left)
+        print(f"{LAV}{B}✦ {sel['session']}:{sel['window_index']} {sel['window_name']}{R}  {st_col}[{st_lbl}]{R}")
 
-        # Line 2: Git branch + dirty count + latest commit (or compact path)
+        # Line 2: Git branch + dirty count + latest commit (flush-left)
         gi = git_info(sel["path"])
         if gi:
             d_col = TEAL if gi["dirty"] > 0 else MAUVE
             d_txt = f"{gi['dirty']} modified" if gi["dirty"] > 0 else "clean"
             cm = f"  {MUTED}·  {SUB}{gi['last_commit']}{R}" if gi["last_commit"] else ""
-            print(f"  {d_col}⎇ {gi['branch']}{R}  {MUTED}·{R}  {d_col}{d_txt}{R}{cm}")
+            print(f"{d_col}⎇ {gi['branch']}{R}  {MUTED}·{R}  {d_col}{d_txt}{R}{cm}")
         else:
-            print(f"  {MUTED}{short_path(sel['path'], home)}{R}")
+            print(f"{MUTED}{short_path(sel['path'], home)}{R}")
 
-        # Section 2: Core Substantive Progress (latest 26 real colored lines, -e -J joined, per-line reset)
+        # Section 2: Core Substantive Progress (flush-left, paragraph breaks preserved, ANSI + per-line reset)
         print()
-        real_lines = clean_progress_lines(cap, limit=26)
+        real_lines = clean_progress_lines(cap, limit=30)
         if real_lines:
             for ln in real_lines:
-                print(f"  {ln}{R}")
+                if not ln:
+                    print()
+                else:
+                    print(f"{ln}{R}")
         else:
-            print(f"  {MUTED}(尚無實質輸出){R}")
+            print(f"{MUTED}(尚無實質輸出){R}")
 
 # =============================================================================
-# SECTION 3: Single-line Cached agy Quota Strip
+# SECTION 3: Single-line Cached agy Quota Strip (flush-left)
 # =============================================================================
 print()
 quota = get_agy_quota_line()
-print(f"  {MAUVE}✦ 額度{R}  {SUB}{quota}{R}")
+print(f"{MAUVE}✦ 額度{R}  {SUB}{quota}{R}")
 PY
 }
 
