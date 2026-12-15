@@ -507,6 +507,55 @@ def discord_send_request(url, token, content, file_paths=None, timeout=30):
 
 
 # -----------------------------------------------------------------------------
+# Dynamic Island #chief Chat Preview Toast
+# -----------------------------------------------------------------------------
+def format_island_preview(direction, text, image_count=0, max_chars=36):
+    """Format a safe, compact Dynamic Island chat preview (supports CJK, strips tmux style tags)."""
+    prefix = "Discord <- " if direction == "in" else "Discord -> "
+    s = re.sub(r"\s+", " ", (text or "").replace("\r", " ").replace("\n", " ")).strip()
+    # Strip tmux style blocks (#[...]) and neutralize any unclosed #[ or #{
+    s = re.sub(r"#\[[^\]]*\]", "", s)
+    s = s.replace("#[", "##[").replace("#{", "##{")
+    s = re.sub(r"\s+", " ", s).strip()
+
+    img_n = max(0, int(image_count or 0))
+    if not s:
+        if img_n == 1:
+            return f"{prefix}[img]"
+        if img_n > 1:
+            return f"{prefix}[img x{img_n}]"
+        return ""
+
+    suffix = ""
+    if img_n == 1:
+        suffix = " +img"
+    elif img_n > 1:
+        suffix = f" +img x{img_n}"
+
+    budget = max(8, int(max_chars) - len(suffix))
+    if len(s) > budget:
+        s = s[: max(1, budget - 1)].rstrip() + "…"
+    return f"{prefix}{s}{suffix}"
+
+
+def _island_toast(direction, text, image_count=0, engine_path=DEFAULT_TMUX_ENGINE):
+    """Best-effort non-blocking Dynamic Island preview toast (never breaks messaging)."""
+    preview = format_island_preview(direction, text, image_count=image_count)
+    if not preview or not os.path.isfile(engine_path):
+        return False
+    try:
+        r = subprocess.run(
+            [sys.executable, engine_path, "toast", "--tone", "info", preview, "6000"],
+            capture_output=True,
+            text=True,
+            timeout=3.0,
+        )
+        return r.returncode == 0
+    except Exception:
+        return False
+
+
+# -----------------------------------------------------------------------------
 # Inbound Forwarding & Anti-Loop Guard
 # -----------------------------------------------------------------------------
 def format_tmux_forward_message(record):
@@ -557,7 +606,7 @@ def send_to_tmux_pane(target, text, engine_path=DEFAULT_TMUX_ENGINE):
     return (p2.returncode == 0 and p3.returncode == 0), (p2.stderr or p3.stderr).strip()
 
 
-def process_gateway_message(msg, cfg, forward_fn=None, download_media=True):
+def process_gateway_message(msg, cfg, forward_fn=None, download_media=True, notify_fn=None):
     """Process a Discord MESSAGE_CREATE payload with strict channel filter + anti-loop guard."""
     expected_ch = str(cfg.get("channel_id") or "").strip()
     msg_ch = str(msg.get("channel_id") or "").strip()
@@ -587,6 +636,11 @@ def process_gateway_message(msg, cfg, forward_fn=None, download_media=True):
     formatted = format_tmux_forward_message(record)
     fn = forward_fn or send_to_tmux_pane
     ok, detail = fn(cfg["target"], formatted)
+    if ok:
+        if notify_fn is not None:
+            notify_fn("in", record["content"], len(record["images"]))
+        elif forward_fn is None:
+            _island_toast("in", record["content"], len(record["images"]))
     return {
         "action": "forwarded" if ok else "forward_failed",
         "ok": ok,
@@ -847,6 +901,7 @@ def cmd_send(args, cfg):
         sent_records.append(rec)
 
     merge_history_records(sent_records, cfg["history_file"])
+    _island_toast("out", text, len(files))
     print(json.dumps({
         "ok": True,
         "via": "bot" if use_bot else "webhook",
@@ -1273,6 +1328,29 @@ def cmd_selftest():
         red = redact_secrets("failed https://discord.com/api/webhooks/123/abc and Bot FAKE_SUPER_SECRET_TOKEN_1234567890")
         assert "webhooks/123" not in red and "FAKE_SUPER_SECRET_TOKEN" not in red
 
+        # 8. Dynamic Island chat preview sanitization (CJK, style injection, newlines, truncation, images)
+        p_cjk = format_island_preview("in", "幫我看一下\n\t直播狀況", 0)
+        assert p_cjk == "Discord <- 幫我看一下 直播狀況", p_cjk
+        p_out = format_island_preview("out", "搞定了 剛推上線", 0)
+        assert p_out == "Discord -> 搞定了 剛推上線", p_out
+        p_inj = format_island_preview("in", "#[fg=red]evil #[bg=yellow]alert #{session_name}", 0)
+        assert "#[fg=red]" not in p_inj and re.search(r"(?<!#)#\{", p_inj) is None and "##{" in p_inj and "evil alert" in p_inj, p_inj
+        p_long = format_island_preview("in", "a" * 60, 0)
+        assert p_long.startswith("Discord <- ") and p_long.endswith("…") and len(p_long) <= len("Discord <- ") + 36, p_long
+        assert format_island_preview("in", "", 1) == "Discord <- [img]"
+        assert format_island_preview("out", "", 3) == "Discord -> [img x3]"
+        p_txt_img = format_island_preview("in", "看截圖", 1)
+        assert p_txt_img == "Discord <- 看截圖 +img", p_txt_img
+        toasts_seen = []
+        process_gateway_message({
+            "id": "2005",
+            "channel_id": cfg["channel_id"],
+            "author": {"id": "333", "global_name": "syuan", "username": "syuan", "bot": False},
+            "content": "測試靈動島",
+            "timestamp": "2026-12-15T12:44:00+08:00",
+        }, cfg, forward_fn=mock_fwd, download_media=False, notify_fn=lambda d, t, n: toasts_seen.append((d, t, n)))
+        assert toasts_seen == [("in", "測試靈動島", 0)], toasts_seen
+
     print(json.dumps({
         "ok": True,
         "selftest": "PASS",
@@ -1284,6 +1362,7 @@ def cmd_selftest():
             "human_dispatch_and_image_format",
             "history_merge_dedup_both_sides",
             "secret_redaction",
+            "island_preview_sanitization_cjk_and_images",
         ],
     }, ensure_ascii=False))
     return 0

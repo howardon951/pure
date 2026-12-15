@@ -1,0 +1,105 @@
+#!/usr/bin/env bash
+# chief-guard — Single-instance auto-resume wrapper for Chief of Staff (assistant:1).
+# Runs agy inside the current pane (never spawns extra panes/clones) and automatically
+# resumes the latest conversation (`agy --dangerously-skip-permissions --continue`)
+# after a 3-second countdown if agy exits unexpectedly.
+#
+# Intentional exit: press Ctrl+B Ctrl+C during the 3s countdown, or create
+# ~/.local/state/assistant/chief-guard.stop before exiting.
+
+set -u
+
+WORK_DIR="${CHIEF_GUARD_DIR:-$HOME/hermes}"
+[[ -d "$WORK_DIR" ]] || WORK_DIR="$HOME"
+STATE_DIR="$HOME/.local/state/assistant"
+LOCK_FILE="$STATE_DIR/chief-guard.lock"
+STOP_FILE="$STATE_DIR/chief-guard.stop"
+DEFAULT_BOOT_PROMPT="Read ~/.config/debian/assistant-brief.md, ~/.local/state/assistant/MEMORY.md, ~/.local/state/assistant/TASKS.md, ~/.local/state/assistant/HANDOFF.md, and ~/hermes/AGENTS.md, then run ~/.config/debian/tmux-ai-engine.py json. Greet me concisely in Traditional Chinese with 1-line status of each active worker/agent and top pending items from TASKS.md. Stay ready to orchestrate."
+
+mkdir -p -m 700 "$STATE_DIR" 2>/dev/null || true
+
+# Strictly single-instance guard (never spawn duplicate guardians)
+if command -v flock >/dev/null 2>&1; then
+  exec 9>"$LOCK_FILE"
+  if ! flock -n 9; then
+    printf '\n[chief-guard] Another Chief guardian is already active (%s). Dropping to shell.\n' "$LOCK_FILE"
+    exec bash -l
+  fi
+fi
+
+if ! command -v agy >/dev/null 2>&1; then
+  printf '\n[chief-guard] agy not found in PATH. Dropping to shell.\n'
+  exec bash -l
+fi
+
+cd "$WORK_DIR" || cd "$HOME"
+
+MODE="boot"
+BOOT_PROMPT="$DEFAULT_BOOT_PROMPT"
+while [[ $# -gt 0 ]]; do
+  case "$1" in
+    --continue|-c)
+      MODE="continue"
+      shift
+      ;;
+    --prompt)
+      BOOT_PROMPT="${2:-$DEFAULT_BOOT_PROMPT}"
+      shift 2
+      ;;
+    --help|-h)
+      printf 'Usage: chief-guard [--continue | --prompt TEXT]\n'
+      exit 0
+      ;;
+    *)
+      shift
+      ;;
+  esac
+done
+
+FIRST_RUN=1
+RAPID_EXITS=0
+
+while true; do
+  START_TS="$(date +%s)"
+  RC=0
+  if [[ "$FIRST_RUN" -eq 1 && "$MODE" == "boot" ]]; then
+    agy --dangerously-skip-permissions -i "$BOOT_PROMPT" || RC=$?
+  else
+    agy --dangerously-skip-permissions --continue || RC=$?
+  fi
+  FIRST_RUN=0
+  ELAPSED=$(( $(date +%s) - START_TS ))
+
+  if [[ -f "$STOP_FILE" ]]; then
+    rm -f -- "$STOP_FILE" 2>/dev/null || true
+    printf '\n[chief-guard] Intentional stop sentinel detected. Dropping to shell.\n'
+    exec bash -l
+  fi
+
+  if (( ELAPSED < 5 )); then
+    RAPID_EXITS=$((RAPID_EXITS + 1))
+  else
+    RAPID_EXITS=0
+  fi
+
+  WAIT_SECS=3
+  if (( RAPID_EXITS >= 3 )); then
+    WAIT_SECS=10
+    printf '\n[chief-guard] Rapid exits detected (%dx) — pausing %ds before retry.\n' "$RAPID_EXITS" "$WAIT_SECS"
+  fi
+
+  STAY_IN_SHELL=0
+  trap 'STAY_IN_SHELL=1' INT
+  printf '\n[chief-guard] Chief exited (rc=%d) — auto-resuming in %ds, press Ctrl+B Ctrl+C to stay in shell...\n' "$RC" "$WAIT_SECS"
+  for (( s = WAIT_SECS; s > 0; s-- )); do
+    [[ "$STAY_IN_SHELL" -eq 1 ]] && break
+    sleep 1 &
+    wait $! 2>/dev/null || true
+  done
+  trap - INT
+
+  if [[ "$STAY_IN_SHELL" -eq 1 ]]; then
+    printf '\n[chief-guard] Auto-resume cancelled. Dropping to shell (run chief-guard --continue to restart Chief).\n'
+    exec bash -l
+  fi
+done

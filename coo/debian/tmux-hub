@@ -1229,10 +1229,15 @@ ensure_assistant_session() {
   local dir="$HOME/hermes"
   [[ -d "$dir" ]] || dir="$HOME"
   if ! has_session "assistant"; then
-    local boot_prompt="Read ~/.config/debian/assistant-brief.md, ~/.local/state/assistant/MEMORY.md, ~/.local/state/assistant/TASKS.md, ~/.local/state/assistant/HANDOFF.md, and ~/hermes/AGENTS.md, then run ~/.config/debian/tmux-ai-engine.py json. Greet me concisely in Traditional Chinese with 1-line status of each active worker/agent and top pending items from TASKS.md. Stay ready to orchestrate."
-    local boot_cmd
-    printf -v boot_cmd 'command -v agy >/dev/null 2>&1 && agy --dangerously-skip-permissions -i %q; exec bash -l' "$boot_prompt"
-    tmux new-session -d -s "assistant" -c "$dir" -n "chief" "bash -lc $(printf '%q' "$boot_cmd")"
+    local guard="$HOME/.config/debian/chief-guard"
+    if [[ -x "$guard" ]]; then
+      tmux new-session -d -s "assistant" -c "$dir" -n "chief" "bash -lc $(printf '%q' "$guard")"
+    else
+      local boot_prompt="Read ~/.config/debian/assistant-brief.md, ~/.local/state/assistant/MEMORY.md, ~/.local/state/assistant/TASKS.md, ~/.local/state/assistant/HANDOFF.md, and ~/hermes/AGENTS.md, then run ~/.config/debian/tmux-ai-engine.py json. Greet me concisely in Traditional Chinese with 1-line status of each active worker/agent and top pending items from TASKS.md. Stay ready to orchestrate."
+      local boot_cmd
+      printf -v boot_cmd 'command -v agy >/dev/null 2>&1 && agy --dangerously-skip-permissions -i %q; exec bash -l' "$boot_prompt"
+      tmux new-session -d -s "assistant" -c "$dir" -n "chief" "bash -lc $(printf '%q' "$boot_cmd")"
+    fi
   fi
 }
 
@@ -1604,7 +1609,7 @@ if rc_srv == 0:
         ln for ln in keys_root.splitlines()
         if ln.strip() and not re.search(r"Mouse|Wheel|Click", ln)
     ]
-    results.append(("Keys", "PASS" if len(non_mouse_root) == 15 else "FAIL", "root hotkeys", f"{len(non_mouse_root)} bindings (expected 15)"))
+    results.append(("Keys", "PASS" if len(non_mouse_root) == 16 else "FAIL", "root hotkeys", f"{len(non_mouse_root)} bindings (expected 16)"))
 
     rc_cp, cp_keys = run_out(["tmux", "list-keys", "-T", "chief-popup"])
     cp_cnt = len([ln for ln in cp_keys.splitlines() if ln.strip()]) if rc_cp == 0 else 0
