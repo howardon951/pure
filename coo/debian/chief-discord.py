@@ -6481,8 +6481,8 @@ def cmd_selftest():
     with tempfile.TemporaryDirectory(prefix="chief-discord-test-") as td:
         cfg = {
             "token": "",
-            "channel_id": "1582256135694585956",
-            "guild_id": "1580604425234550869",
+            "channel_id": "100000000000000001",
+            "guild_id": "100000000000000002",
             "allowed_user_ids": set(),
             "webhook_url": "",
             "webhook_file": os.path.join(td, "webhook"),
@@ -8181,9 +8181,9 @@ def cmd_selftest():
         sync_calls = []
         def mock_emojis_sync(method, url, token=None, payload=None, timeout=10):
             sync_calls.append((method, url))
-            if url.endswith("/channels/1582256135694585956"):
-                return 200, {"id": "1582256135694585956", "guild_id": "1580604425234550869"}
-            if url.endswith("/guilds/1580604425234550869/emojis"):
+            if url.endswith("/channels/100000000000000001"):
+                return 200, {"id": "100000000000000001", "guild_id": "100000000000000002"}
+            if url.endswith("/guilds/100000000000000002/emojis"):
                 return 200, [{"id": "999888", "name": "pepe", "animated": False, "available": True}]
             raise AssertionError(f"unexpected URL {url}")
 

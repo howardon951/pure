@@ -164,13 +164,40 @@ FLEET_SERVICES = [
     "netlogd-index",
 ]
 
-FLEET_REMOTE_HOSTS = [
-    ("Mac (192.168.10.249)", "tcp", "192.168.10.249", 22),
-    ("Lima VM (taiwan-proxy)", "tcp", "192.168.10.249", 8445),
-    ("Windows (win-dev)", "ssh_alias", "win-dev", 22),
-    ("OpenWrt (streamer-router)", "ssh_alias", "streamer-router", 22),
-    ("Exit VPS (tk-exit)", "ssh_alias", "tk-exit", 22),
-]
+# Remote reachability probes for `fleet --remote`.
+# Real hosts are machine-local (never committed): one entry per line in
+# ~/.config/pure/fleet-hosts.tsv (override with FLEET_HOSTS_FILE):
+#   <label>\t<tcp|ssh_alias>\t<host-or-ssh-alias>\t<port>     ('#' starts a comment)
+# Prefer ssh_alias entries so IPs stay in ~/.ssh/config.
+FLEET_HOSTS_FILE = os.environ.get(
+    "FLEET_HOSTS_FILE", os.path.join(os.path.expanduser("~"), ".config", "pure", "fleet-hosts.tsv")
+)
+
+
+def load_fleet_remote_hosts(path=None):
+    """Parse the machine-local fleet hosts TSV; invalid lines are skipped. Missing file -> []."""
+    path = path or FLEET_HOSTS_FILE
+    hosts = []
+    try:
+        with open(path, encoding="utf-8") as fh:
+            lines = fh.read().splitlines()
+    except OSError:
+        return hosts
+    for raw in lines:
+        line = raw.strip()
+        if not line or line.startswith("#"):
+            continue
+        parts = [p.strip() for p in raw.split("\t")]
+        if len(parts) != 4:
+            continue
+        label, kind, target, port = parts
+        if not label or not target or kind not in ("tcp", "ssh_alias") or not port.isdigit():
+            continue
+        port_i = int(port)
+        if not 1 <= port_i <= 65535:
+            continue
+        hosts.append((label, kind, target, port_i))
+    return hosts
 
 PUBLIC_IPV4_RE = re.compile(
     r"\b(?!127\.|10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.)"
@@ -1916,7 +1943,7 @@ def cmd_fleet(remote=False, as_json=False):
         f_svcs = [pool.submit(_probe_service, s) for s in FLEET_SERVICES]
         f_disk = pool.submit(_probe_disk)
         f_hosts = (
-            [pool.submit(_probe_remote_host, lbl, kind, tgt, port) for lbl, kind, tgt, port in FLEET_REMOTE_HOSTS]
+            [pool.submit(_probe_remote_host, lbl, kind, tgt, port) for lbl, kind, tgt, port in load_fleet_remote_hosts()]
             if remote
             else []
         )
@@ -1987,6 +2014,8 @@ def cmd_fleet(remote=False, as_json=False):
     # d) + e) remote
     if remote:
         print("[REMOTE]")
+        if not remote_hosts:
+            print(f"  (no hosts configured: {FLEET_HOSTS_FILE})")
         for h in remote_hosts:
             print(f"  - {h['host']:28s} {h['status']:7s} ({h['ms']}ms)")
         print(f"[NETLOG] {netlog['summary']}")

@@ -1,2 +1,5 @@
 __pycache__/
 *.pyc
+
+# Machine-local private rule overlays (never publish)
+*.local.md

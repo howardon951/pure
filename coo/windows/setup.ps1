@@ -7,13 +7,18 @@
 
 .EXAMPLE
   powershell -NoProfile -ExecutionPolicy Bypass -File .\coo\windows\setup.ps1
-  powershell -NoProfile -ExecutionPolicy Bypass -File .\coo\windows\setup.ps1 -SshHost 192.168.10.2 -SshUser syuan
+  powershell -NoProfile -ExecutionPolicy Bypass -File .\coo\windows\setup.ps1 -SshHost <host-or-ssh-alias> -SshUser <user>
+  $env:PURE_SSH_HOST = "<host>"; irm https://raw.githubusercontent.com/ssyuand/pure/main/coo/windows/setup.ps1 | iex
+
+.NOTES
+  The SSH target is never hard-coded: -SshHost / -SshUser, else $env:PURE_SSH_HOST / $env:PURE_SSH_USER,
+  else an interactive prompt. The setup aborts before installing anything if no valid host is given.
   powershell -NoProfile -ExecutionPolicy Bypass -File .\coo\windows\setup.ps1 -FullDecorations
 #>
 [CmdletBinding()]
 param(
-    [string]$SshHost = "192.168.10.2",
-    [string]$SshUser = "syuan",
+    [string]$SshHost = $env:PURE_SSH_HOST,
+    [string]$SshUser = $env:PURE_SSH_USER,
     [switch]$FullDecorations,
     [switch]$SkipAlacritty,
     [switch]$SkipFont,
@@ -107,6 +112,30 @@ function Add-UserPathEntry {
         }
     }
 }
+
+function Resolve-SshTarget {
+    param([string]$HostName, [string]$UserName)
+    $h = if ($HostName) { $HostName.Trim() } else { "" }
+    $u = if ($UserName) { $UserName.Trim() } else { "" }
+    if (-not $h) { throw "[pure] No SSH host given. Pass -SshHost <host> or set `$env:PURE_SSH_HOST." }
+    $target = if ($u -and ($h -notmatch '@')) { "$u@$h" } else { $h }
+    if ($target -notmatch '^[A-Za-z0-9_\[][A-Za-z0-9._:@\-\[\]]*$') { throw "[pure] Invalid SSH target: '$target'" }
+    return $target
+}
+
+function Set-SshTargetInToml {
+    param([string]$TomlText, [string]$Target)
+    $out = [regex]::Replace($TomlText, '(?m)^(\s*)"SSH_HOST_PLACEHOLDER",(\r?)$', ('$1"' + $Target + '",$2'), 1)
+    $out = [regex]::Replace($out, '(?m)^title\s*=\s*"Alacritty - SSH_HOST_PLACEHOLDER"(\r?)$', ('title = "Alacritty - ' + $Target + '"$1'), 1)
+    if ($out -match 'SSH_HOST_PLACEHOLDER') { throw "[pure] alacritty.toml template placeholder was not fully replaced" }
+    return $out
+}
+
+# Resolve the SSH target up front so the run never stalls halfway through installs.
+if (-not $SshHost -or -not $SshHost.Trim()) {
+    try { $SshHost = Read-Host "[pure] SSH target for Alacritty (host, IP, or ssh alias; user@host allowed)" } catch { $SshHost = "" }
+}
+$sshTarget = Resolve-SshTarget -HostName $SshHost -UserName $SshUser
 
 $hasWinget = Test-WingetAvailable
 Write-Host "[pure] Windows 11 setup starting (winget available: $hasWinget)"
@@ -248,10 +277,8 @@ if ($tomlText.Length -gt 0 -and [int]$tomlText[0] -eq 0xFEFF) {
     $tomlText = $tomlText.Substring(1)
 }
 
-# Apply SshHost / SshUser
-$sshTarget = if ($SshUser) { "$SshUser@$SshHost" } else { $SshHost }
-$tomlText = [regex]::Replace($tomlText, '(?m)^(\s*)"192\.168\.10\.2",(\r?)$', ('$1"' + $sshTarget + '",$2'), 1)
-$tomlText = [regex]::Replace($tomlText, '(?m)^title\s*=\s*"Alacritty - syuan@192\.168\.10\.2"(\r?)$', ('title = "Alacritty - ' + $sshTarget + '"$1'), 1)
+# Apply SSH target (resolved at startup)
+$tomlText = Set-SshTargetInToml -TomlText $tomlText -Target $sshTarget
 
 # Apply decorations option
 if ($FullDecorations) {

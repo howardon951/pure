@@ -19,7 +19,7 @@ program = "C:\\Windows\\System32\\OpenSSH\\ssh.exe"
 args = [
   "-o", "ServerAliveInterval=30",
   "-o", "ServerAliveCountMax=3",
-  "192.168.10.2",
+  "SSH_HOST_PLACEHOLDER",
 ]
 
 [window]
@@ -29,7 +29,7 @@ dynamic_padding = true
 decorations = "None"
 opacity = 0.94
 startup_mode = "Windowed"
-title = "Alacritty - syuan@192.168.10.2"
+title = "Alacritty - SSH_HOST_PLACEHOLDER"
 dynamic_title = true
 
 [scrolling]

@@ -33,6 +33,10 @@ TARGETS=(
 
 GEMINI_MD="$HOME/.gemini/GEMINI.md"
 
+# Optional machine-local private overlay (personal voice / business specifics).
+# Never tracked in this repo; absent on public clones. A dangling link is drift.
+OVERLAY="${AGENT_RULES_OVERLAY:-$HOME/.gemini/config/plugins/syuan-core/rules/VOICE.local.md}"
+
 if [[ "$MODE" == "check" ]]; then
   fails=0
   for t in "${TARGETS[@]}"; do
@@ -53,11 +57,24 @@ if [[ "$MODE" == "check" ]]; then
     echo "[FAIL] forbidden duplicate file exists: $GEMINI_MD"
     fails=$((fails + 1))
   fi
+  overlay_state="none"
+  if [[ -L "$OVERLAY" || -e "$OVERLAY" ]]; then
+    if [[ -f "$OVERLAY" && -r "$OVERLAY" ]]; then
+      overlay_state="ok"
+      echo "[OK]   private overlay present: $OVERLAY"
+    else
+      overlay_state="broken"
+      echo "[FAIL] private overlay is dangling/unreadable: $OVERLAY"
+      fails=$((fails + 1))
+    fi
+  else
+    echo "[INFO] no private overlay (optional): $OVERLAY"
+  fi
   if (( fails > 0 )); then
     echo "RULES_CHECK_FAIL failures=$fails"
     exit 1
   fi
-  echo "RULES_CHECK_OK linked=${#TARGETS[@]}/${#TARGETS[@]} master=$MASTER_REAL"
+  echo "RULES_CHECK_OK linked=${#TARGETS[@]}/${#TARGETS[@]} overlay=$overlay_state master=$MASTER_REAL"
   exit 0
 fi
 
