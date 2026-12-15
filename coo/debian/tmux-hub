@@ -1075,7 +1075,7 @@ cmd_workspace() {
       --wrap-sign='' \
       --delimiter=$'\t' \
       --with-nth=3 \
-      --bind="l:accept,h:abort,q:abort,alt-s:abort,alt-S:abort,J:preview-down,K:preview-up,ctrl-d:preview-half-page-down,ctrl-u:preview-half-page-up,R:refresh-preview" \
+      --bind="l:accept,right:accept,h:abort,left:abort,q:abort,alt-s:abort,alt-S:abort,J:preview-down,K:preview-up,pgdn:preview-half-page-down,pgup:preview-half-page-up,ctrl-d:preview-half-page-down,ctrl-u:preview-half-page-up,R:refresh-preview" \
       "${skip_binds[@]}" \
       --preview="bash $(printf '%q' "$self") --live-board {1} {2}" \
       --preview-window='right,78%,border-left,wrap,follow' \

@@ -268,6 +268,39 @@ $alacDir = Join-Path $env:APPDATA "alacritty"
 $alacCfg = Join-Path $alacDir "alacritty.toml"
 New-Item -ItemType Directory -Path $alacDir -Force | Out-Null
 
+# Compile zero-window Win32 IME helper (ime-en.exe) so Alt+S works seamlessly under Chinese Bopomofo IME
+$imeExe = Join-Path $alacDir "ime-en.exe"
+$cscExe = Join-Path $env:WINDIR "Microsoft.NET\Framework64\v4.0.30319\csc.exe"
+$imeReady = $false
+if (Test-Path -LiteralPath $cscExe) {
+    $localImeCs = if ($PSScriptRoot) { Join-Path $PSScriptRoot "ime-en.cs" } else { "" }
+    $tmpImeCs = $null
+    try {
+        if ($localImeCs -and (Test-Path -LiteralPath $localImeCs)) {
+            $csPath = $localImeCs
+        } else {
+            $tmpImeCs = Join-Path $env:TEMP ("pure-ime-en-" + [guid]::NewGuid().ToString("N") + ".cs")
+            Invoke-WebRequest -Uri "$rawBase/ime-en.cs" -Headers $headers -UseBasicParsing -OutFile $tmpImeCs
+            $csPath = $tmpImeCs
+        }
+        & $cscExe /target:winexe /optimize+ /nologo "/out:$imeExe" "$csPath" | Out-Null
+        if ($LASTEXITCODE -eq 0 -and (Test-Path -LiteralPath $imeExe)) {
+            $imeReady = $true
+            Write-Host "[pure] Built IME helper: $imeExe"
+        }
+    } catch {
+        Write-Host "[pure] Warning: failed to build ime-en.exe: $_"
+    } finally {
+        if ($tmpImeCs) { Remove-Item -LiteralPath $tmpImeCs -Force -ErrorAction SilentlyContinue }
+    }
+}
+if ($imeReady) {
+    $escapedIme = $imeExe.Replace("\", "\\")
+    $tomlText = $tomlText.Replace("C:\\Users\\YOUR_USER\\AppData\\Roaming\\alacritty\\ime-en.exe", $escapedIme)
+} else {
+    $tomlText = [regex]::Replace($tomlText, '(?m)^[ \t]*\{[^\r\n]*ime-en\.exe[^\r\n]*\r?\n', '')
+}
+
 $needWriteCfg = $true
 if (Test-Path -LiteralPath $alacCfg) {
     $existingCfg = [IO.File]::ReadAllText($alacCfg, $utf8NoBom)

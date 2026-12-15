@@ -137,6 +137,14 @@ bindings = [
   { key = "N", mods = "Control|Shift", action = "CreateNewWindow" },
   # 停用預設 Vi Mode，避免台灣微軟注音 Ctrl+Space 切中英時帶到 Shift 誤鎖 IME
   { key = "Space", mods = "Control|Shift", action = "None" },
+  # Alt+S（硬體掃描碼 31 = 實體 S 鍵）：切回英文半形 IME 再送出 ESC+s，確保中文輸入法下 Alt+S AI Hub 單鍵導覽立即可用
+  { key = 31, mods = "Alt", command = { program = "C:\\Users\\YOUR_USER\\AppData\\Roaming\\alacritty\\ime-en.exe" } },
+  { key = 31, mods = "Alt", chars = "\u001bs" },
+  { key = 31, mods = "Alt|Shift", command = { program = "C:\\Users\\YOUR_USER\\AppData\\Roaming\\alacritty\\ime-en.exe" } },
+  { key = 31, mods = "Alt|Shift", chars = "\u001bS" },
+  # Alt+A（硬體掃描碼 30 = 實體 A 鍵）：任何 IME 狀態下皆穩定送出 ESC+a 開關 Chief 彈窗（保留目前中文輸入模式方便對話）
+  { key = 30, mods = "Alt", chars = "\u001ba" },
+  { key = 30, mods = "Alt|Shift", chars = "\u001bA" },
   # Ctrl+Shift+P 開啟本機 PowerShell 的 Alacritty 視窗
   { key = "P", mods = "Control|Shift", command = { program = "C:\\Program Files\\Alacritty\\alacritty.exe", args = ["-T", "Alacritty - PowerShell", "-e", "powershell.exe"] } },
 ]
