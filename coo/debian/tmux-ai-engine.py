@@ -1160,8 +1160,9 @@ def _deliver_text(pane_id, text):
         if rc1 == 0:
             rc1, _ = run_tmux("paste-buffer", "-p", "-d", "-b", buf_name, "-t", pane_id, log_fail=True)
             if rc1 == 0:
-                # Allow Ink/React TUI (agy) to finish bracketed-paste ingestion before Enter
-                time.sleep(0.35)
+                # Scale settle delay by payload size so Ink/React TUI (agy) finishes bracketed-paste ingestion before Enter
+                settle_s = min(1.0, 0.45 + len(text) / 6000.0)
+                time.sleep(settle_s)
     else:
         rc1, _ = run_tmux("send-keys", "-t", pane_id, "-l", "--", text, log_fail=True)
         if rc1 == 0:
@@ -1199,12 +1200,12 @@ def cmd_send(pane_id, text):
         show_toast(f"✦ send failed -> {label}", 4200, tone="warn")
         return False
 
-    time.sleep(0.35)
+    time.sleep(0.4)
     rc_post, post_cap = run_tmux("capture-pane", "-p", "-J", "-t", pane_id, "-S", "-25", timeout=2.0)
     post_cap = post_cap if rc_post == 0 else ""
 
     # If pasted/typed text is still sitting unsubmitted inside agy's input box, retry C-m cleanly
-    for retry_wait in (0.35, 0.5, 0.7):
+    for retry_wait in (0.45, 0.6, 0.8):
         if not _has_unsubmitted_input(pre_cap, post_cap, text):
             break
         run_tmux("send-keys", "-t", pane_id, "C-m", log_fail=True)
@@ -1214,6 +1215,13 @@ def cmd_send(pane_id, text):
             post_cap = post_r
 
     delivered = _verify_send_delivery(pre_cap, post_cap, text)
+    if not delivered and not has_rating_bar(post_cap):
+        # Allow one final TUI render settle before declaring delivery unverified
+        time.sleep(0.35)
+        rc_fin, post_fin = run_tmux("capture-pane", "-p", "-J", "-t", pane_id, "-S", "-25", timeout=2.0)
+        if rc_fin == 0:
+            post_cap = post_fin
+            delivered = _verify_send_delivery(pre_cap, post_cap, text)
     if not delivered and has_rating_bar(post_cap):
         run_tmux("send-keys", "-t", pane_id, "0")
         time.sleep(0.15)
@@ -2956,7 +2964,24 @@ def _check_patrol_repo_status(name, path):
         return None
 
 
-def collect_patrol_issues(agents, pane_caps, errors_lines, discord_service_state, repo_statuses, unresolved_reports=None):
+def _is_benign_error_log_line(line):
+    s = (line or "").strip()
+    if not s:
+        return True
+    if "[tmux-hook] command-error in " in s:
+        return True
+    return False
+
+
+def collect_patrol_issues(
+    agents,
+    pane_caps,
+    errors_lines,
+    discord_service_state,
+    repo_statuses,
+    unresolved_reports=None,
+    discord_health=None,
+):
     """Pure anomaly evaluator for 10-minute fleet patrol (returns actionable issues only)."""
     issues = []
     unresolved_reports = unresolved_reports or {}
@@ -3007,7 +3032,7 @@ def collect_patrol_issues(agents, pane_caps, errors_lines, discord_service_state
                     "detail": box[:100],
                 })
 
-    clean_errs = [ln.strip() for ln in (errors_lines or []) if ln.strip()]
+    clean_errs = [ln.strip() for ln in (errors_lines or []) if ln.strip() and not _is_benign_error_log_line(ln)]
     if clean_errs:
         issues.append({
             "kind": "errors_log",
@@ -3015,13 +3040,22 @@ def collect_patrol_issues(agents, pane_caps, errors_lines, discord_service_state
             "last": clean_errs[-1][:140],
         })
 
-    ds = (discord_service_state or "").strip()
-    if ds != "active":
-        issues.append({
-            "kind": "service_down",
-            "service": "chief-discord.service",
-            "state": ds or "unknown",
-        })
+    if isinstance(discord_health, dict):
+        if not discord_health.get("ok"):
+            issues.append({
+                "kind": "discord_unhealthy",
+                "service": "chief-discord.service",
+                "state": str(discord_health.get("state") or discord_service_state or "unknown"),
+                "reasons": list(discord_health.get("reasons") or [])[:5],
+            })
+    else:
+        ds = (discord_service_state or "").strip()
+        if ds != "active":
+            issues.append({
+                "kind": "service_down",
+                "service": "chief-discord.service",
+                "state": ds or "unknown",
+            })
 
     for rs in (repo_statuses or []):
         if not rs:
@@ -3094,14 +3128,29 @@ def cmd_patrol_check(args):
         except OSError:
             err_lines = []
 
-    try:
-        r_ds = subprocess.run(
-            ["systemctl", "--user", "is-active", "chief-discord.service"],
-            capture_output=True, text=True, timeout=3.0,
-        )
-        discord_state = (r_ds.stdout or r_ds.stderr or "").strip()
-    except Exception:
-        discord_state = "unknown"
+    discord_health = None
+    discord_state = "unknown"
+    chief_discord_py = os.path.join(os.path.dirname(os.path.abspath(__file__)), "chief-discord.py")
+    if os.path.isfile(chief_discord_py):
+        try:
+            r_dh = subprocess.run(
+                [sys.executable, chief_discord_py, "health", "--json"],
+                capture_output=True, text=True, timeout=4.0,
+            )
+            if r_dh.stdout.strip():
+                discord_health = json.loads(r_dh.stdout.strip())
+                discord_state = str(discord_health.get("service") or "unknown")
+        except Exception:
+            discord_health = None
+    if discord_health is None:
+        try:
+            r_ds = subprocess.run(
+                ["systemctl", "--user", "is-active", "chief-discord.service"],
+                capture_output=True, text=True, timeout=3.0,
+            )
+            discord_state = (r_ds.stdout or r_ds.stderr or "").strip()
+        except Exception:
+            discord_state = "unknown"
 
     repo_statuses = []
     for rname, rpath in PATROL_REPOS:
@@ -3110,7 +3159,15 @@ def cmd_patrol_check(args):
             repo_statuses.append(rs)
 
     unresolved = _latest_unresolved_worker_reports(INBOX_LOG)
-    issues = collect_patrol_issues(agents, pane_caps, err_lines, discord_state, repo_statuses, unresolved_reports=unresolved)
+    issues = collect_patrol_issues(
+        agents,
+        pane_caps,
+        err_lines,
+        discord_state,
+        repo_statuses,
+        unresolved_reports=unresolved,
+        discord_health=discord_health,
+    )
 
     if not issues:
         if not no_write and os.path.isfile(state_file):
@@ -3214,24 +3271,41 @@ def cmd_wait_event(args):
         else:
             i += 1
 
-    def check_fast_mailboxes():
-        # Priority 0a: silent #chief Discord human inbox (persistent cursor, batch unread)
-        d_msgs = _read_persistent_jsonl_unread(discord_inbox_path, discord_cursor_path, id_field="id")
-        if d_msgs:
-            print(json.dumps({
-                "event": "DISCORD_INBOX",
-                "count": len(d_msgs),
-                "messages": d_msgs,
-            }, ensure_ascii=False))
-            sys.exit(0)
-        # Priority 0b: systemd patrol / chief-events.jsonl (persistent cursor, 1 event per wakeup)
-        c_evs = _read_persistent_jsonl_unread(events_path, events_cursor_path, max_records=1)
-        if c_evs:
-            print(json.dumps(c_evs[0], ensure_ascii=False))
-            sys.exit(0)
+    stat_cache = {}
+
+    def _file_stat_sig(path):
+        if not path:
+            return None
+        try:
+            st = os.stat(path)
+            return (st.st_ino, st.st_mtime_ns, st.st_size)
+        except OSError:
+            return None
+
+    def check_fast_mailboxes(force=False):
+        # Priority 0a: silent #chief Discord human inbox (stat-gated, persistent cursor, batch unread)
+        d_sig = _file_stat_sig(discord_inbox_path)
+        if force or d_sig != stat_cache.get("discord"):
+            stat_cache["discord"] = d_sig
+            d_msgs = _read_persistent_jsonl_unread(discord_inbox_path, discord_cursor_path, id_field="id")
+            if d_msgs:
+                print(json.dumps({
+                    "event": "DISCORD_INBOX",
+                    "count": len(d_msgs),
+                    "messages": d_msgs,
+                }, ensure_ascii=False))
+                sys.exit(0)
+        # Priority 0b: systemd patrol / chief-events.jsonl (stat-gated, persistent cursor, 1 event per wakeup)
+        e_sig = _file_stat_sig(events_path)
+        if force or e_sig != stat_cache.get("events"):
+            stat_cache["events"] = e_sig
+            c_evs = _read_persistent_jsonl_unread(events_path, events_cursor_path, max_records=1)
+            if c_evs:
+                print(json.dumps(c_evs[0], ensure_ascii=False))
+                sys.exit(0)
 
     # Check immediately before building tmux baseline / sleeping so zero messages are delayed or lost
-    check_fast_mailboxes()
+    check_fast_mailboxes(force=True)
 
     def capture_workers(agents):
         caps = {}
@@ -3295,37 +3369,40 @@ def cmd_wait_event(args):
             print(json.dumps({"event": "timeout", "timeout": int(timeout_s)}, ensure_ascii=False))
             sys.exit(124)
 
-        # Fast 0.4s sleep slices inside each interval_s tmux poll cycle -> <0.5s Discord & patrol wakeup
+        # Fast 0.15s stat-gated sleep slices inside each interval_s tmux poll cycle -> near-instant Discord & patrol wakeup
         next_tmux_poll = min(deadline, now_m + interval_s)
         while True:
             check_fast_mailboxes()
-            new_reports, inbox_cursor = _read_new_inbox_reports(inbox_cursor, inbox_path)
-            if new_reports:
-                now_rep = time.time()
-                rec = new_reports[0]
-                rep_status = str(rec.get("status") or "").strip().lower()
-                rep_pid = str(rec.get("pane_id") or "").strip()
-                if rep_status == "done" and rep_pid:
-                    _record_report_done_ts(rep_pid, now_rep)
-                ev_report = {
-                    "event": "REPORT",
-                    "report_status": rep_status,
-                    "target": rec.get("target", ""),
-                    "window_name": rec.get("window_name", ""),
-                    "session": rec.get("session", ""),
-                    "pane_id": rep_pid,
-                    "summary": rec.get("summary", ""),
-                    "ts": rec.get("ts", int(now_rep)),
-                    "time": rec.get("time", ""),
-                    "recent_lines": capture_single(rep_pid),
-                }
-                print(json.dumps(ev_report, ensure_ascii=False))
-                sys.exit(0)
+            r_sig = _file_stat_sig(inbox_path)
+            if r_sig != stat_cache.get("report_inbox"):
+                stat_cache["report_inbox"] = r_sig
+                new_reports, inbox_cursor = _read_new_inbox_reports(inbox_cursor, inbox_path)
+                if new_reports:
+                    now_rep = time.time()
+                    rec = new_reports[0]
+                    rep_status = str(rec.get("status") or "").strip().lower()
+                    rep_pid = str(rec.get("pane_id") or "").strip()
+                    if rep_status == "done" and rep_pid:
+                        _record_report_done_ts(rep_pid, now_rep)
+                    ev_report = {
+                        "event": "REPORT",
+                        "report_status": rep_status,
+                        "target": rec.get("target", ""),
+                        "window_name": rec.get("window_name", ""),
+                        "session": rec.get("session", ""),
+                        "pane_id": rep_pid,
+                        "summary": rec.get("summary", ""),
+                        "ts": rec.get("ts", int(now_rep)),
+                        "time": rec.get("time", ""),
+                        "recent_lines": capture_single(rep_pid),
+                    }
+                    print(json.dumps(ev_report, ensure_ascii=False))
+                    sys.exit(0)
 
             now_m = time.monotonic()
             if now_m >= next_tmux_poll:
                 break
-            time.sleep(min(0.4, next_tmux_poll - now_m))
+            time.sleep(min(0.15, next_tmux_poll - now_m))
 
         now_cur = time.time()
         # Track 2 (fallback): screen transition detection

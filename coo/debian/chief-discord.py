@@ -23,6 +23,7 @@ import struct
 import subprocess
 import sys
 import tempfile
+import threading
 import time
 import urllib.error
 import urllib.parse
@@ -35,6 +36,8 @@ DEFAULT_META_FILE = os.path.join(HOME, ".config", "hermes", "chief-discord.meta"
 DEFAULT_ENV_FILE = os.path.join(HOME, ".config", "hermes", "chief-discord.env")
 DEFAULT_GEMINI_ENV_FILE = os.path.join(HOME, ".config", "hermes", "gemini-tts.env")
 DEFAULT_DATA_DIR = os.path.join(HOME, ".local", "share", "chief-discord")
+DEFAULT_HEALTH_FILE = os.path.join(DEFAULT_DATA_DIR, "health.json")
+DEFAULT_INBOX_CURSOR = os.path.join(DEFAULT_DATA_DIR, "inbox.cursor")
 DEFAULT_TTS_BIN = os.path.join(DEFAULT_DATA_DIR, "tts-venv", "bin", "edge-tts")
 DEFAULT_TTS_VOICE = "zh-TW-HsiaoYuNeural"
 DEFAULT_TTS_RATE = "-3%"
@@ -48,8 +51,22 @@ DEFAULT_GEMINI_STYLE = (
 )
 DISCORD_FLAG_VOICE_MESSAGE = 1 << 13  # 8192
 DEFAULT_TMUX_ENGINE = os.path.join(HOME, ".config", "debian", "tmux-ai-engine.py")
+DEFAULT_TMUX_HUB = os.path.join(HOME, ".config", "debian", "tmux-hub")
+DEFAULT_ENGINE_ERROR_LOG = os.path.join(HOME, ".local", "state", "tmux-ai", "errors.log")
 DEFAULT_TARGET = "assistant:1.1"
 DEFAULT_SERVICE_NAME = "chief-discord.service"
+
+# Cold Catppuccin Mocha Discord Embed palette (ZERO orange)
+EMBED_COLOR_SKY = 0x89DCEB
+EMBED_COLOR_TEAL = 0x94E2D5
+EMBED_COLOR_MAUVE = 0xCBA6F7
+EMBED_COLOR_LAV = 0xB4BEFE
+EMBED_COLOR_PINK = 0xF38BA8
+
+HEALTH_ACK_MAX_AGE_S = 90.0
+HEALTH_INBOX_MAX_LAG_S = 180.0
+MAX_MISSED_HEARTBEAT_ACKS = 2
+BANG_COMMANDS = ("!ping", "!health", "!tabs", "!debug")
 
 DISCORD_API = "https://discord.com/api/v10"
 DISCORD_USER_AGENT = "DiscordBot (https://github.com/ssyuand/pure, 1.0)"
@@ -88,6 +105,33 @@ AUDIO_CONTENT_TYPE_EXT = {
     "audio/webm": ".webm",
     "audio/aac": ".aac",
     "audio/flac": ".flac",
+}
+ALLOWED_DOC_EXTS = {
+    ".txt", ".md", ".csv", ".json", ".pdf", ".log", ".yaml", ".yml",
+    ".toml", ".py", ".sh", ".html", ".xml",
+}
+DOC_CONTENT_TYPE_EXT = {
+    "text/plain": ".txt",
+    "text/markdown": ".md",
+    "text/x-markdown": ".md",
+    "text/csv": ".csv",
+    "application/json": ".json",
+    "application/pdf": ".pdf",
+    "text/yaml": ".yaml",
+    "application/x-yaml": ".yaml",
+    "application/yaml": ".yaml",
+    "application/toml": ".toml",
+    "text/x-python": ".py",
+    "text/x-script.python": ".py",
+    "text/x-shellscript": ".sh",
+    "application/x-sh": ".sh",
+    "text/html": ".html",
+    "text/xml": ".xml",
+    "application/xml": ".xml",
+}
+BLOCKED_EXTS = {
+    ".exe", ".dll", ".bat", ".cmd", ".ps1", ".msi", ".scr", ".com",
+    ".vbs", ".jar", ".bin", ".so", ".dmg", ".pkg", ".apk", ".deb", ".rpm",
 }
 
 _SENSITIVE_VALUES = []
@@ -197,6 +241,8 @@ def load_config(data_dir=None, meta_file=None, env_file=None, webhook_file=None,
     allowed_ids = {x.strip() for x in re.split(r"[,\s]+", allowed_raw) if x.strip()}
 
     inbox_file = os.environ.get("CHIEF_DISCORD_INBOX", os.path.join(d_dir, "inbox.jsonl")).strip() or os.path.join(d_dir, "inbox.jsonl")
+    inbox_cursor = os.environ.get("CHIEF_DISCORD_INBOX_CURSOR", os.path.join(d_dir, "inbox.cursor")).strip() or os.path.join(d_dir, "inbox.cursor")
+    health_file = os.environ.get("CHIEF_DISCORD_HEALTH_FILE", os.path.join(d_dir, "health.json")).strip() or os.path.join(d_dir, "health.json")
     return {
         "token": token,
         "gemini_api_key": gemini_key,
@@ -214,6 +260,8 @@ def load_config(data_dir=None, meta_file=None, env_file=None, webhook_file=None,
         "media_dir": os.path.join(d_dir, "media"),
         "history_file": os.path.join(d_dir, "history.jsonl"),
         "inbox_file": inbox_file,
+        "inbox_cursor": inbox_cursor,
+        "health_file": health_file,
         "target": merged.get("CHIEF_DISCORD_TARGET", DEFAULT_TARGET).strip() or DEFAULT_TARGET,
     }
 
@@ -262,10 +310,10 @@ def split_message_chunks(text, limit=MAX_CHUNK_CHARS):
 
 
 def validate_and_build_media_path(att, msg_id, idx, media_dir):
-    """Validate an image or audio attachment dict strictly.
+    """Validate an image, audio, or document/code attachment dict strictly.
 
-    Returns (ok: bool, dest_path_or_reason: str, media_kind: 'image'|'audio'|None).
-    Rejects path traversal, unsupported types, and oversized (>20MB) attachments.
+    Returns (ok: bool, dest_path_or_reason: str, media_kind: 'image'|'audio'|'file'|None).
+    Rejects path traversal, executables/unsupported types, and oversized (>20MB) attachments.
     """
     if not isinstance(att, dict):
         return False, "invalid attachment object", None
@@ -288,12 +336,19 @@ def validate_and_build_media_path(att, msg_id, idx, media_dir):
     ctype = str(att.get("content_type") or "").split(";", 1)[0].strip().lower()
     stem, ext = os.path.splitext(raw_name)
     ext_l = ext.lower()
+    if ext_l in BLOCKED_EXTS:
+        return False, f"blocked executable/binary extension rejected ({ext_l})", None
+
     is_img = ctype.startswith("image/") or ext_l in ALLOWED_IMG_EXTS
     is_audio = (not is_img) and (
         ctype.startswith("audio/")
         or (ext_l in ALLOWED_AUDIO_EXTS and (not ctype or ctype.startswith("audio/") or ctype == "application/ogg"))
     )
-    if not is_img and not is_audio:
+    is_doc = (not is_img) and (not is_audio) and (
+        ext_l in ALLOWED_DOC_EXTS
+        or (not ext_l and ctype in DOC_CONTENT_TYPE_EXT)
+    )
+    if not is_img and not is_audio and not is_doc:
         return False, f"unsupported attachment ignored ({ctype or ext_l or 'unknown'})", None
 
     if is_img:
@@ -301,11 +356,16 @@ def validate_and_build_media_path(att, msg_id, idx, media_dir):
         if ext_l not in ALLOWED_IMG_EXTS:
             ext_l = CONTENT_TYPE_EXT.get(ctype, ".png")
         default_stem = "image"
-    else:
+    elif is_audio:
         media_kind = "audio"
         if ext_l not in ALLOWED_AUDIO_EXTS:
             ext_l = AUDIO_CONTENT_TYPE_EXT.get(ctype, ".ogg")
         default_stem = "voice"
+    else:
+        media_kind = "file"
+        if ext_l not in ALLOWED_DOC_EXTS:
+            ext_l = DOC_CONTENT_TYPE_EXT.get(ctype, ".txt")
+        default_stem = "file"
 
     safe_msg = re.sub(r"[^0-9A-Za-z_-]", "", str(msg_id or "msg"))[:32] or "msg"
     safe_stem = re.sub(r"[^0-9A-Za-z._-]", "_", stem).strip("._-")[:48] or default_stem
@@ -412,19 +472,19 @@ def merge_history_records(new_records, history_file):
             prev = by_id[rid]
             merged = dict(prev)
             merged.update({k: v for k, v in rec.items() if v not in (None, "", [])})
-            imgs = []
-            for p in list(prev.get("images") or []) + list(rec.get("images") or []):
-                if p and p not in imgs:
-                    imgs.append(p)
-            merged["images"] = imgs
-            auds = []
-            for p in list(prev.get("audio") or []) + list(rec.get("audio") or []):
-                if p and p not in auds:
-                    auds.append(p)
-            merged["audio"] = auds
+            for mkey in ("images", "audio", "files"):
+                vals = []
+                for p in list(prev.get(mkey) or []) + list(rec.get(mkey) or []):
+                    if p and p not in vals:
+                        vals.append(p)
+                merged[mkey] = vals
             by_id[rid] = merged
         else:
-            by_id[rid] = dict(rec)
+            item = dict(rec)
+            item.setdefault("images", [])
+            item.setdefault("audio", [])
+            item.setdefault("files", [])
+            by_id[rid] = item
 
     for r in existing:
         _absorb(r)
@@ -437,7 +497,59 @@ def merge_history_records(new_records, history_file):
     return len(all_recs)
 
 
-def normalize_discord_message(msg, media_dir, source="gateway", download_media=True):
+def extract_reply_context(msg, history_file=None, history_by_id=None, max_chars=240):
+    """Extract reply-to context from Discord referenced_message/message_reference + local history media."""
+    ref = msg.get("referenced_message")
+    ref_meta = msg.get("message_reference") or {}
+    ref_id = ""
+    if isinstance(ref, dict) and ref.get("id"):
+        ref_id = str(ref.get("id")).strip()
+    elif isinstance(ref_meta, dict) and ref_meta.get("message_id"):
+        ref_id = str(ref_meta.get("message_id")).strip()
+    if not ref_id:
+        return None
+
+    hist_rec = None
+    if isinstance(history_by_id, dict):
+        hist_rec = history_by_id.get(ref_id)
+    elif history_file and os.path.isfile(history_file):
+        for r in reversed(read_history(history_file)):
+            if str(r.get("id") or "").strip() == ref_id:
+                hist_rec = r
+                break
+
+    ref_author = ""
+    ref_content = ""
+    if isinstance(ref, dict):
+        ra = ref.get("author") or {}
+        ref_author = str(ra.get("global_name") or ra.get("username") or "").strip()
+        ref_content = str(ref.get("content") or "").strip()
+    if hist_rec:
+        if not ref_author:
+            ref_author = str(hist_rec.get("author") or "").strip()
+        if not ref_content:
+            ref_content = str(hist_rec.get("content") or "").strip()
+
+    ref_content = re.sub(r"\s+", " ", ref_content).strip()
+    if len(ref_content) > max_chars:
+        ref_content = ref_content[: max(1, max_chars - 1)].rstrip() + "…"
+
+    media = []
+    if hist_rec:
+        for mkey in ("images", "audio", "files"):
+            for p in hist_rec.get(mkey) or []:
+                if p and p not in media:
+                    media.append(p)
+
+    return {
+        "id": ref_id,
+        "author": ref_author or "unknown",
+        "content": ref_content,
+        "media": media,
+    }
+
+
+def normalize_discord_message(msg, media_dir, source="gateway", download_media=True, history_file=None, history_by_id=None):
     mid = str(msg.get("id") or "").strip()
     author = msg.get("author") or {}
     author_name = (
@@ -455,6 +567,7 @@ def normalize_discord_message(msg, media_dir, source="gateway", download_media=T
 
     images = []
     audio = []
+    files = []
     rejected = []
     for idx, att in enumerate(msg.get("attachments") or []):
         if download_media:
@@ -462,6 +575,8 @@ def normalize_discord_message(msg, media_dir, source="gateway", download_media=T
             if path:
                 if media_kind == "audio":
                     audio.append(path)
+                elif media_kind == "file":
+                    files.append(path)
                 else:
                     images.append(path)
             else:
@@ -471,6 +586,8 @@ def normalize_discord_message(msg, media_dir, source="gateway", download_media=T
             if ok:
                 if media_kind == "audio":
                     audio.append(dest_or_reason)
+                elif media_kind == "file":
+                    files.append(dest_or_reason)
                 else:
                     images.append(dest_or_reason)
             else:
@@ -487,8 +604,12 @@ def normalize_discord_message(msg, media_dir, source="gateway", download_media=T
         "content": content,
         "images": images,
         "audio": audio,
+        "files": files,
         "source": source,
     }
+    reply_ctx = extract_reply_context(msg, history_file=history_file, history_by_id=history_by_id)
+    if reply_ctx:
+        record["reply_to"] = reply_ctx
     return record, rejected
 
 
@@ -859,7 +980,7 @@ def synthesize_discord_voice_ogg(text, ogg_path, voice=DEFAULT_TTS_VOICE, rate=D
 # -----------------------------------------------------------------------------
 # Dynamic Island #chief Chat Preview Toast
 # -----------------------------------------------------------------------------
-def format_island_preview(direction, text, image_count=0, audio_count=0, max_chars=36):
+def format_island_preview(direction, text, image_count=0, audio_count=0, file_count=0, max_chars=36):
     """Format a safe, compact Dynamic Island chat preview (supports CJK, strips tmux style tags)."""
     prefix = "Discord <- " if direction == "in" else "Discord -> "
     s = re.sub(r"\s+", " ", (text or "").replace("\r", " ").replace("\n", " ")).strip()
@@ -870,6 +991,7 @@ def format_island_preview(direction, text, image_count=0, audio_count=0, max_cha
 
     img_n = max(0, int(image_count or 0))
     aud_n = max(0, int(audio_count or 0))
+    fil_n = max(0, int(file_count or 0))
     if not s:
         tags = []
         if aud_n == 1:
@@ -880,6 +1002,10 @@ def format_island_preview(direction, text, image_count=0, audio_count=0, max_cha
             tags.append("img")
         elif img_n > 1:
             tags.append(f"img x{img_n}")
+        if fil_n == 1:
+            tags.append("file")
+        elif fil_n > 1:
+            tags.append(f"file x{fil_n}")
         if not tags:
             return ""
         return f"{prefix}[{' +'.join(tags)}]"
@@ -893,6 +1019,10 @@ def format_island_preview(direction, text, image_count=0, audio_count=0, max_cha
         suffix_parts.append("+voice")
     elif aud_n > 1:
         suffix_parts.append(f"+voice x{aud_n}")
+    if fil_n == 1:
+        suffix_parts.append("+file")
+    elif fil_n > 1:
+        suffix_parts.append(f"+file x{fil_n}")
     suffix = (" " + " ".join(suffix_parts)) if suffix_parts else ""
 
     budget = max(8, int(max_chars) - len(suffix))
@@ -901,9 +1031,9 @@ def format_island_preview(direction, text, image_count=0, audio_count=0, max_cha
     return f"{prefix}{s}{suffix}"
 
 
-def _island_toast(direction, text, image_count=0, audio_count=0, engine_path=DEFAULT_TMUX_ENGINE):
+def _island_toast(direction, text, image_count=0, audio_count=0, file_count=0, engine_path=DEFAULT_TMUX_ENGINE):
     """Best-effort non-blocking Dynamic Island preview toast (never breaks messaging)."""
-    preview = format_island_preview(direction, text, image_count=image_count, audio_count=audio_count)
+    preview = format_island_preview(direction, text, image_count=image_count, audio_count=audio_count, file_count=file_count)
     if not preview or not os.path.isfile(engine_path):
         return False
     try:
@@ -916,6 +1046,722 @@ def _island_toast(direction, text, image_count=0, audio_count=0, engine_path=DEF
         return r.returncode == 0
     except Exception:
         return False
+
+
+def trigger_typing(cfg, timeout=2.5, background=True):
+    """Best-effort Discord Typing Indicator (POST /channels/{id}/typing) for instant human feedback."""
+    token = (cfg.get("token") or "").strip()
+    ch_id = (cfg.get("channel_id") or "").strip()
+    if not token or not ch_id:
+        return False
+    url = f"{DISCORD_API}/channels/{ch_id}/typing"
+
+    def _fire():
+        try:
+            req = urllib.request.Request(
+                url,
+                data=b"",
+                headers={
+                    "User-Agent": DISCORD_USER_AGENT,
+                    "Authorization": f"Bot {token}",
+                },
+                method="POST",
+            )
+            with urllib.request.urlopen(req, timeout=timeout):
+                pass
+        except Exception:
+            pass
+
+    if background:
+        t = threading.Thread(target=_fire, name="discord-typing", daemon=True)
+        t.start()
+        return True
+    _fire()
+    return True
+
+
+def build_send_extra_payload(reply_to=None, embeds=None):
+    """Build Discord extra_payload for outbound message_reference (reply threading) and/or embeds."""
+    extra = {}
+    rid = str(reply_to or "").strip()
+    if rid:
+        extra["message_reference"] = {
+            "message_id": rid,
+            "fail_if_not_exists": False,
+        }
+    if embeds:
+        extra["embeds"] = list(embeds)
+    return extra
+
+
+# -----------------------------------------------------------------------------
+# Heartbeat Self-Heal, Telemetry (health.json), & Deep Health Evaluation
+# -----------------------------------------------------------------------------
+class HeartbeatTracker:
+    """Tracks Gateway heartbeat latency and detects zombie sockets (2 consecutive missed ACKs)."""
+
+    def __init__(self, max_missed_acks=MAX_MISSED_HEARTBEAT_ACKS):
+        self.max_missed_acks = max(1, int(max_missed_acks))
+        self.interval_s = 41.25
+        self.awaiting_ack = False
+        self.last_sent_mono = None
+        self.last_sent_ts = None
+        self.last_ack_ts = None
+        self.heartbeat_ms = None
+        self.missed_acks = 0
+
+    def reset_connection(self, interval_s=None):
+        if interval_s is not None:
+            self.interval_s = max(5.0, float(interval_s))
+        self.awaiting_ack = False
+        self.last_sent_mono = None
+        self.missed_acks = 0
+
+    def on_send(self, now_mono=None, now_ts=None):
+        """Record an outgoing heartbeat; return False if zombie threshold (>= max_missed_acks) reached."""
+        m = time.monotonic() if now_mono is None else float(now_mono)
+        t = time.time() if now_ts is None else float(now_ts)
+        if self.awaiting_ack:
+            self.missed_acks += 1
+            if self.missed_acks >= self.max_missed_acks:
+                return False
+        self.awaiting_ack = True
+        self.last_sent_mono = m
+        self.last_sent_ts = t
+        return True
+
+    def on_ack(self, now_mono=None, now_ts=None):
+        """Record a received op=11 HEARTBEAT_ACK and compute RTT ms."""
+        m = time.monotonic() if now_mono is None else float(now_mono)
+        t = time.time() if now_ts is None else float(now_ts)
+        if self.last_sent_mono is not None:
+            self.heartbeat_ms = max(0, int(round((m - self.last_sent_mono) * 1000.0)))
+        self.awaiting_ack = False
+        self.missed_acks = 0
+        self.last_ack_ts = t
+        return self.heartbeat_ms
+
+
+def format_uptime(seconds):
+    sec = max(0, int(seconds or 0))
+    days, rem = divmod(sec, 86400)
+    hrs, rem = divmod(rem, 3600)
+    mins, s = divmod(rem, 60)
+    if days > 0:
+        return f"{days}d{hrs}h"
+    if hrs > 0:
+        return f"{hrs}h{mins}m"
+    if mins > 0:
+        return f"{mins}m{s}s"
+    return f"{s}s"
+
+
+def _parse_iso_epoch(ts_str):
+    s = str(ts_str or "").strip()
+    if not s:
+        return None
+    try:
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        return datetime.fromisoformat(s).timestamp()
+    except Exception:
+        return None
+
+
+def get_inbox_stats(inbox_file, cursor_file, now_ts=None):
+    """Compute inbox.jsonl total lines, cursor offset, unread count, and oldest unread lag seconds."""
+    now = time.time() if now_ts is None else float(now_ts)
+    stats = {
+        "exists": False,
+        "size_bytes": 0,
+        "cursor_offset": 0,
+        "total_lines": 0,
+        "unread_count": 0,
+        "oldest_unread_age_s": 0.0,
+    }
+    if not inbox_file or not os.path.isfile(inbox_file):
+        return stats
+    try:
+        st = os.stat(inbox_file)
+    except OSError:
+        return stats
+
+    stats["exists"] = True
+    stats["size_bytes"] = int(st.st_size)
+
+    cur_inode = None
+    cur_offset = 0
+    if cursor_file and os.path.isfile(cursor_file):
+        try:
+            cobj = json.loads(open(cursor_file, "r", encoding="utf-8").read())
+            if isinstance(cobj, dict):
+                cur_inode = cobj.get("inode")
+                cur_offset = int(cobj.get("offset") or 0)
+        except Exception:
+            cur_inode = None
+            cur_offset = 0
+
+    start_offset = cur_offset if (cur_inode == st.st_ino and 0 <= cur_offset <= st.st_size) else 0
+    stats["cursor_offset"] = start_offset
+
+    total_lines = 0
+    unread_count = 0
+    oldest_unread_ts = None
+    try:
+        with open(inbox_file, "rb") as f:
+            while True:
+                pos = f.tell()
+                raw_ln = f.readline()
+                if not raw_ln:
+                    break
+                s = raw_ln.decode("utf-8", errors="replace").strip()
+                if not s:
+                    continue
+                total_lines += 1
+                if pos >= start_offset:
+                    unread_count += 1
+                    if oldest_unread_ts is None:
+                        try:
+                            rec = json.loads(s)
+                            ep = _parse_iso_epoch(rec.get("ts"))
+                            oldest_unread_ts = ep if ep is not None else float(st.st_mtime)
+                        except Exception:
+                            oldest_unread_ts = float(st.st_mtime)
+    except OSError:
+        pass
+
+    stats["total_lines"] = total_lines
+    stats["unread_count"] = unread_count
+    if unread_count > 0 and oldest_unread_ts is not None:
+        stats["oldest_unread_age_s"] = round(max(0.0, now - oldest_unread_ts), 1)
+    return stats
+
+
+def write_health_telemetry(health_file, data):
+    """Atomically write daemon health telemetry JSON (chmod 0600, zero secrets)."""
+    if not health_file:
+        return
+    safe = dict(data)
+    if safe.get("last_error"):
+        safe["last_error"] = redact_secrets(str(safe["last_error"]))[:240]
+    safe["updated_ts"] = round(time.time(), 3)
+    try:
+        atomic_write_private(health_file, (json.dumps(safe, ensure_ascii=False, indent=2) + "\n").encode("utf-8"), mode=0o600)
+    except OSError:
+        pass
+
+
+def read_health_telemetry(health_file):
+    if not health_file or not os.path.isfile(health_file):
+        return None
+    try:
+        obj = json.loads(open(health_file, "r", encoding="utf-8").read())
+        return obj if isinstance(obj, dict) else None
+    except Exception:
+        return None
+
+
+def _is_pid_alive(pid):
+    try:
+        p = int(pid)
+        if p <= 0:
+            return False
+        os.kill(p, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+    except Exception:
+        return False
+
+
+def _query_service_state(service_name=DEFAULT_SERVICE_NAME, user=True):
+    cmd = ["systemctl", "--user", "is-active", service_name] if user else ["systemctl", "is-active", service_name]
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=2.0)
+        return (r.stdout or r.stderr or "").strip() or "unknown"
+    except Exception:
+        return "unknown"
+
+
+def _find_chief_watch_pids():
+    try:
+        r = subprocess.run(["pgrep", "-f", "tmux-ai-engine.py wait-event"], capture_output=True, text=True, timeout=1.5)
+        if r.returncode != 0:
+            return []
+        return [int(x) for x in r.stdout.split() if x.isdigit()]
+    except Exception:
+        return []
+
+
+def evaluate_health(cfg, now_ts=None, service_state=None, check_pid=True):
+    """Evaluate chief-discord daemon & inbox health. Returns structured dict with ok/status/reasons."""
+    now = time.time() if now_ts is None else float(now_ts)
+    svc = service_state if service_state is not None else _query_service_state(DEFAULT_SERVICE_NAME, user=True)
+    health_file = cfg.get("health_file") or os.path.join(cfg["data_dir"], "health.json")
+    telem = read_health_telemetry(health_file)
+    inbox = get_inbox_stats(cfg.get("inbox_file"), cfg.get("inbox_cursor"), now_ts=now)
+
+    reasons = []
+    if svc != "active":
+        reasons.append(f"service={svc}")
+
+    pid_alive = False
+    state = "MISSING"
+    ack_age_s = None
+    uptime_s = None
+    missed_acks = 0
+    heartbeat_ms = None
+    reconnects = 0
+
+    if telem is None:
+        reasons.append("health.json missing or unreadable")
+    else:
+        pid = telem.get("pid")
+        pid_alive = _is_pid_alive(pid) if check_pid else bool(pid)
+        if not pid_alive:
+            reasons.append(f"daemon pid {pid} not alive")
+        state = str(telem.get("state") or "UNKNOWN")
+        if state != "READY":
+            reasons.append(f"gateway state={state}")
+        missed_acks = int(telem.get("missed_acks") or 0)
+        if missed_acks >= MAX_MISSED_HEARTBEAT_ACKS:
+            reasons.append(f"missed_acks={missed_acks}")
+        heartbeat_ms = telem.get("heartbeat_ms")
+        reconnects = int(telem.get("reconnects") or 0)
+        started_ts = telem.get("started_ts")
+        if started_ts:
+            uptime_s = round(max(0.0, now - float(started_ts)), 1)
+        last_ack_ts = telem.get("last_ack_ts")
+        if last_ack_ts is not None:
+            ack_age_s = round(max(0.0, now - float(last_ack_ts)), 1)
+            if ack_age_s > HEALTH_ACK_MAX_AGE_S:
+                reasons.append(f"stale heartbeat ACK ({ack_age_s:.0f}s > {int(HEALTH_ACK_MAX_AGE_S)}s)")
+        else:
+            # Allow brief startup grace (<=15s) before first heartbeat ACK arrives
+            if uptime_s is None or uptime_s > 15.0:
+                reasons.append("no heartbeat ACK received yet")
+
+    if inbox["unread_count"] > 0 and inbox["oldest_unread_age_s"] > HEALTH_INBOX_MAX_LAG_S:
+        reasons.append(
+            f"unread inbox lag ({inbox['unread_count']} msg, oldest {inbox['oldest_unread_age_s']:.0f}s > {int(HEALTH_INBOX_MAX_LAG_S)}s)"
+        )
+
+    ok = len(reasons) == 0
+    return {
+        "ok": ok,
+        "status": "PASS" if ok else "FAIL",
+        "reasons": reasons,
+        "service": svc,
+        "state": state,
+        "pid": (telem or {}).get("pid"),
+        "pid_alive": pid_alive,
+        "uptime_s": uptime_s,
+        "heartbeat_ms": heartbeat_ms,
+        "ack_age_s": ack_age_s,
+        "missed_acks": missed_acks,
+        "reconnects": reconnects,
+        "seq": (telem or {}).get("seq"),
+        "session_active": bool((telem or {}).get("session_active")),
+        "inbox": inbox,
+        "health_file": health_file,
+    }
+
+
+# -----------------------------------------------------------------------------
+# Zero-LLM Local Bang Commands (!ping, !health, !tabs, !debug)
+# -----------------------------------------------------------------------------
+def parse_bang_command(content):
+    """Return normalized bang command ('!ping'|'!health'|'!tabs'|'!debug') or None."""
+    s = (content or "").strip()
+    if not s.startswith("!"):
+        return None
+    tok = s.split(None, 1)[0].lower()
+    return tok if tok in BANG_COMMANDS else None
+
+
+def _tts_status_summary(cfg):
+    has_gem = bool((cfg.get("gemini_api_key") or "").strip())
+    gem_voice = cfg.get("gemini_voice") or DEFAULT_GEMINI_VOICE
+    edge_exe = DEFAULT_TTS_BIN if os.path.isfile(DEFAULT_TTS_BIN) else (shutil.which("edge-tts") or "")
+    has_edge = bool(edge_exe)
+    if has_gem:
+        fb = f"edge ({DEFAULT_TTS_VOICE})" if has_edge else "none"
+        return f"gemini ({gem_voice}) · fallback: {fb}"
+    if has_edge:
+        return f"edge ({DEFAULT_TTS_VOICE}, {DEFAULT_TTS_RATE}, {DEFAULT_TTS_PITCH})"
+    return "unavailable"
+
+
+def _media_cache_stats(media_dir):
+    if not media_dir or not os.path.isdir(media_dir):
+        return 0, 0.0
+    cnt = 0
+    total_b = 0
+    try:
+        for entry in os.scandir(media_dir):
+            if entry.is_file():
+                cnt += 1
+                try:
+                    total_b += entry.stat().st_size
+                except OSError:
+                    pass
+    except OSError:
+        pass
+    return cnt, round(total_b / (1024.0 * 1024.0), 2)
+
+
+def _run_quick_cmd(cmd, timeout=2.0):
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        return r.returncode, (r.stdout or "").strip(), (r.stderr or "").strip()
+    except Exception as exc:
+        return 1, "", str(exc)
+
+
+def _extract_pane_model(pane_id):
+    rc, out, _ = _run_quick_cmd(["tmux", "capture-pane", "-p", "-J", "-t", pane_id, "-S", "-10"], timeout=1.0)
+    if rc != 0 or not out:
+        return ""
+    for ln in reversed(out.splitlines()):
+        m = re.search(r"\b(Gemini\s+\d[^\s·│|]*(?:\s+[A-Za-z0-9._-]+)?|Claude\s+[^\s·│|]+|GPT-\d[^\s·│|]*|Codex[^\s·│|]*)", ln)
+        if m:
+            return m.group(1).strip()[:28]
+    return ""
+
+
+def build_ping_reply(cfg, runtime_state=None):
+    st = runtime_state or {}
+    hb_ms = st.get("heartbeat_ms")
+    started = st.get("started_ts")
+    if hb_ms is None or started is None:
+        telem = read_health_telemetry(cfg.get("health_file")) or {}
+        if hb_ms is None:
+            hb_ms = telem.get("heartbeat_ms")
+        if started is None:
+            started = telem.get("started_ts")
+    lat_s = f"{int(hb_ms)}ms" if hb_ms is not None else "n/a"
+    up_s = format_uptime(time.time() - float(started)) if started else "n/a"
+    return f"pong · gateway {lat_s} · uptime {up_s}"
+
+
+def build_health_embed(cfg, runtime_state=None):
+    """Build cold Catppuccin Mocha Discord Embed for !health (ZERO orange)."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _doctor():
+        if not os.path.isfile(DEFAULT_TMUX_HUB):
+            return "missing"
+        rc, out, _ = _run_quick_cmd([DEFAULT_TMUX_HUB, "--doctor", "--check"], timeout=3.0)
+        for ln in reversed(out.splitlines()):
+            if "SUMMARY" in ln or "pass=" in ln:
+                return ln.strip()[:80]
+        return f"rc={rc}"
+
+    with ThreadPoolExecutor(max_workers=6) as ex:
+        f_hlth = ex.submit(evaluate_health, cfg)
+        f_watch = ex.submit(_find_chief_watch_pids)
+        f_patrol = ex.submit(_query_service_state, "tmux-fleet-patrol.timer", True)
+        f_doc = ex.submit(_doctor)
+        f_gs3 = ex.submit(_query_service_state, "gs3-engine", False)
+        f_jn = ex.submit(_query_service_state, "janenut-web", False)
+
+        hlth = f_hlth.result()
+        watch_pids = f_watch.result()
+        patrol_st = f_patrol.result()
+        doc_str = f_doc.result()
+        gs3_st = f_gs3.result()
+        jn_st = f_jn.result()
+
+    du = shutil.disk_usage("/")
+    free_gb = du.free / (1024.0 ** 3)
+    used_pct = (du.used / float(du.total)) * 100.0 if du.total else 0.0
+
+    lat_s = f"{hlth['heartbeat_ms']}ms" if hlth["heartbeat_ms"] is not None else "n/a"
+    ack_s = f"{hlth['ack_age_s']:.0f}s ago" if hlth["ack_age_s"] is not None else "n/a"
+    inb = hlth["inbox"]
+    watch_ok = len(watch_pids) > 0
+    patrol_ok = patrol_st == "active"
+    doc_ok = ("fail=0" in doc_str and "warn=0" in doc_str)
+    all_ok = hlth["ok"] and watch_ok and patrol_ok and doc_ok and used_pct < 90.0
+
+    fields = [
+        {
+            "name": "chief-discord",
+            "value": (
+                f"{hlth['status']} · {hlth['state']} · hb `{lat_s}` · ack `{ack_s}`\n"
+                f"reconnects `{hlth['reconnects']}` · unread `{inb['unread_count']}` (lag `{inb['oldest_unread_age_s']:.0f}s`)"
+            ),
+            "inline": False,
+        },
+        {
+            "name": "chief-watch",
+            "value": f"active (PID {','.join(str(p) for p in watch_pids[:3])})" if watch_ok else "MISSING (not running)",
+            "inline": True,
+        },
+        {
+            "name": "patrol timer",
+            "value": patrol_st,
+            "inline": True,
+        },
+        {
+            "name": "tmux doctor",
+            "value": doc_str,
+            "inline": False,
+        },
+        {
+            "name": "TTS engine",
+            "value": _tts_status_summary(cfg),
+            "inline": False,
+        },
+        {
+            "name": "services & disk",
+            "value": f"gs3-engine `{gs3_st}` · janenut-web `{jn_st}` · `/` `{free_gb:.1f}GB free ({used_pct:.0f}% used)`",
+            "inline": False,
+        },
+    ]
+    if hlth["reasons"]:
+        fields.append({
+            "name": "alerts",
+            "value": "\n".join(f"- {r}" for r in hlth["reasons"])[:500],
+            "inline": False,
+        })
+
+    return {
+        "title": "✦ Chief Workbench Health" + (" · PASS" if all_ok else " · ATTENTION"),
+        "color": EMBED_COLOR_TEAL if all_ok else EMBED_COLOR_PINK,
+        "fields": fields,
+        "footer": {"text": f"uptime {format_uptime(hlth['uptime_s'] or 0)} · local zero-LLM check"},
+    }
+
+
+def build_tabs_embed(cfg):
+    """Build cold Catppuccin Mocha Discord Embed for !tabs (live tmux sessions/windows + repo status)."""
+    from concurrent.futures import ThreadPoolExecutor
+
+    def _scan_ai():
+        if not os.path.isfile(DEFAULT_TMUX_ENGINE):
+            return []
+        rc, out, _ = _run_quick_cmd([sys.executable, DEFAULT_TMUX_ENGINE, "json"], timeout=2.5)
+        if rc == 0 and out:
+            try:
+                data = json.loads(out)
+                return data if isinstance(data, list) else []
+            except Exception:
+                return []
+        return []
+
+    def _list_panes():
+        fmt = "#{pane_id}\t#{session_name}\t#{window_index}\t#{window_name}\t#{pane_index}\t#{pane_current_command}"
+        rc, out, _ = _run_quick_cmd(["tmux", "list-panes", "-a", "-F", fmt], timeout=2.0)
+        panes = []
+        if rc == 0 and out:
+            for ln in out.splitlines():
+                parts = ln.split("\t")
+                if len(parts) < 6 or parts[1] == "chief-popup":
+                    continue
+                panes.append({
+                    "pane_id": parts[0],
+                    "session": parts[1],
+                    "window_index": parts[2],
+                    "window_name": parts[3],
+                    "pane_index": parts[4],
+                    "cmd": parts[5],
+                })
+        return panes
+
+    repos = [
+        ("pure", os.path.join(HOME, "pure")),
+        ("hermes", os.path.join(HOME, "hermes")),
+        ("Taiwan-proxy", os.path.join(HOME, "Taiwan-proxy", "Taiwan-proxy")),
+        ("janenut", os.path.join(HOME, "janenut")),
+        ("gs3", os.path.join(HOME, "go_straight3")),
+    ]
+
+    def _repo_stat(item):
+        name, path = item
+        if not os.path.isdir(path):
+            return None
+        rc1, st_out, _ = _run_quick_cmd(["git", "-C", path, "status", "--porcelain"], timeout=1.5)
+        dirty = len([ln for ln in st_out.splitlines() if ln.strip()]) if rc1 == 0 else -1
+        rc2, unp_out, _ = _run_quick_cmd(["git", "-C", path, "rev-list", "--count", "@{u}..HEAD"], timeout=1.5)
+        unp = int(unp_out) if (rc2 == 0 and unp_out.isdigit()) else 0
+        if dirty == 0 and unp == 0:
+            return f"`{name}` clean"
+        parts = []
+        if dirty > 0:
+            parts.append(f"{dirty} dirty")
+        if unp > 0:
+            parts.append(f"{unp} unpushed")
+        return f"`{name}` {' · '.join(parts)}"
+
+    with ThreadPoolExecutor(max_workers=8) as ex:
+        f_ai = ex.submit(_scan_ai)
+        f_panes = ex.submit(_list_panes)
+        f_repos = [ex.submit(_repo_stat, r) for r in repos]
+
+        ai_list = f_ai.result()
+        panes = f_panes.result()
+        ai_by_pid = {a.get("pane_id"): a for a in ai_list if isinstance(a, dict)}
+
+        model_futs = {
+            p["pane_id"]: ex.submit(_extract_pane_model, p["pane_id"])
+            for p in panes
+            if p["pane_id"] in ai_by_pid
+        }
+        models = {pid: fut.result() for pid, fut in model_futs.items()}
+        repo_lines = [fr.result() for fr in f_repos if fr.result()]
+
+    has_waiting = False
+    lines = []
+    for p in panes:
+        ai = ai_by_pid.get(p["pane_id"])
+        st = ai.get("status", "idle") if ai else "shell"
+        if st == "waiting":
+            has_waiting = True
+        el = ai.get("elapsed_str", "-") if ai else "-"
+        model = models.get(p["pane_id"], "")
+        dot = {"working": "◐", "waiting": "●", "done": "✦", "idle": "○"}.get(st, "·")
+        meta = f"{st} {el}".strip() if st != "shell" else f"shell ({p['cmd']})"
+        if model:
+            meta += f" · {model}"
+        lines.append(f"{dot} `{p['session']}:{p['window_name']}` ({p['session']}:{p['window_index']}) — {meta}")
+
+    desc = "\n".join(lines)[:3200] if lines else "(no active tmux tabs)"
+    fields = []
+    if repo_lines:
+        fields.append({
+            "name": "repos",
+            "value": " · ".join(repo_lines)[:1000],
+            "inline": False,
+        })
+
+    return {
+        "title": f"✦ Live Tmux Tabs ({len(panes)})",
+        "description": desc,
+        "color": EMBED_COLOR_PINK if has_waiting else EMBED_COLOR_SKY,
+        "fields": fields,
+        "footer": {"text": "chief-popup excluded · local zero-LLM snapshot"},
+    }
+
+
+def _collect_recent_error_lines(limit=5):
+    lines = []
+    if os.path.isfile(DEFAULT_ENGINE_ERROR_LOG):
+        try:
+            raw = [ln.strip() for ln in open(DEFAULT_ENGINE_ERROR_LOG, "r", encoding="utf-8", errors="replace") if ln.strip()]
+            lines.extend(raw[-limit:])
+        except OSError:
+            pass
+    rc, jout, _ = _run_quick_cmd(
+        ["journalctl", "--user", "-u", DEFAULT_SERVICE_NAME, "-n", "12", "--no-pager", "-o", "cat"],
+        timeout=1.5,
+    )
+    if rc == 0 and jout:
+        for ln in jout.splitlines():
+            s = ln.strip()
+            if s and any(k in s.lower() for k in ("error", "fatal", "closed", "reconnect", "timeout", "warn")):
+                lines.append(s)
+    redacted = [redact_secrets(ln)[:160] for ln in lines[-limit:]]
+    return redacted
+
+
+def build_debug_embed(cfg, runtime_state=None, error_lines_override=None):
+    """Build cold Catppuccin Mocha Discord Embed for !debug (100% secret-redacted, ZERO orange)."""
+    telem = dict(read_health_telemetry(cfg.get("health_file")) or {})
+    if isinstance(runtime_state, dict):
+        telem.update({k: v for k, v in runtime_state.items() if v is not None})
+
+    inb = get_inbox_stats(cfg.get("inbox_file"), cfg.get("inbox_cursor"))
+    watch_pids = _find_chief_watch_pids()
+    media_cnt, media_mb = _media_cache_stats(cfg.get("media_dir"))
+    up_s = format_uptime(time.time() - float(telem["started_ts"])) if telem.get("started_ts") else "n/a"
+    lat_s = f"{telem['heartbeat_ms']}ms" if telem.get("heartbeat_ms") is not None else "n/a"
+
+    err_lines = (
+        [redact_secrets(x)[:160] for x in error_lines_override[-5:]]
+        if error_lines_override is not None
+        else _collect_recent_error_lines(limit=5)
+    )
+    err_block = "\n".join(err_lines) if err_lines else "(clean — no recent errors)"
+
+    fields = [
+        {
+            "name": "daemon & gateway",
+            "value": (
+                f"pid `{telem.get('pid', os.getpid())}` · uptime `{up_s}` · state `{telem.get('state', 'n/a')}`\n"
+                f"seq `{telem.get('seq')}` · session_active `{bool(telem.get('session_active'))}` · "
+                f"hb `{lat_s}` · reconnects `{telem.get('reconnects', 0)}` · missed_acks `{telem.get('missed_acks', 0)}`"
+            ),
+            "inline": False,
+        },
+        {
+            "name": "inbox & watcher",
+            "value": (
+                f"cursor `{inb['cursor_offset']}/{inb['size_bytes']}B` · lines `{inb['total_lines']}` · "
+                f"unread `{inb['unread_count']}` (lag `{inb['oldest_unread_age_s']:.0f}s`)\n"
+                f"chief-watch PIDs: `{','.join(str(p) for p in watch_pids) if watch_pids else 'none'}`"
+            ),
+            "inline": False,
+        },
+        {
+            "name": "media & TTS",
+            "value": f"media cache `{media_cnt} files ({media_mb:.2f} MB)`\nTTS `{_tts_status_summary(cfg)}`",
+            "inline": False,
+        },
+        {
+            "name": "recent error log (last 5, redacted)",
+            "value": f"```\n{err_block[:950]}\n```",
+            "inline": False,
+        },
+    ]
+    return {
+        "title": "✦ Chief Discord Debug Snapshot",
+        "color": EMBED_COLOR_MAUVE,
+        "fields": fields,
+        "footer": {"text": "all tokens/webhooks/keys redacted · zero-LLM"},
+    }
+
+
+def handle_bang_command(cmd, msg_id, cfg, runtime_state=None, reply_fn=None):
+    """Execute a zero-LLM local bang command and send instant Discord reply (plain or Catppuccin embed)."""
+    content = ""
+    embeds = None
+    if cmd == "!ping":
+        content = build_ping_reply(cfg, runtime_state=runtime_state)
+    elif cmd == "!health":
+        embeds = [build_health_embed(cfg, runtime_state=runtime_state)]
+    elif cmd == "!tabs":
+        embeds = [build_tabs_embed(cfg)]
+    elif cmd == "!debug":
+        embeds = [build_debug_embed(cfg, runtime_state=runtime_state)]
+    else:
+        return {"ok": False, "command": cmd, "error": "unknown bang command"}
+
+    extra = build_send_extra_payload(reply_to=msg_id, embeds=embeds)
+    if reply_fn is not None:
+        reply_fn(content=content, extra_payload=extra, command=cmd)
+        return {"ok": True, "command": cmd, "content": content, "embeds": embeds, "extra_payload": extra}
+
+    use_bot = bool(cfg.get("token") and cfg.get("channel_id"))
+    if use_bot:
+        url = f"{DISCORD_API}/channels/{cfg['channel_id']}/messages"
+        token = cfg["token"]
+    elif cfg.get("webhook_url"):
+        sep = "&" if "?" in cfg["webhook_url"] else "?"
+        url = f"{cfg['webhook_url']}{sep}wait=true"
+        token = None
+        extra.pop("message_reference", None)
+    else:
+        return {"ok": False, "command": cmd, "error": "no transport configured"}
+
+    try:
+        discord_send_request(url, token, content, extra_payload=extra, timeout=10)
+        return {"ok": True, "command": cmd, "content": content, "embeds": embeds}
+    except Exception as exc:
+        log_info(f"bang command {cmd} reply failed: {redact_secrets(exc)}")
+        return {"ok": False, "command": cmd, "error": redact_secrets(exc)}
 
 
 # -----------------------------------------------------------------------------
@@ -932,7 +1778,10 @@ def append_inbox_message(record, inbox_file):
         "content": str(record.get("content") or ""),
         "images": list(record.get("images") or []),
         "audio": list(record.get("audio") or []),
+        "files": list(record.get("files") or []),
     }
+    if record.get("reply_to"):
+        compact["reply_to"] = record["reply_to"]
     line = (json.dumps(compact, ensure_ascii=False) + "\n").encode("utf-8")
     fd = os.open(inbox_file, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     try:
@@ -944,12 +1793,22 @@ def append_inbox_message(record, inbox_file):
     return compact
 
 
-def process_gateway_message(msg, cfg, download_media=True, notify_fn=None):
+def process_gateway_message(
+    msg,
+    cfg,
+    download_media=True,
+    notify_fn=None,
+    typing_fn=None,
+    bang_reply_fn=None,
+    runtime_state=None,
+    async_bang=False,
+):
     """Process a Discord MESSAGE_CREATE payload with strict channel filter + anti-loop guard.
 
     Records ALL #chief messages (human + bot + webhook) to history.jsonl.
-    For human messages only: flashes Dynamic Island preview and enqueues silently into inbox.jsonl
-    (never injects tmux send-keys into assistant:1.1).
+    Handles zero-LLM local bang commands (!ping, !health, !tabs, !debug) immediately without enqueuing.
+    For normal human messages: triggers Discord Typing Indicator, flashes Dynamic Island preview,
+    and enqueues silently into inbox.jsonl (never injects tmux send-keys into assistant:1.1).
     """
     expected_ch = str(cfg.get("channel_id") or "").strip()
     msg_ch = str(msg.get("channel_id") or "").strip()
@@ -962,6 +1821,7 @@ def process_gateway_message(msg, cfg, download_media=True, notify_fn=None):
         cfg["media_dir"],
         source="gateway",
         download_media=download_media,
+        history_file=cfg.get("history_file"),
     )
     merge_history_records([record], cfg["history_file"])
 
@@ -973,13 +1833,41 @@ def process_gateway_message(msg, cfg, download_media=True, notify_fn=None):
     if allowed and record["author_id"] not in allowed:
         return {"action": "recorded_only_unallowed_user", "record": record, "rejected_attachments": rejected}
 
-    if not record["content"].strip() and not record["images"] and not record["audio"]:
+    if not record["content"].strip() and not record["images"] and not record["audio"] and not record["files"]:
         return {"action": "recorded_only_empty", "record": record, "rejected_attachments": rejected}
+
+    # Instant zero-LLM local bang commands: NEVER enqueued to inbox.jsonl
+    bang_cmd = parse_bang_command(record["content"])
+    if bang_cmd:
+        if async_bang and bang_reply_fn is None:
+            t = threading.Thread(
+                target=handle_bang_command,
+                args=(bang_cmd, record["id"], cfg),
+                kwargs={"runtime_state": runtime_state},
+                name=f"bang-{bang_cmd.lstrip('!')}",
+                daemon=True,
+            )
+            t.start()
+            return {"action": "bang_command", "command": bang_cmd, "async": True, "record": record}
+        bres = handle_bang_command(
+            bang_cmd,
+            record["id"],
+            cfg,
+            runtime_state=runtime_state,
+            reply_fn=bang_reply_fn,
+        )
+        return {"action": "bang_command", "command": bang_cmd, "result": bres, "record": record}
+
+    # Instant typing indicator (<150ms, non-blocking) so syuan sees "typing..." right away
+    if typing_fn is not None:
+        typing_fn(cfg)
+    else:
+        trigger_typing(cfg, background=True)
 
     if notify_fn is not None:
         notify_fn("in", record["content"], len(record["images"]), len(record["audio"]))
     else:
-        _island_toast("in", record["content"], len(record["images"]), len(record["audio"]))
+        _island_toast("in", record["content"], len(record["images"]), len(record["audio"]), len(record["files"]))
 
     inbox_rec = append_inbox_message(record, cfg["inbox_file"])
     return {
@@ -1168,6 +2056,7 @@ class SimpleTLSWebSocket:
 def cmd_send(args, cfg):
     files = []
     use_stdin = False
+    reply_to = None
     pos = []
     i = 0
     while i < len(args):
@@ -1178,6 +2067,12 @@ def cmd_send(args, cfg):
         elif tok.startswith("--file="):
             files.append(os.path.abspath(os.path.expanduser(tok.split("=", 1)[1])))
             i += 1
+        elif tok == "--reply-to" and i + 1 < len(args):
+            reply_to = args[i + 1].strip()
+            i += 2
+        elif tok.startswith("--reply-to="):
+            reply_to = tok.split("=", 1)[1].strip()
+            i += 1
         elif tok == "--stdin":
             use_stdin = True
             i += 1
@@ -1187,6 +2082,10 @@ def cmd_send(args, cfg):
         else:
             pos.append(tok)
             i += 1
+
+    if reply_to is not None and not reply_to.isdigit():
+        print(f"Error: --reply-to requires a numeric Discord message ID, got '{reply_to}'", file=sys.stderr)
+        return 1
 
     text = sys.stdin.read() if use_stdin else " ".join(pos)
     text = text.strip()
@@ -1217,17 +2116,26 @@ def cmd_send(args, cfg):
 
     chunks = split_message_chunks(text, MAX_CHUNK_CHARS) if text else [""]
     ensure_data_dirs(cfg)
-    sent_img_files = [fp for fp in files if os.path.splitext(fp)[1].lower() not in ALLOWED_AUDIO_EXTS]
+    sent_img_files = [fp for fp in files if os.path.splitext(fp)[1].lower() in ALLOWED_IMG_EXTS]
     sent_aud_files = [fp for fp in files if os.path.splitext(fp)[1].lower() in ALLOWED_AUDIO_EXTS]
+    sent_doc_files = [
+        fp for fp in files
+        if os.path.splitext(fp)[1].lower() not in ALLOWED_IMG_EXTS
+        and os.path.splitext(fp)[1].lower() not in ALLOWED_AUDIO_EXTS
+    ]
     sent_records = []
     for idx, chunk in enumerate(chunks):
         chunk_files = files if idx == len(chunks) - 1 else []
-        _, resp = discord_send_request(url, token, chunk, file_paths=chunk_files)
+        extra = build_send_extra_payload(reply_to=reply_to) if (idx == 0 and reply_to and use_bot) else None
+        _, resp = discord_send_request(url, token, chunk, file_paths=chunk_files, extra_payload=extra)
         if isinstance(resp, dict) and resp.get("id"):
-            rec, _ = normalize_discord_message(resp, cfg["media_dir"], source="send", download_media=False)
+            rec, _ = normalize_discord_message(
+                resp, cfg["media_dir"], source="send", download_media=False, history_file=cfg["history_file"]
+            )
             if chunk_files:
                 rec["images"] = list(sent_img_files)
                 rec["audio"] = list(sent_aud_files)
+                rec["files"] = list(sent_doc_files)
         else:
             rec = {
                 "id": f"local_{time.time_ns()}",
@@ -1240,18 +2148,22 @@ def cmd_send(args, cfg):
                 "content": chunk,
                 "images": list(sent_img_files) if chunk_files else [],
                 "audio": list(sent_aud_files) if chunk_files else [],
+                "files": list(sent_doc_files) if chunk_files else [],
                 "source": "send",
             }
         sent_records.append(rec)
 
     merge_history_records(sent_records, cfg["history_file"])
-    _island_toast("out", text, len(sent_img_files), len(sent_aud_files))
-    print(json.dumps({
+    _island_toast("out", text, len(sent_img_files), len(sent_aud_files), len(sent_doc_files))
+    out_obj = {
         "ok": True,
         "via": "bot" if use_bot else "webhook",
         "chunks": len(sent_records),
         "message_ids": [r["id"] for r in sent_records],
-    }, ensure_ascii=False))
+    }
+    if reply_to:
+        out_obj["reply_to"] = reply_to
+    print(json.dumps(out_obj, ensure_ascii=False))
     return 0
 
 
@@ -1516,12 +2428,20 @@ def cmd_history(args, cfg):
         content = (r.get("content") or "").strip()
         imgs = r.get("images") or []
         auds = r.get("audio") or []
+        fls = r.get("files") or []
+        rep = r.get("reply_to") if isinstance(r.get("reply_to"), dict) else None
         line = f"[{ts}] ({role}) {author}: {content}" if content else f"[{ts}] ({role}) {author}:"
         print(line)
+        if rep:
+            r_auth = rep.get("author") or "unknown"
+            r_txt = (rep.get("content") or "").strip()
+            print(f"    [reply-to {rep.get('id', '')} ({r_auth}): {r_txt[:100]}]")
         for p in imgs:
             print(f"    [image: {p}]")
         for p in auds:
             print(f"    [audio: {p}]")
+        for p in fls:
+            print(f"    [file: {p}]")
     return 0
 
 
@@ -1545,16 +2465,23 @@ def cmd_sync(args, cfg):
         print("Error: unexpected Discord API response", file=sys.stderr)
         return 1
 
+    hist_by_id = {str(r.get("id") or ""): r for r in read_history(cfg["history_file"]) if r.get("id")}
     # Discord returns newest-first; normalize oldest-first
     records = []
     downloaded_img = 0
     downloaded_aud = 0
+    downloaded_file = 0
     rejected = 0
     for msg in reversed(msgs):
-        rec, rej = normalize_discord_message(msg, cfg["media_dir"], source="sync", download_media=True)
+        rec, rej = normalize_discord_message(
+            msg, cfg["media_dir"], source="sync", download_media=True, history_by_id=hist_by_id
+        )
+        if rec.get("id"):
+            hist_by_id[rec["id"]] = rec
         records.append(rec)
         downloaded_img += len(rec["images"])
         downloaded_aud += len(rec["audio"])
+        downloaded_file += len(rec["files"])
         rejected += len(rej)
 
     total = merge_history_records(records, cfg["history_file"])
@@ -1563,10 +2490,32 @@ def cmd_sync(args, cfg):
         "fetched": len(records),
         "images": downloaded_img,
         "audio": downloaded_aud,
+        "files": downloaded_file,
         "rejected_attachments": rejected,
         "history_total": total,
     }, ensure_ascii=False))
     return 0
+
+
+def cmd_health(args, cfg):
+    """Deep health check CLI for chief-discord daemon & inbox (exit 0 healthy, 1 unhealthy)."""
+    as_json = "--json" in args
+    res = evaluate_health(cfg)
+    if as_json:
+        print(json.dumps(res, ensure_ascii=False))
+    else:
+        lat_s = f"{res['heartbeat_ms']}ms" if res["heartbeat_ms"] is not None else "n/a"
+        ack_s = f"{res['ack_age_s']:.0f}s" if res["ack_age_s"] is not None else "n/a"
+        up_s = format_uptime(res["uptime_s"] or 0) if res["uptime_s"] is not None else "n/a"
+        inb = res["inbox"]
+        print(
+            f"[{res['status']}] service={res['service']} state={res['state']} pid={res['pid']} "
+            f"uptime={up_s} hb={lat_s} ack_age={ack_s} missed={res['missed_acks']} "
+            f"reconnects={res['reconnects']} unread={inb['unread_count']} (lag={inb['oldest_unread_age_s']:.0f}s)"
+        )
+        for reason in res["reasons"]:
+            print(f"  - {reason}")
+    return 0 if res["ok"] else 1
 
 
 def cmd_install_token(args, cfg):
@@ -1655,6 +2604,40 @@ def cmd_daemon(cfg):
     resume_url = None
     last_seq = None
     backoff = 2.0
+    hb = HeartbeatTracker(max_missed_acks=MAX_MISSED_HEARTBEAT_ACKS)
+    health_file = cfg.get("health_file") or os.path.join(cfg["data_dir"], "health.json")
+
+    runtime_state = {
+        "pid": os.getpid(),
+        "started_ts": round(time.time(), 3),
+        "state": "CONNECTING",
+        "channel_id": cfg["channel_id"],
+        "bot_username": "",
+        "seq": None,
+        "session_active": False,
+        "heartbeat_interval_s": None,
+        "heartbeat_ms": None,
+        "last_hb_sent_ts": None,
+        "last_ack_ts": None,
+        "missed_acks": 0,
+        "reconnects": 0,
+        "messages_in": 0,
+        "bang_commands": 0,
+        "last_event_ts": None,
+        "last_error": "",
+    }
+
+    def _flush_health():
+        runtime_state["seq"] = last_seq
+        runtime_state["session_active"] = bool(session_id)
+        runtime_state["heartbeat_interval_s"] = hb.interval_s
+        runtime_state["heartbeat_ms"] = hb.heartbeat_ms
+        runtime_state["last_hb_sent_ts"] = round(hb.last_sent_ts, 3) if hb.last_sent_ts is not None else None
+        runtime_state["last_ack_ts"] = round(hb.last_ack_ts, 3) if hb.last_ack_ts is not None else None
+        runtime_state["missed_acks"] = hb.missed_acks
+        write_health_telemetry(health_file, runtime_state)
+
+    _flush_health()
 
     while not stop_flag["stop"]:
         ws = None
@@ -1671,22 +2654,26 @@ def cmd_daemon(cfg):
                     base_gw = "wss://gateway.discord.gg"
                 gw_url = f"{base_gw}/?v=10&encoding=json"
 
+            runtime_state["state"] = "CONNECTING"
+            _flush_health()
             log_info(f"connecting gateway ({'resume' if session_id else 'identify'}) for channel {cfg['channel_id']}")
             ws = SimpleTLSWebSocket(gw_url, timeout=20)
             ws.connect()
 
-            hb_interval = None
             next_hb = None
-            awaiting_ack = False
+            hb.reset_connection()
 
             while not stop_flag["stop"] and not ws.closed:
                 now = time.monotonic()
                 if next_hb is not None and now >= next_hb:
-                    if awaiting_ack:
-                        raise ConnectionError("heartbeat ACK timeout (zombie connection)")
+                    if not hb.on_send(now_mono=now, now_ts=time.time()):
+                        _flush_health()
+                        raise ConnectionError(
+                            f"heartbeat ACK timeout: {hb.missed_acks} consecutive missed ACKs (zombie connection)"
+                        )
                     ws.send_json({"op": 1, "d": last_seq})
-                    awaiting_ack = True
-                    next_hb = now + hb_interval
+                    next_hb = now + hb.interval_s
+                    _flush_health()
 
                 wait_s = 0.5
                 if next_hb is not None:
@@ -1699,6 +2686,9 @@ def cmd_daemon(cfg):
                 if raw is None:
                     log_info(f"gateway closed (code={ws.close_code})")
                     if ws.close_code in (4004, 4010, 4011, 4012, 4013, 4014):
+                        runtime_state["state"] = "STOPPED"
+                        runtime_state["last_error"] = f"fatal gateway close {ws.close_code}"
+                        _flush_health()
                         log_info(f"FATAL non-resumable gateway close code {ws.close_code}")
                         return 1
                     break
@@ -1713,7 +2703,11 @@ def cmd_daemon(cfg):
 
                 if op == 10:  # HELLO
                     hb_interval = max(5.0, float((d or {}).get("heartbeat_interval", 41250)) / 1000.0)
-                    next_hb = time.monotonic() + hb_interval * random.uniform(0.1, 0.5)
+                    hb.reset_connection(interval_s=hb_interval)
+                    # Early first heartbeat (~1.8s) so heartbeat_ms & last_ack_ts populate immediately
+                    next_hb = time.monotonic() + min(2.0, hb_interval * 0.08)
+                    runtime_state["state"] = "IDENTIFYING"
+                    _flush_health()
                     if session_id and last_seq is not None:
                         ws.send_json({
                             "op": 6,
@@ -1729,9 +2723,13 @@ def cmd_daemon(cfg):
                             },
                         })
                 elif op == 1:  # Immediate heartbeat requested
-                    ws.send_json({"op": 1, "d": last_seq})
+                    if hb.on_send():
+                        ws.send_json({"op": 1, "d": last_seq})
+                        _flush_health()
                 elif op == 11:  # HEARTBEAT_ACK
-                    awaiting_ack = False
+                    hb.on_ack()
+                    runtime_state["last_event_ts"] = round(time.time(), 3)
+                    _flush_health()
                 elif op == 7:  # RECONNECT
                     log_info("gateway requested RECONNECT")
                     break
@@ -1745,28 +2743,51 @@ def cmd_daemon(cfg):
                     time.sleep(random.uniform(1.0, 5.0))
                     break
                 elif op == 0:  # DISPATCH
+                    runtime_state["last_event_ts"] = round(time.time(), 3)
                     if ev == "READY":
                         session_id = (d or {}).get("session_id")
                         resume_url = (d or {}).get("resume_gateway_url")
                         backoff = 2.0
                         bot_u = ((d or {}).get("user") or {}).get("username", "bot")
+                        runtime_state["bot_username"] = bot_u
+                        runtime_state["state"] = "READY"
+                        runtime_state["last_error"] = ""
+                        _flush_health()
                         log_info(f"READY as {bot_u} (intents={GATEWAY_INTENTS})")
                     elif ev == "RESUMED":
                         backoff = 2.0
+                        runtime_state["state"] = "READY"
+                        runtime_state["last_error"] = ""
+                        _flush_health()
                         log_info("RESUMED gateway session")
                     elif ev == "MESSAGE_CREATE" and isinstance(d, dict):
-                        res = process_gateway_message(d, cfg)
+                        res = process_gateway_message(
+                            d,
+                            cfg,
+                            runtime_state=runtime_state,
+                            async_bang=True,
+                        )
                         act = res.get("action")
                         if act != "ignored_channel":
+                            if act == "enqueued_inbox":
+                                runtime_state["messages_in"] += 1
+                            elif act == "bang_command":
+                                runtime_state["bang_commands"] += 1
+                            _flush_health()
                             log_info(f"MESSAGE_CREATE id={d.get('id')} action={act}")
 
         except Exception as exc:
-            log_info(f"gateway error: {redact_secrets(exc)}")
+            err_s = redact_secrets(exc)
+            runtime_state["last_error"] = err_s
+            log_info(f"gateway error: {err_s}")
         finally:
             if ws:
                 ws.close()
 
         if not stop_flag["stop"]:
+            runtime_state["reconnects"] += 1
+            runtime_state["state"] = "RECONNECTING"
+            _flush_health()
             sleep_s = min(60.0, backoff)
             log_info(f"reconnecting in {sleep_s:.1f}s")
             end_t = time.monotonic() + sleep_s
@@ -1774,6 +2795,8 @@ def cmd_daemon(cfg):
                 time.sleep(0.25)
             backoff = min(60.0, backoff * 2.0)
 
+    runtime_state["state"] = "STOPPED"
+    _flush_health()
     return 0
 
 
@@ -1795,6 +2818,8 @@ def cmd_selftest():
             "media_dir": os.path.join(td, "media"),
             "history_file": os.path.join(td, "history.jsonl"),
             "inbox_file": os.path.join(td, "inbox.jsonl"),
+            "inbox_cursor": os.path.join(td, "inbox.cursor"),
+            "health_file": os.path.join(td, "health.json"),
             "target": "assistant:1.1",
         }
         ensure_data_dirs(cfg)
@@ -1867,9 +2892,32 @@ def cmd_selftest():
         )
         assert not ok_vid
 
+        # 2b. Document/code attachments accepted; executables (.dll/.bat/.ps1) rejected
+        for doc_name, doc_ctype in (
+            ("spec.pdf", "application/pdf"),
+            ("metrics.csv", "text/csv"),
+            ("notes.md", "text/markdown"),
+            ("app.py", "text/x-python"),
+            ("config.yaml", "text/yaml"),
+        ):
+            ok_doc, p_doc, k_doc = validate_and_build_media_path(
+                {"filename": doc_name, "content_type": doc_ctype, "size": 4096},
+                "1007", 0, cfg["media_dir"],
+            )
+            assert ok_doc and k_doc == "file" and p_doc.startswith(os.path.realpath(cfg["media_dir"]) + os.sep), (doc_name, ok_doc, k_doc)
+
+        for bad_name in ("evil.dll", "run.bat", "script.ps1", "../../etc/passwd.txt"):
+            ok_bad, _, _ = validate_and_build_media_path(
+                {"filename": bad_name, "content_type": "text/plain", "size": 256},
+                "1008", 0, cfg["media_dir"],
+            )
+            assert not ok_bad, f"Expected rejection for {bad_name}"
+
         # 3. Mock Gateway MESSAGE_CREATE: wrong channel rejected
         toasts_seen = []
+        typing_calls = []
         mock_notify = lambda d, t, n, a=0: toasts_seen.append((d, t, n, a))
+        mock_typing = lambda c: typing_calls.append(c.get("channel_id"))
 
         res_wrong = process_gateway_message({
             "id": "2000",
@@ -1910,8 +2958,8 @@ def cmd_selftest():
                 {"filename": "shot.png", "content_type": "image/png", "size": 2048},
                 {"filename": "../../etc/passwd", "content_type": "image/png", "size": 64},
             ],
-        }, cfg, download_media=False, notify_fn=mock_notify)
-        assert res_human["action"] == "enqueued_inbox"
+        }, cfg, download_media=False, notify_fn=mock_notify, typing_fn=mock_typing)
+        assert res_human["action"] == "enqueued_inbox" and len(typing_calls) == 1
         assert toasts_seen[-1] == ("in", "check this screenshot", 1, 0)
 
         # 5b. Multiline human message enqueued cleanly to inbox.jsonl
@@ -1921,7 +2969,7 @@ def cmd_selftest():
             "author": {"id": "333", "global_name": "syuan", "username": "syuan", "bot": False},
             "content": "line one\nline two",
             "timestamp": "2026-12-15T12:43:00+08:00",
-        }, cfg, download_media=False, notify_fn=mock_notify)
+        }, cfg, download_media=False, notify_fn=mock_notify, typing_fn=mock_typing)
         assert res_ml["action"] == "enqueued_inbox"
 
         # 5c. Discord mobile voice-only message (IS_VOICE_MESSAGE flags=8192, empty content, voice-message.ogg)
@@ -1936,22 +2984,106 @@ def cmd_selftest():
                 {"filename": "voice-message.ogg", "content_type": "audio/ogg", "size": 19456},
                 {"filename": "bad.exe", "content_type": "application/octet-stream", "size": 128},
             ],
-        }, cfg, download_media=False, notify_fn=mock_notify)
+        }, cfg, download_media=False, notify_fn=mock_notify, typing_fn=mock_typing)
         assert res_voice["action"] == "enqueued_inbox"
         assert toasts_seen[-1] == ("in", "", 0, 1)
 
+        # 5d. Reply-to-message context (with referenced_message + local history media lookup) + doc attachment
+        long_ref_txt = "quoted message " * 30
+        res_reply = process_gateway_message({
+            "id": "2006",
+            "channel_id": cfg["channel_id"],
+            "author": {"id": "333", "global_name": "syuan", "username": "syuan", "bot": False},
+            "content": "follow up on that screenshot",
+            "timestamp": "2026-12-15T12:45:00+08:00",
+            "referenced_message": {
+                "id": "2003",
+                "author": {"id": "333", "global_name": "syuan"},
+                "content": long_ref_txt,
+            },
+            "attachments": [
+                {"filename": "report.pdf", "content_type": "application/pdf", "size": 5000},
+                {"filename": "dropper.bat", "content_type": "text/plain", "size": 100},
+            ],
+        }, cfg, download_media=False, notify_fn=mock_notify, typing_fn=mock_typing)
+        assert res_reply["action"] == "enqueued_inbox"
+        rep_ctx = res_reply["inbox_record"].get("reply_to")
+        assert isinstance(rep_ctx, dict) and rep_ctx["id"] == "2003" and rep_ctx["author"] == "syuan"
+        assert len(rep_ctx["content"]) <= 240 and rep_ctx["content"].endswith("…")
+        assert any(p.endswith("2003_0_shot.png") for p in rep_ctx["media"]), rep_ctx
+        assert len(res_reply["inbox_record"]["files"]) == 1 and res_reply["inbox_record"]["files"][0].endswith("2006_0_report.pdf")
+
         inbox_lines = [json.loads(ln) for ln in open(cfg["inbox_file"], encoding="utf-8") if ln.strip()]
-        assert len(inbox_lines) == 3, inbox_lines
-        assert [x["id"] for x in inbox_lines] == ["2003", "2004", "2005"]
+        assert len(inbox_lines) == 4, inbox_lines
+        assert [x["id"] for x in inbox_lines] == ["2003", "2004", "2005", "2006"]
         assert inbox_lines[0]["author"] == "syuan" and inbox_lines[0]["content"] == "check this screenshot"
         assert len(inbox_lines[0]["images"]) == 1 and inbox_lines[0]["images"][0].endswith("2003_0_shot.png")
-        assert inbox_lines[0]["audio"] == []
+        assert inbox_lines[0]["audio"] == [] and inbox_lines[0]["files"] == []
         assert "passwd" not in json.dumps(inbox_lines[0])
         assert inbox_lines[1]["content"] == "line one\nline two"
         assert inbox_lines[2]["content"] == "" and inbox_lines[2]["images"] == []
         assert len(inbox_lines[2]["audio"]) == 1 and inbox_lines[2]["audio"][0].endswith("2005_0_voice-message.ogg")
+        assert "reply_to" in inbox_lines[3] and inbox_lines[3]["reply_to"]["id"] == "2003"
 
-        # Verify zero tmux input-injection calls remain anywhere in chief-discord.py executable code
+        # 5e. Zero-LLM local bang commands (!ping, !health, !tabs, !debug) NEVER enqueue to inbox.jsonl or trigger typing
+        bang_replies = []
+        typing_before_bang = len(typing_calls)
+        inbox_before_bang = len(inbox_lines)
+        mock_runtime = {
+            "pid": os.getpid(),
+            "started_ts": time.time() - 125.0,
+            "state": "READY",
+            "seq": 42,
+            "session_active": True,
+            "heartbeat_ms": 58,
+            "last_ack_ts": time.time() - 5.0,
+            "missed_acks": 0,
+            "reconnects": 1,
+        }
+        write_health_telemetry(cfg["health_file"], mock_runtime)
+
+        def _capture_bang(content="", extra_payload=None, command=""):
+            bang_replies.append({"command": command, "content": content, "extra": extra_payload or {}})
+
+        for b_idx, b_cmd in enumerate(BANG_COMMANDS, start=2010):
+            r_bang = process_gateway_message({
+                "id": str(b_idx),
+                "channel_id": cfg["channel_id"],
+                "author": {"id": "333", "global_name": "syuan", "username": "syuan", "bot": False},
+                "content": b_cmd,
+                "timestamp": "2026-12-15T12:46:00+08:00",
+            }, cfg, download_media=False, notify_fn=mock_notify, typing_fn=mock_typing, bang_reply_fn=_capture_bang, runtime_state=mock_runtime)
+            assert r_bang["action"] == "bang_command" and r_bang["command"] == b_cmd, r_bang
+
+        assert len(bang_replies) == 4
+        assert len(typing_calls) == typing_before_bang, "bang commands must not trigger typing indicator"
+        inbox_after_bang = [json.loads(ln) for ln in open(cfg["inbox_file"], encoding="utf-8") if ln.strip()]
+        assert len(inbox_after_bang) == inbox_before_bang, "bang commands must NEVER enter inbox.jsonl"
+
+        assert "pong · gateway 58ms · uptime" in bang_replies[0]["content"], bang_replies[0]
+        cold_colors = {EMBED_COLOR_SKY, EMBED_COLOR_TEAL, EMBED_COLOR_MAUVE, EMBED_COLOR_LAV, EMBED_COLOR_PINK}
+        orange_int = int("FAB" + "387", 16)
+        for br in bang_replies[1:]:
+            embeds = br["extra"].get("embeds") or []
+            assert len(embeds) == 1 and embeds[0]["color"] in cold_colors and embeds[0]["color"] != orange_int, br
+            assert ("fab" + "387") not in json.dumps(embeds).lower()
+
+        # Verify !debug redacts secrets in error log lines
+        fake_dbg_tok = "MTIzNDU2Nzg5MDEyMzQ1Njc4.SECRET_DBG_TOKEN_XYZ98765"
+        fake_dbg_gem = "AIzaSyFAKE_DEBUG_EMBED_KEY_9876543210"
+        register_secret(fake_dbg_tok)
+        dbg_embed = build_debug_embed(
+            cfg,
+            runtime_state=mock_runtime,
+            error_lines_override=[
+                f"err Bot {fake_dbg_tok} https://discord.com/api/webhooks/999/secrethook key={fake_dbg_gem}"
+            ],
+        )
+        dbg_dump = json.dumps(dbg_embed, ensure_ascii=False)
+        assert fake_dbg_tok not in dbg_dump and "secrethook" not in dbg_dump and fake_dbg_gem not in dbg_dump, dbg_dump
+        assert "[REDACTED" in dbg_dump
+
+        # Verify zero orange color literal & zero tmux input-injection calls remain in chief-discord.py
         code_lines = [
             ln for ln in open(os.path.abspath(__file__), encoding="utf-8").read().splitlines()
             if not ln.lstrip().startswith("#")
@@ -1959,14 +3091,16 @@ def cmd_selftest():
         code_body = "\n".join(code_lines)
         assert ("paste-" + "buffer") not in code_body and ("send_to_" + "tmux_pane") not in code_body
         assert ('"' + "send-" + "keys" + '"') not in code_body and ("'" + "send-" + "keys" + "'") not in code_body
+        assert ("fab" + "387") not in code_body.lower()
 
-        # 6. History merge/dedup of BOTH human (including voice) and bot/webhook messages
+        # 6. History merge/dedup of BOTH human (including voice/reply) and bot/webhook messages
         dup_count = merge_history_records([res_human["record"], res_bot["record"], res_voice["record"]], cfg["history_file"])
-        assert dup_count == 5, f"Expected 5 deduplicated records, got {dup_count}"
+        assert dup_count == 10, f"Expected 10 deduplicated records, got {dup_count}"
         hist = read_history(cfg["history_file"])
-        assert [h["id"] for h in hist] == ["2001", "2002", "2003", "2004", "2005"]
+        assert [h["id"] for h in hist[:6]] == ["2001", "2002", "2003", "2004", "2005", "2006"]
         assert hist[0]["is_bot"] is True and hist[1]["is_webhook"] is True and hist[2]["is_bot"] is False
         assert len(hist[4]["audio"]) == 1 and hist[4]["audio"][0].endswith("2005_0_voice-message.ogg")
+        assert len(hist[5]["files"]) == 1 and hist[5]["files"][0].endswith("2006_0_report.pdf")
 
         # 7. Secret redaction check
         register_secret("FAKE_SUPER_SECRET_TOKEN_1234567890")
@@ -2068,20 +3202,104 @@ def cmd_selftest():
         assert fake_gkey not in red_g and "AIzaSy" not in red_g, red_g
         assert cmd_install_gemini_key([], cfg) == 1
 
+        # 12. Outbound --reply-to payload builder + invalid non-numeric rejection
+        ep_rep = build_send_extra_payload(reply_to="1234567890")
+        assert ep_rep == {"message_reference": {"message_id": "1234567890", "fail_if_not_exists": False}}, ep_rep
+        assert cmd_send(["--reply-to", "not-a-number", "hi"], cfg) == 1
+
+        # 13. HeartbeatTracker zombie detection (2 consecutive missed ACKs triggers reconnect)
+        hbt = HeartbeatTracker(max_missed_acks=2)
+        assert hbt.on_send(now_mono=10.0, now_ts=1000.0) is True
+        assert hbt.on_ack(now_mono=10.065, now_ts=1000.065) == 65
+        assert hbt.missed_acks == 0 and hbt.awaiting_ack is False
+        # Miss 1st ACK -> allowed once (missed_acks=1)
+        assert hbt.on_send(now_mono=50.0, now_ts=1040.0) is True
+        assert hbt.on_send(now_mono=90.0, now_ts=1080.0) is True and hbt.missed_acks == 1
+        # Miss 2nd consecutive ACK -> returns False (force-close zombie WS!)
+        assert hbt.on_send(now_mono=130.0, now_ts=1120.0) is False and hbt.missed_acks == 2
+
+        # 14. evaluate_health() positive (PASS) + negative (stale ACK >120s, unread lag >180s, dead service -> FAIL)
+        now_t = time.time()
+        # Advance cursor to end of inbox so unread=0 for PASS check
+        st_inb = os.stat(cfg["inbox_file"])
+        atomic_write_private(
+            cfg["inbox_cursor"],
+            json.dumps({"inode": st_inb.st_ino, "offset": st_inb.st_size, "seen_ids": []}).encode("utf-8"),
+        )
+        write_health_telemetry(cfg["health_file"], {
+            "pid": os.getpid(),
+            "started_ts": now_t - 300.0,
+            "state": "READY",
+            "seq": 99,
+            "session_active": True,
+            "heartbeat_ms": 42,
+            "last_ack_ts": now_t - 10.0,
+            "missed_acks": 0,
+            "reconnects": 0,
+        })
+        h_pass = evaluate_health(cfg, now_ts=now_t, service_state="active", check_pid=True)
+        assert h_pass["ok"] is True and h_pass["status"] == "PASS" and h_pass["heartbeat_ms"] == 42, h_pass
+
+        # Negative: stale ACK (150s old > 90s) -> FAIL
+        write_health_telemetry(cfg["health_file"], {
+            "pid": os.getpid(),
+            "started_ts": now_t - 300.0,
+            "state": "READY",
+            "heartbeat_ms": 42,
+            "last_ack_ts": now_t - 150.0,
+            "missed_acks": 1,
+            "reconnects": 0,
+        })
+        h_stale = evaluate_health(cfg, now_ts=now_t, service_state="active", check_pid=True)
+        assert h_stale["ok"] is False and h_stale["status"] == "FAIL" and any("stale" in r for r in h_stale["reasons"]), h_stale
+
+        # Negative: unread inbox lag > 180s (with fresh ACK) -> FAIL
+        atomic_write_private(
+            cfg["inbox_cursor"],
+            json.dumps({"inode": st_inb.st_ino, "offset": 0, "seen_ids": []}).encode("utf-8"),
+        )
+        write_health_telemetry(cfg["health_file"], {
+            "pid": os.getpid(),
+            "started_ts": now_t - 300.0,
+            "state": "READY",
+            "heartbeat_ms": 42,
+            "last_ack_ts": now_t - 5.0,
+            "missed_acks": 0,
+            "reconnects": 0,
+        })
+        # Inbox messages in selftest have ts 2026-12-15T12:42:00+08:00; test against ts+600s
+        lag_now = _parse_iso_epoch("2026-12-15T12:42:00+08:00") + 600.0
+        write_health_telemetry(cfg["health_file"], {
+            "pid": os.getpid(),
+            "started_ts": lag_now - 300.0,
+            "state": "READY",
+            "heartbeat_ms": 42,
+            "last_ack_ts": lag_now - 5.0,
+            "missed_acks": 0,
+            "reconnects": 0,
+        })
+        h_lag = evaluate_health(cfg, now_ts=lag_now, service_state="active", check_pid=True)
+        assert h_lag["ok"] is False and h_lag["reasons"] and all("unread inbox lag" in r for r in h_lag["reasons"]), h_lag
+
     print(json.dumps({
         "ok": True,
         "selftest": "PASS",
         "checks": [
             "chunking_1900",
-            "attachment_sanitization_images_audio_and_20mb_cap",
+            "attachment_sanitization_images_audio_docs_and_20mb_cap",
             "wrong_channel_rejected",
             "anti_loop_bot_and_webhook_excluded_from_inbox",
-            "silent_inbox_jsonl_enqueue_including_voice_zero_tmux_send_keys",
-            "history_merge_dedup_both_sides_and_audio",
+            "silent_inbox_jsonl_enqueue_voice_docs_reply_to_zero_tmux_send_keys",
+            "zero_llm_bang_commands_excluded_from_inbox_and_cold_catppuccin_embeds",
+            "debug_embed_secret_redaction",
+            "history_merge_dedup_both_sides_audio_and_files",
             "secret_redaction",
-            "island_preview_sanitization_cjk_images_and_voice",
+            "island_preview_sanitization_cjk_images_voice_and_files",
             "voice_waveform_payload_and_empty_text_guard",
             "gemini_tts_pcm_to_opus_and_429_edge_fallback",
+            "outbound_reply_to_payload_and_validation",
+            "heartbeat_tracker_zombie_2_missed_acks",
+            "deep_health_check_pass_stale_ack_and_inbox_lag_fail",
         ],
     }, ensure_ascii=False))
     return 0
@@ -2091,9 +3309,9 @@ def main():
     args = sys.argv[1:]
     if not args or args[0] in ("-h", "--help", "help"):
         print(
-            "Usage: chief-discord.py <send [--file PATH ...] [--stdin | TEXT] | "
+            "Usage: chief-discord.py <send [--file PATH ...] [--reply-to MSG_ID] [--stdin | TEXT] | "
             "speak [--engine auto|gemini|edge] [--gemini-voice V] [--style S] [--voice V] [--rate R] [--pitch P] [--also-text] [--stdin | TEXT] | "
-            "history [N] [--json] | sync [N] | install-token --stdin | install-gemini-key --stdin [--voice V] | daemon | --selftest>",
+            "health [--json] | history [N] [--json] | sync [N] | install-token --stdin | install-gemini-key --stdin [--voice V] | daemon | --selftest>",
             file=sys.stderr,
         )
         return 1
@@ -2107,6 +3325,8 @@ def main():
         return cmd_send(args[1:], cfg)
     if sub == "speak":
         return cmd_speak(args[1:], cfg)
+    if sub == "health":
+        return cmd_health(args[1:], cfg)
     if sub == "history":
         return cmd_history(args[1:], cfg)
     if sub == "sync":
