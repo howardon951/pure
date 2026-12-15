@@ -28,24 +28,27 @@ flowchart TD
     owner(["Owner on Discord (mobile / desktop)"])
 
     subgraph bridge["chief-discord.py — pure-stdlib Discord bridge"]
-        direction TB
+        direction LR
         gw["Gateway WebSocket (RFC 6455, heartbeat, zombie detection)"]
         watch["Sticky progress cards (1.5 s poll / 2.0 s PATCH, 429-aware)"]
         ui["Buttons, selects, modals, zero-LLM commands"]
+        gw ~~~ watch ~~~ ui
     end
 
     subgraph bus["tmux-ai-engine.py — zero-daemon event bus"]
-        direction TB
+        direction LR
         inbox["JSONL inbox + (inode, offset) cursors"]
         state["Agent state detection + toasts"]
         patrol["Fleet patrol (systemd timers)"]
+        inbox ~~~ state ~~~ patrol
     end
 
     subgraph runtime["Tiered hybrid multi-agent runtime"]
-        direction TB
+        direction LR
         chief["Chief agent (auto-resume via chief-guard)"]
         subs["Native subagents (fast, parallel)"]
         workers["Persistent tmux workers (agy / claude / codex)"]
+        chief ~~~ subs ~~~ workers
     end
 
     subgraph rules["Rules SSOT — sync-agent-rules.sh --check"]
