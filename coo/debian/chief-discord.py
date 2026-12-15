@@ -1089,6 +1089,7 @@ def build_send_extra_payload(reply_to=None, embeds=None):
             "message_id": rid,
             "fail_if_not_exists": False,
         }
+        extra["allowed_mentions"] = {"replied_user": False}
     if embeds:
         extra["embeds"] = list(embeds)
     return extra
@@ -3202,9 +3203,14 @@ def cmd_selftest():
         assert fake_gkey not in red_g and "AIzaSy" not in red_g, red_g
         assert cmd_install_gemini_key([], cfg) == 1
 
-        # 12. Outbound --reply-to payload builder + invalid non-numeric rejection
+        # 12. Outbound --reply-to payload builder (suppresses yellow mention ping) + negative checks
         ep_rep = build_send_extra_payload(reply_to="1234567890")
-        assert ep_rep == {"message_reference": {"message_id": "1234567890", "fail_if_not_exists": False}}, ep_rep
+        assert ep_rep == {
+            "message_reference": {"message_id": "1234567890", "fail_if_not_exists": False},
+            "allowed_mentions": {"replied_user": False},
+        }, ep_rep
+        ep_no_rep = build_send_extra_payload()
+        assert "allowed_mentions" not in ep_no_rep and "message_reference" not in ep_no_rep, ep_no_rep
         assert cmd_send(["--reply-to", "not-a-number", "hi"], cfg) == 1
 
         # 13. HeartbeatTracker zombie detection (2 consecutive missed ACKs triggers reconnect)
@@ -3317,7 +3323,7 @@ def main():
         return 1
 
     sub = args[0]
-    if sub == "--selftest":
+    if sub in ("--selftest", "selftest"):
         return cmd_selftest()
 
     cfg = load_config()
