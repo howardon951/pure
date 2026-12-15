@@ -70,8 +70,8 @@ BANG_COMMANDS = ("!ping", "!health", "!tabs", "!debug")
 
 DISCORD_API = "https://discord.com/api/v10"
 DISCORD_USER_AGENT = "DiscordBot (https://github.com/ssyuand/pure, 1.0)"
-# GUILDS (1<<0) | GUILD_MESSAGES (1<<9) | MESSAGE_CONTENT (1<<15) = 33281
-GATEWAY_INTENTS = (1 << 0) | (1 << 9) | (1 << 15)
+# GUILDS (1<<0) | GUILD_MESSAGES (1<<9) | GUILD_MESSAGE_REACTIONS (1<<10) | MESSAGE_CONTENT (1<<15) = 34305
+GATEWAY_INTENTS = (1 << 0) | (1 << 9) | (1 << 10) | (1 << 15)
 MAX_CHUNK_CHARS = 1900
 MAX_ATTACHMENT_BYTES = 20 * 1024 * 1024  # 20 MiB
 
@@ -1615,12 +1615,15 @@ def build_tabs_embed(cfg):
         repo_lines = [fr.result() for fr in f_repos if fr.result()]
 
     has_waiting = False
+    working_cnt = 0
     lines = []
     for p in panes:
         ai = ai_by_pid.get(p["pane_id"])
         st = ai.get("status", "idle") if ai else "shell"
         if st == "waiting":
             has_waiting = True
+        elif st == "working":
+            working_cnt += 1
         el = ai.get("elapsed_str", "-") if ai else "-"
         model = models.get(p["pane_id"], "")
         dot = {"working": "◐", "waiting": "●", "done": "✦", "idle": "○"}.get(st, "·")
@@ -1638,8 +1641,9 @@ def build_tabs_embed(cfg):
             "inline": False,
         })
 
+    title_suffix = f" · {working_cnt} working" if working_cnt else ""
     return {
-        "title": f"✦ Live Tmux Tabs ({len(panes)})",
+        "title": f"✦ Live Tmux Tabs ({len(panes)}{title_suffix})",
         "description": desc,
         "color": EMBED_COLOR_PINK if has_waiting else EMBED_COLOR_SKY,
         "fields": fields,
@@ -1783,6 +1787,9 @@ def append_inbox_message(record, inbox_file):
     }
     if record.get("reply_to"):
         compact["reply_to"] = record["reply_to"]
+    for extra_k in ("kind", "emoji", "target_message_id", "target_preview"):
+        if record.get(extra_k) not in (None, ""):
+            compact[extra_k] = record[extra_k]
     line = (json.dumps(compact, ensure_ascii=False) + "\n").encode("utf-8")
     fd = os.open(inbox_file, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
     try:
@@ -1792,6 +1799,106 @@ def append_inbox_message(record, inbox_file):
     finally:
         os.close(fd)
     return compact
+
+
+def lookup_history_preview(message_id, history_file, max_lines=100, max_chars=80):
+    """Look up a reacted message_id in recent history.jsonl lines and return a compact <=80-char preview."""
+    mid = str(message_id or "").strip()
+    if not mid or not history_file or not os.path.isfile(history_file):
+        return ""
+    try:
+        with open(history_file, "r", encoding="utf-8", errors="replace") as f:
+            tail = f.readlines()[-max(1, int(max_lines)):]
+    except OSError:
+        return ""
+    for raw in reversed(tail):
+        s = raw.strip()
+        if not s:
+            continue
+        try:
+            rec = json.loads(s)
+        except json.JSONDecodeError:
+            continue
+        if not isinstance(rec, dict) or str(rec.get("id") or "").strip() != mid:
+            continue
+        txt = re.sub(r"\s+", " ", str(rec.get("content") or "")).strip()
+        if not txt:
+            if rec.get("audio"):
+                txt = "[voice]"
+            elif rec.get("images"):
+                txt = "[img]"
+            elif rec.get("files"):
+                txt = "[file]"
+        if len(txt) > max_chars:
+            txt = txt[: max(1, max_chars - 1)].rstrip() + "…"
+        return txt
+    return ""
+
+
+def process_gateway_reaction(data, cfg, bot_user_id=None, notify_fn=None):
+    """Process Discord MESSAGE_REACTION_ADD with strict channel + anti-bot guard -> inbox.jsonl."""
+    expected_ch = str(cfg.get("channel_id") or "").strip()
+    ev_ch = str(data.get("channel_id") or "").strip()
+    if not expected_ch or ev_ch != expected_ch:
+        return {"action": "ignored_channel", "channel_id": ev_ch}
+
+    user_id = str(data.get("user_id") or "").strip()
+    member = data.get("member") if isinstance(data.get("member"), dict) else {}
+    m_user = member.get("user") if isinstance(member.get("user"), dict) else {}
+    if (bot_user_id and user_id == str(bot_user_id).strip()) or bool(m_user.get("bot")):
+        return {"action": "ignored_bot", "user_id": user_id}
+
+    allowed = cfg.get("allowed_user_ids") or set()
+    if allowed and user_id not in allowed:
+        return {"action": "ignored_unallowed_user", "user_id": user_id}
+
+    emoji_obj = data.get("emoji") if isinstance(data.get("emoji"), dict) else {}
+    emoji_name = str(emoji_obj.get("name") or "").strip()
+    emoji_id = str(emoji_obj.get("id") or "").strip()
+    emoji = f":{emoji_name}:" if (emoji_id and emoji_name) else (emoji_name or "reaction")
+
+    author = str(
+        member.get("nick")
+        or m_user.get("global_name")
+        or m_user.get("username")
+        or "syuan"
+    ).strip() or "syuan"
+
+    target_mid = str(data.get("message_id") or "").strip()
+    ensure_data_dirs(cfg)
+    target_preview = lookup_history_preview(target_mid, cfg.get("history_file"), max_lines=100, max_chars=80)
+    content = (
+        f"[Reaction {emoji} on: {target_preview}]"
+        if target_preview
+        else f"[Reaction {emoji} on msg {target_mid}]"
+    )
+    rid = f"react_{target_mid}_{user_id}_{hashlib.sha1(emoji.encode('utf-8')).hexdigest()[:6]}_{time.time_ns() // 1000000}"
+    rec = {
+        "id": rid,
+        "ts": datetime.now().astimezone().isoformat(timespec="seconds"),
+        "author": author,
+        "author_id": user_id,
+        "content": content,
+        "images": [],
+        "audio": [],
+        "files": [],
+        "kind": "reaction",
+        "emoji": emoji,
+        "target_message_id": target_mid,
+        "target_preview": target_preview,
+    }
+
+    if notify_fn is not None:
+        notify_fn("in", content, 0, 0)
+    else:
+        _island_toast("in", content, 0, 0, 0)
+
+    inbox_rec = append_inbox_message(rec, cfg["inbox_file"])
+    return {
+        "action": "enqueued_reaction",
+        "ok": True,
+        "inbox_record": inbox_rec,
+    }
 
 
 def process_gateway_message(
@@ -2614,6 +2721,7 @@ def cmd_daemon(cfg):
         "state": "CONNECTING",
         "channel_id": cfg["channel_id"],
         "bot_username": "",
+        "bot_user_id": "",
         "seq": None,
         "session_active": False,
         "heartbeat_interval_s": None,
@@ -2749,8 +2857,10 @@ def cmd_daemon(cfg):
                         session_id = (d or {}).get("session_id")
                         resume_url = (d or {}).get("resume_gateway_url")
                         backoff = 2.0
-                        bot_u = ((d or {}).get("user") or {}).get("username", "bot")
+                        bot_obj = (d or {}).get("user") or {}
+                        bot_u = bot_obj.get("username", "bot")
                         runtime_state["bot_username"] = bot_u
+                        runtime_state["bot_user_id"] = str(bot_obj.get("id") or "")
                         runtime_state["state"] = "READY"
                         runtime_state["last_error"] = ""
                         _flush_health()
@@ -2776,6 +2886,21 @@ def cmd_daemon(cfg):
                                 runtime_state["bang_commands"] += 1
                             _flush_health()
                             log_info(f"MESSAGE_CREATE id={d.get('id')} action={act}")
+                    elif ev == "MESSAGE_REACTION_ADD" and isinstance(d, dict):
+                        res = process_gateway_reaction(
+                            d,
+                            cfg,
+                            bot_user_id=runtime_state.get("bot_user_id"),
+                        )
+                        act = res.get("action")
+                        if act != "ignored_channel":
+                            if act == "enqueued_reaction":
+                                runtime_state["messages_in"] += 1
+                            _flush_health()
+                            log_info(
+                                f"MESSAGE_REACTION_ADD msg={d.get('message_id')} "
+                                f"emoji={(d.get('emoji') or {}).get('name')} action={act}"
+                            )
 
         except Exception as exc:
             err_s = redact_secrets(exc)
@@ -3060,6 +3185,59 @@ def cmd_selftest():
         assert len(typing_calls) == typing_before_bang, "bang commands must not trigger typing indicator"
         inbox_after_bang = [json.loads(ln) for ln in open(cfg["inbox_file"], encoding="utf-8") if ln.strip()]
         assert len(inbox_after_bang) == inbox_before_bang, "bang commands must NEVER enter inbox.jsonl"
+
+        # 5f. Discord Emoji Reaction Intake (GUILD_MESSAGE_REACTIONS intent + positive + negative guards)
+        assert (GATEWAY_INTENTS & (1 << 10)) == (1 << 10) and GATEWAY_INTENTS == 34305, GATEWAY_INTENTS
+        inbox_before_react = len(inbox_after_bang)
+        toasts_before_react = len(toasts_seen)
+
+        # Positive: human 👍 reaction in #chief on msg 2001 -> enqueued with history preview + toast
+        r_react_ok = process_gateway_reaction({
+            "channel_id": cfg["channel_id"],
+            "message_id": "2001",
+            "user_id": "333",
+            "emoji": {"id": None, "name": "👍"},
+            "member": {"user": {"id": "333", "global_name": "syuan", "username": "syuan", "bot": False}},
+        }, cfg, bot_user_id="222", notify_fn=mock_notify)
+        assert r_react_ok["action"] == "enqueued_reaction" and r_react_ok["ok"] is True, r_react_ok
+        ir = r_react_ok["inbox_record"]
+        assert ir["kind"] == "reaction" and ir["emoji"] == "👍" and ir["target_message_id"] == "2001", ir
+        assert ir["target_preview"] == "Chief reply from bot", ir
+        assert ir["content"] == "[Reaction 👍 on: Chief reply from bot]", ir
+        assert len(toasts_seen) == toasts_before_react + 1
+
+        # Negative 1: bot's own reaction (matching bot_user_id) -> strictly ignored
+        r_react_self = process_gateway_reaction({
+            "channel_id": cfg["channel_id"],
+            "message_id": "2001",
+            "user_id": "222",
+            "emoji": {"id": None, "name": "✅"},
+            "member": {"user": {"id": "222", "username": "ChiefBot", "bot": False}},
+        }, cfg, bot_user_id="222", notify_fn=mock_notify)
+        assert r_react_self["action"] == "ignored_bot", r_react_self
+
+        # Negative 2: another bot's reaction (member.user.bot=True) -> strictly ignored
+        r_react_bot = process_gateway_reaction({
+            "channel_id": cfg["channel_id"],
+            "message_id": "2001",
+            "user_id": "777",
+            "emoji": {"id": None, "name": "❌"},
+            "member": {"user": {"id": "777", "username": "OtherBot", "bot": True}},
+        }, cfg, bot_user_id="222", notify_fn=mock_notify)
+        assert r_react_bot["action"] == "ignored_bot", r_react_bot
+
+        # Negative 3: human reaction in another channel -> strictly ignored
+        r_react_ch = process_gateway_reaction({
+            "channel_id": "999999999999999999",
+            "message_id": "2001",
+            "user_id": "333",
+            "emoji": {"id": None, "name": "👍"},
+            "member": {"user": {"id": "333", "username": "syuan", "bot": False}},
+        }, cfg, bot_user_id="222", notify_fn=mock_notify)
+        assert r_react_ch["action"] == "ignored_channel", r_react_ch
+
+        inbox_after_react = [json.loads(ln) for ln in open(cfg["inbox_file"], encoding="utf-8") if ln.strip()]
+        assert len(inbox_after_react) == inbox_before_react + 1, "Only the valid human #chief reaction may enqueue"
 
         assert "pong · gateway 58ms · uptime" in bang_replies[0]["content"], bang_replies[0]
         cold_colors = {EMBED_COLOR_SKY, EMBED_COLOR_TEAL, EMBED_COLOR_MAUVE, EMBED_COLOR_LAV, EMBED_COLOR_PINK}

@@ -1172,30 +1172,36 @@ def _deliver_text(pane_id, text):
         if rc1 == 0:
             rc1, _ = run_tmux("paste-buffer", "-p", "-d", "-b", buf_name, "-t", pane_id, log_fail=True)
             if rc1 == 0:
-                # Scale settle delay by payload size so Ink/React TUI (agy) finishes bracketed-paste ingestion before Enter
-                settle_s = min(0.8, 0.30 + len(text) / 8000.0)
+                # Compact settle delay scaled by payload size so Ink/React TUI (agy) ingests bracketed paste before Enter
+                settle_s = min(0.45, 0.18 + len(text) / 12000.0)
                 time.sleep(settle_s)
     else:
         rc1, _ = run_tmux("send-keys", "-t", pane_id, "-l", "--", text, log_fail=True)
         if rc1 == 0:
-            time.sleep(0.15)
+            time.sleep(0.08)
     # Use Enter (not C-m): under tmux extended-keys/csi-u + agy Kitty keyboard protocol, C-m sends Ctrl+M instead of Return
     rc2, _ = run_tmux("send-keys", "-t", pane_id, "Enter", log_fail=True)
     return rc1 == 0 and rc2 == 0
 
 
-def _retry_enter_if_unsubmitted(pane_id, pre_cap, post_cap, text):
-    """If pasted/typed text is still sitting unsubmitted in agy's input box, send Enter retries until cleared."""
-    cur_cap = post_cap
-    for retry_wait in (0.5, 0.7):
-        if not _has_unsubmitted_input(pre_cap, cur_cap, text):
-            break
-        run_tmux("send-keys", "-t", pane_id, "Enter", log_fail=True)
-        time.sleep(retry_wait)
-        rc_r, post_r = run_tmux("capture-pane", "-p", "-J", "-t", pane_id, "-S", "-30", timeout=2.0)
-        if rc_r == 0:
-            cur_cap = post_r
-    return cur_cap
+def _poll_send_delivery(pane_id, pre_cap, text, max_wait_s=1.5, poll_s=0.12):
+    """Tight 0.12s early-exit verification loop (up to ~1.5s) with automatic Enter retry if stuck in > box."""
+    max_ticks = max(1, int(round(float(max_wait_s) / float(poll_s))))
+    retry_ticks = {3, 8}  # ~0.36s and ~0.96s
+    post_cap = ""
+    for tick in range(1, max_ticks + 1):
+        time.sleep(poll_s)
+        rc_p, cap_p = run_tmux("capture-pane", "-p", "-J", "-t", pane_id, "-S", "-30", timeout=2.0)
+        if rc_p != 0:
+            continue
+        post_cap = cap_p
+        if _verify_send_delivery(pre_cap, post_cap, text):
+            return True, post_cap
+        if has_rating_bar(post_cap):
+            return False, post_cap
+        if tick in retry_ticks and _has_unsubmitted_input(pre_cap, post_cap, text):
+            run_tmux("send-keys", "-t", pane_id, "Enter", log_fail=True)
+    return False, post_cap
 
 
 def cmd_send(pane_id, text):
@@ -1211,11 +1217,11 @@ def cmd_send(pane_id, text):
     pre_cap = pre_cap if rc_pre == 0 else ""
     if has_rating_bar(pre_cap):
         run_tmux("send-keys", "-t", pane_id, "0")
-        time.sleep(0.15)
+        time.sleep(0.12)
         rc_pre2, pre_cap2 = run_tmux("capture-pane", "-p", "-J", "-t", pane_id, "-S", "-30", timeout=2.0)
         if rc_pre2 == 0 and has_rating_bar(pre_cap2):
             run_tmux("send-keys", "-t", pane_id, "Escape")
-            time.sleep(0.15)
+            time.sleep(0.12)
             rc_pre2, pre_cap2 = run_tmux("capture-pane", "-p", "-J", "-t", pane_id, "-S", "-30", timeout=2.0)
         if rc_pre2 == 0:
             pre_cap = pre_cap2
@@ -1227,29 +1233,12 @@ def cmd_send(pane_id, text):
         show_toast(f"✦ send failed -> {label}", 4200, tone="warn")
         return False
 
-    time.sleep(0.45)
-    rc_post, post_cap = run_tmux("capture-pane", "-p", "-J", "-t", pane_id, "-S", "-30", timeout=2.0)
-    post_cap = post_cap if rc_post == 0 else ""
-
-    post_cap = _retry_enter_if_unsubmitted(pane_id, pre_cap, post_cap, text)
-
-    delivered = _verify_send_delivery(pre_cap, post_cap, text)
-    if not delivered and not has_rating_bar(post_cap):
-        # Allow one final TUI render settle before declaring delivery unverified
-        time.sleep(0.35)
-        rc_fin, post_fin = run_tmux("capture-pane", "-p", "-J", "-t", pane_id, "-S", "-30", timeout=2.0)
-        if rc_fin == 0:
-            post_cap = post_fin
-            delivered = _verify_send_delivery(pre_cap, post_cap, text)
+    delivered, post_cap = _poll_send_delivery(pane_id, pre_cap, text)
     if not delivered and has_rating_bar(post_cap):
         run_tmux("send-keys", "-t", pane_id, "0")
-        time.sleep(0.15)
+        time.sleep(0.12)
         if _deliver_text(pane_id, text):
-            time.sleep(0.45)
-            rc_post2, post_cap2 = run_tmux("capture-pane", "-p", "-J", "-t", pane_id, "-S", "-30", timeout=2.0)
-            post_cap2 = post_cap2 if rc_post2 == 0 else ""
-            post_cap2 = _retry_enter_if_unsubmitted(pane_id, pre_cap, post_cap2, text)
-            delivered = _verify_send_delivery(pre_cap, post_cap2, text)
+            delivered, _ = _poll_send_delivery(pane_id, pre_cap, text)
 
     if delivered:
         show_toast(f"✦ sent -> {label}", 4200, tone="info")
@@ -1478,7 +1467,7 @@ def list_all_panes(session_filter=None):
 
 
 def cmd_inspect(args):
-    session_filter = None
+    target_filter = None
     lines_arg = None
     as_json = False
 
@@ -1502,24 +1491,32 @@ def cmd_inspect(args):
         elif tok.startswith("-"):
             print(f"Error: unknown option '{tok}'", file=sys.stderr)
             sys.exit(1)
-        elif session_filter is None:
-            session_filter = tok
+        elif target_filter is None:
+            target_filter = tok
+        elif lines_arg is None and tok.isdigit():
+            lines_arg = int(tok)
         else:
             print(f"Error: unexpected argument '{tok}'", file=sys.stderr)
             sys.exit(1)
         i += 1
 
-    if session_filter == "chief-popup":
+    if target_filter == "chief-popup":
         print("Error: session 'chief-popup' is internal and excluded", file=sys.stderr)
         sys.exit(1)
 
-    default_lines = 60 if session_filter else 25
+    default_lines = 60 if target_filter else 25
     n_lines = max(1, min(lines_arg if lines_arg is not None else default_lines, 2000))
 
-    panes = list_all_panes(session_filter=session_filter)
-    if session_filter and not panes:
-        print(f"Error: session not found: {session_filter}", file=sys.stderr)
+    panes = list_all_panes(session_filter=target_filter) if target_filter else list_all_panes()
+    if target_filter and not panes:
+        resolved = _resolve_pane_safe(target_filter)
+        if resolved is not None and resolved.get("session") != "chief-popup":
+            panes = [p for p in list_all_panes() if p["pane_id"] == resolved["pane_id"]]
+    if target_filter and not panes:
+        print(f"Error: target/session not found: {target_filter}", file=sys.stderr)
         sys.exit(1)
+
+    session_filter = target_filter
 
     ai_by_pane = {a["pane_id"]: a for a in scan_all(notify=False)}
     capture_depth = max(n_lines * 3, 120)
@@ -1891,10 +1888,30 @@ def _probe_netlog():
         return {"ok": False, "summary": "nl error"}
 
 
+def _collect_fleet_workers():
+    workers = []
+    for a in scan_all(notify=False):
+        sess = a.get("session", "")
+        if sess == "chief-popup" or is_chief_pane(sess, a.get("window_index", "")):
+            continue
+        workers.append({
+            "target": a.get("target", ""),
+            "label": f"{sess}:{a.get('window_name') or a.get('window_index', '')}",
+            "status": a.get("status", "idle"),
+            "elapsed": int(a.get("elapsed", 0)),
+            "elapsed_str": a.get("elapsed_str", "-"),
+            "cmd": a.get("cmd", ""),
+        })
+    order = {"waiting": 0, "working": 1, "done": 2, "idle": 3}
+    workers.sort(key=lambda w: (order.get(w["status"], 9), w["label"]))
+    return workers
+
+
 def cmd_fleet(remote=False, as_json=False):
     t0 = time.monotonic()
     with concurrent.futures.ThreadPoolExecutor(max_workers=16) as pool:
         f_audit = pool.submit(collect_audit)
+        f_workers = pool.submit(_collect_fleet_workers)
         f_repos = [pool.submit(_probe_repo, n, p) for n, p in FLEET_REPOS]
         f_svcs = [pool.submit(_probe_service, s) for s in FLEET_SERVICES]
         f_disk = pool.submit(_probe_disk)
@@ -1906,6 +1923,7 @@ def cmd_fleet(remote=False, as_json=False):
         f_nl = pool.submit(_probe_netlog) if remote else None
 
         findings, sess_counts = f_audit.result()
+        workers = f_workers.result()
         repos = [f.result() for f in f_repos]
         services = [f.result() for f in f_svcs]
         disk = f_disk.result()
@@ -1921,6 +1939,7 @@ def cmd_fleet(remote=False, as_json=False):
         "tmux": {
             "audit": audit_counts,
             "sessions": sess_counts,
+            "workers": workers,
             "findings": findings,
         },
         "repos": repos,
@@ -1938,7 +1957,7 @@ def cmd_fleet(remote=False, as_json=False):
     mode_lbl = "FULL (+remote)" if remote else "LOCAL"
     print(f"=== FLEET ASSESSMENT [{mode_lbl}] ({elapsed_ms}ms) ===")
 
-    # a) tmux audit + sessions
+    # a) tmux audit + sessions + workers
     sess_str = ", ".join(f"{s}:{w}w" for s, w in sess_counts.items()) or "none"
     a_sum = (
         "✦ All clear"
@@ -1946,6 +1965,9 @@ def cmd_fleet(remote=False, as_json=False):
         else " ".join(f"{k}={v}" for k, v in audit_counts.items() if v > 0)
     )
     print(f"[TMUX] {a_sum} | sessions: {sess_str}")
+    if workers:
+        w_str = " | ".join(f"{w['label']} ({w['status']} {w['elapsed_str']})" for w in workers)
+        print(f"[WORKERS] {w_str}")
     for cat in ("WAITING", "ERROR", "DONE", "STALLED"):
         for it in findings[cat]:
             print(f"  ! [{cat}] {it['target']} ({it['window_name']}) — {it['detail']}")
@@ -3170,6 +3192,20 @@ def _check_patrol_repo_status(name, path):
         return None
 
 
+PATROL_ERROR_MAX_AGE_SEC = 3600.0
+ERROR_LOG_TS_RE = re.compile(r"^\[(\d{4}-\d{2}-\d{2}\s+\d{2}:\d{2}:\d{2})\]")
+
+
+def _parse_error_log_ts(line):
+    m = ERROR_LOG_TS_RE.match((line or "").strip())
+    if not m:
+        return None
+    try:
+        return datetime.strptime(m.group(1), "%Y-%m-%d %H:%M:%S").timestamp()
+    except ValueError:
+        return None
+
+
 def _is_benign_error_log_line(line):
     s = (line or "").strip()
     if not s:
@@ -3177,6 +3213,17 @@ def _is_benign_error_log_line(line):
     if "[tmux-hook] command-error in " in s:
         return True
     return False
+
+
+def _is_recent_error_log_line(line, now_ts, max_age_sec=PATROL_ERROR_MAX_AGE_SEC):
+    if _is_benign_error_log_line(line):
+        return False
+    if max_age_sec is None or max_age_sec <= 0:
+        return True
+    ts = _parse_error_log_ts(line)
+    if ts is None:
+        return True
+    return (float(now_ts) - ts) <= float(max_age_sec)
 
 
 def collect_patrol_issues(
@@ -3187,12 +3234,15 @@ def collect_patrol_issues(
     repo_statuses,
     unresolved_reports=None,
     discord_health=None,
+    error_max_age_sec=PATROL_ERROR_MAX_AGE_SEC,
+    now_ts=None,
 ):
     """Pure anomaly evaluator for 10-minute fleet patrol (returns actionable issues only)."""
     issues = []
     unresolved_reports = unresolved_reports or {}
     working_paths = []
     live_pids = set()
+    ref_now = time.time() if now_ts is None else float(now_ts)
 
     for a in agents:
         sess = str(a.get("session") or "")
@@ -3238,7 +3288,11 @@ def collect_patrol_issues(
                     "detail": box[:100],
                 })
 
-    clean_errs = [ln.strip() for ln in (errors_lines or []) if ln.strip() and not _is_benign_error_log_line(ln)]
+    clean_errs = [
+        ln.strip()
+        for ln in (errors_lines or [])
+        if ln.strip() and _is_recent_error_log_line(ln, ref_now, max_age_sec=error_max_age_sec)
+    ]
     if clean_errs:
         issues.append({
             "kind": "errors_log",
