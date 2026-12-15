@@ -8,7 +8,9 @@ Never prints or logs bot tokens or webhook URLs.
 """
 
 import base64
+import contextlib
 import hashlib
+import io
 import json
 import mimetypes
 import os
@@ -89,8 +91,19 @@ HEALTH_INBOX_MAX_LAG_S = 180.0
 MAX_MISSED_HEARTBEAT_ACKS = 2
 BANG_COMMANDS = ("!ping", "!health", "!tabs", "!debug", "!usage")
 SEEN_EMOJI_ENC = "%F0%9F%91%80"  # 👀
+TYPING_KEEPALIVE_INITIAL_DELAY_S = 2.0
 TYPING_KEEPALIVE_INTERVAL_S = 7.0
 TYPING_KEEPALIVE_MAX_S = 75.0
+QUIET_WRAPUP_MESSAGES = frozenset({
+    "好", "好的", "可以", "很棒", "很好", "ok", "OK", "收到", "了解",
+    "就這樣吧", "就這樣", "沒事", "沒事了", "算了", "停", "停下來", "效果我很滿意",
+})
+
+
+def is_quiet_wrapup_message(text):
+    """Return True if stripped message text is an exact short wrap-up/stop acknowledgement."""
+    cleaned = str(text or "").strip()
+    return bool(cleaned) and cleaned in QUIET_WRAPUP_MESSAGES
 
 DISCORD_API = "https://discord.com/api/v10"
 DISCORD_USER_AGENT = "DiscordBot (https://github.com/ssyuand/pure, 1.0)"
@@ -1349,15 +1362,23 @@ def signal_reply_cleanup(cfg, request_fn=None, now_mono=None):
 
 
 class TypingKeepalive:
-    """Single lightweight background typing-keepalive loop (every 7s, hard 75s safety ceiling)."""
+    """Single lightweight background typing-keepalive loop (2s initial delay, every 7s, hard 75s ceiling)."""
 
-    def __init__(self, interval_s=TYPING_KEEPALIVE_INTERVAL_S, max_secs=TYPING_KEEPALIVE_MAX_S, typing_fn=None):
+    def __init__(
+        self,
+        interval_s=TYPING_KEEPALIVE_INTERVAL_S,
+        max_secs=TYPING_KEEPALIVE_MAX_S,
+        typing_fn=None,
+        initial_delay_s=TYPING_KEEPALIVE_INITIAL_DELAY_S,
+    ):
         self.interval_s = max(0.02, float(interval_s))
         self.max_secs = max(self.interval_s, float(max_secs))
+        self.initial_delay_s = max(0.0, float(initial_delay_s))
         self._typing_fn = typing_fn
         self._lock = threading.Lock()
         self._wake = threading.Event()
         self._active = False
+        self._has_fired = False
         self._cfg = None
         self._started_mono = 0.0
         self._last_fire_mono = 0.0
@@ -1374,21 +1395,24 @@ class TypingKeepalive:
 
     def start_or_reset(self, cfg):
         now_m = time.monotonic()
+        fire_now = self.initial_delay_s <= 0.0
         with self._lock:
             self._cfg = cfg
             self._started_mono = now_m
-            self._last_fire_mono = now_m
+            self._has_fired = fire_now
+            self._last_fire_mono = now_m if fire_now else 0.0
             self._active = True
             need_thread = self._thread is None or not self._thread.is_alive()
             if need_thread:
                 self._thread = threading.Thread(target=self._run, name="discord-typing-keepalive", daemon=True)
                 self._thread.start()
             self._wake.set()
-        # Immediate first typing indicator (non-blocking)
-        if self._typing_fn is not None:
-            self._fire(cfg)
-        else:
-            trigger_typing(cfg, timeout=2.5, background=True)
+        if fire_now:
+            # Immediate first typing indicator (non-blocking) when initial_delay_s == 0
+            if self._typing_fn is not None:
+                self._fire(cfg)
+            else:
+                trigger_typing(cfg, timeout=2.5, background=True)
 
     def stop(self):
         with self._lock:
@@ -1401,7 +1425,12 @@ class TypingKeepalive:
             return self._active
 
     def _run(self):
-        poll_step = min(0.25, max(0.01, self.interval_s / 4.0))
+        base_step = min(0.25, max(0.01, self.interval_s / 4.0))
+        poll_step = (
+            min(0.1, base_step, max(0.01, self.initial_delay_s / 4.0))
+            if self.initial_delay_s > 0.0
+            else base_step
+        )
         while True:
             self._wake.wait(poll_step)
             self._wake.clear()
@@ -1416,7 +1445,12 @@ class TypingKeepalive:
                 if read_typing_stop_signal(self._cfg) >= self._started_mono:
                     self._active = False
                     return
-                if (now_m - self._last_fire_mono) >= self.interval_s:
+                if not self._has_fired:
+                    if (now_m - self._started_mono) >= self.initial_delay_s:
+                        self._has_fired = True
+                        self._last_fire_mono = now_m
+                        fire_cfg = self._cfg
+                elif (now_m - self._last_fire_mono) >= self.interval_s:
                     self._last_fire_mono = now_m
                     fire_cfg = self._cfg
             if fire_cfg is not None:
@@ -4263,18 +4297,25 @@ def process_gateway_message(
         )
         return {"action": "bang_command", "command": bang_cmd, "result": bres, "record": record}
 
-    # Instant 👀 read receipt + continuous typing keepalive (non-blocking, fail-safe)
+    # Instant 👀 read receipt + continuous typing keepalive (skip typing on pure quiet wrap-up acks)
     if seen_fn is not None:
         seen_fn(cfg, record["id"])
     else:
         trigger_seen_receipt(cfg, record["id"], background=True)
 
-    if typing_keepalive is not None:
-        typing_keepalive.start_or_reset(cfg)
-    elif typing_fn is not None:
-        typing_fn(cfg)
-    else:
-        trigger_typing(cfg, background=True)
+    quiet_wrapup = (
+        not record["images"]
+        and not record["audio"]
+        and not record["files"]
+        and is_quiet_wrapup_message(record["content"])
+    )
+    if not quiet_wrapup:
+        if typing_keepalive is not None:
+            typing_keepalive.start_or_reset(cfg)
+        elif typing_fn is not None:
+            typing_fn(cfg)
+        else:
+            trigger_typing(cfg, background=True)
 
     if notify_fn is not None:
         notify_fn("in", record["content"], len(record["images"]), len(record["audio"]))
@@ -4285,6 +4326,7 @@ def process_gateway_message(
     return {
         "action": "enqueued_inbox",
         "ok": True,
+        "quiet_wrapup": quiet_wrapup,
         "inbox_record": inbox_rec,
         "record": record,
         "rejected_attachments": rejected,
@@ -5527,6 +5569,63 @@ def cmd_typing_stop(args, cfg):
     return 0
 
 
+def cmd_react(args, cfg, *, request_fn=None):
+    """React to a #chief message with an emoji, stop typing keepalive, and clear pending 👀 receipt."""
+    if len(args) != 2:
+        print("Error: react requires <message_id> <emoji>", file=sys.stderr)
+        return 1
+    message_id = str(args[0] or "").strip()
+    emoji = str(args[1] or "").strip()
+    if not message_id.isdigit():
+        print(f"Error: react requires numeric message_id, got '{message_id}'", file=sys.stderr)
+        return 1
+    if not emoji:
+        print("Error: react requires non-empty <emoji>", file=sys.stderr)
+        return 1
+
+    ch_id = str(cfg.get("channel_id") or "").strip()
+    token = (cfg.get("token") or "").strip()
+    if not ch_id or (request_fn is None and not token):
+        print("Error: DISCORD_BOT_TOKEN + DISCORD_CHANNEL_ID required for react", file=sys.stderr)
+        return 1
+
+    ensure_data_dirs(cfg)
+    encoded_emoji = urllib.parse.quote(emoji, safe="")
+    url = f"{DISCORD_API}/channels/{ch_id}/messages/{message_id}/reactions/{encoded_emoji}/@me"
+    try:
+        if request_fn is not None:
+            request_fn("PUT", url, token, timeout=5.0)
+        else:
+            req = urllib.request.Request(
+                url,
+                data=b"",
+                headers={
+                    "User-Agent": DISCORD_USER_AGENT,
+                    "Authorization": f"Bot {token}",
+                    "Content-Length": "0",
+                },
+                method="PUT",
+            )
+            with urllib.request.urlopen(req, timeout=5.0) as resp:
+                if not (200 <= getattr(resp, "status", 200) < 300):
+                    raise RuntimeError(f"HTTP {resp.status}")
+    except urllib.error.HTTPError as exc:
+        body = ""
+        try:
+            body = exc.read().decode("utf-8", errors="replace")
+        except Exception:
+            pass
+        print(f"Error: react failed (HTTP {exc.code}): {redact_secrets(body[:240])}", file=sys.stderr)
+        return 1
+    except Exception as exc:
+        print(f"Error: react failed ({redact_secrets(exc)})", file=sys.stderr)
+        return 1
+
+    signal_reply_cleanup(cfg, request_fn=request_fn)
+    print(json.dumps({"ok": True, "reacted": True, "message_id": message_id, "emoji": emoji}, ensure_ascii=False))
+    return 0
+
+
 def cmd_health(args, cfg):
     """Deep health check CLI for chief-discord daemon & inbox (exit 0 healthy, 1 unhealthy)."""
     as_json = "--json" in args
@@ -5637,7 +5736,11 @@ def cmd_daemon(cfg):
     last_seq = None
     backoff = 2.0
     hb = HeartbeatTracker(max_missed_acks=MAX_MISSED_HEARTBEAT_ACKS)
-    keepalive = TypingKeepalive(interval_s=TYPING_KEEPALIVE_INTERVAL_S, max_secs=TYPING_KEEPALIVE_MAX_S)
+    keepalive = TypingKeepalive(
+        interval_s=TYPING_KEEPALIVE_INTERVAL_S,
+        max_secs=TYPING_KEEPALIVE_MAX_S,
+        initial_delay_s=TYPING_KEEPALIVE_INITIAL_DELAY_S,
+    )
     watcher = ProgressWatcher(cfg)
     watcher_thread = threading.Thread(
         target=watcher.run_forever,
@@ -6474,7 +6577,7 @@ def cmd_selftest():
 
         # Positive: human message triggers 👀 PUT + continuous typing keepalive ticks; stop signal clears 👀 & halts keepalive
         ka_ticks = []
-        ka = TypingKeepalive(interval_s=0.05, max_secs=2.0, typing_fn=lambda c: ka_ticks.append(time.monotonic()))
+        ka = TypingKeepalive(interval_s=0.05, max_secs=2.0, initial_delay_s=0.0, typing_fn=lambda c: ka_ticks.append(time.monotonic()))
         r_pres = process_gateway_message({
             "id": "3001",
             "channel_id": cfg["channel_id"],
@@ -6503,7 +6606,7 @@ def cmd_selftest():
 
         # Negative 1: Hard ceiling stops keepalive automatically even without reply
         ka_cap_ticks = []
-        ka_cap = TypingKeepalive(interval_s=0.04, max_secs=0.14, typing_fn=lambda c: ka_cap_ticks.append(time.monotonic()))
+        ka_cap = TypingKeepalive(interval_s=0.04, max_secs=0.14, initial_delay_s=0.0, typing_fn=lambda c: ka_cap_ticks.append(time.monotonic()))
         ka_cap.start_or_reset(cfg)
         time.sleep(0.26)
         assert not ka_cap.active, "Keepalive must halt automatically at hard max_secs ceiling"
@@ -6528,7 +6631,7 @@ def cmd_selftest():
         # Negative 3: Bang command (!ping) and bot messages NEVER trigger 👀 or typing keepalive
         neg_seen = []
         neg_ka_ticks = []
-        neg_ka = TypingKeepalive(interval_s=0.05, max_secs=0.5, typing_fn=lambda c: neg_ka_ticks.append(1))
+        neg_ka = TypingKeepalive(interval_s=0.05, max_secs=0.5, initial_delay_s=0.0, typing_fn=lambda c: neg_ka_ticks.append(1))
         r_b_neg = process_gateway_message({
             "id": "3003",
             "channel_id": cfg["channel_id"],
@@ -6761,6 +6864,7 @@ def cmd_selftest():
             typing_fn=lambda c: dyn_ka_ticks.append(1) or True,
             interval_s=0.05,
             max_secs=0.3,
+            initial_delay_s=0.0,
         )
         fake_dyn_sec = "AIzaSyFAKE_DYNAMIC_MODAL_SECRET_999"
         register_secret(fake_dyn_sec)
@@ -7033,6 +7137,7 @@ def cmd_selftest():
             typing_fn=lambda c: usage_ka_ticks.append(1) or True,
             interval_s=0.05,
             max_secs=0.3,
+            initial_delay_s=0.0,
         )
         inbox_before_usage = len([ln for ln in open(cfg["inbox_file"], encoding="utf-8") if ln.strip()])
         for uid_msg, raw_txt in (("9301", "!usage"), ("9302", "  Usage  ")):
@@ -7441,6 +7546,134 @@ def cmd_selftest():
         assert w_404.step() == 1
         assert load_progress_cards(cfg["progress_cards_file"])["sticky-404"]["message_id"] == "953002"
 
+        # 25. Anti-ghost-typing initial delay + quiet wrap-up guard (positive + negative)
+        assert TYPING_KEEPALIVE_INITIAL_DELAY_S == 2.0
+        assert is_quiet_wrapup_message("幫我查一下直播狀態") is False
+        for wrap_txt in ("就這樣吧", "停", "很好", "  ok  ", "OK", "效果我很滿意"):
+            assert is_quiet_wrapup_message(wrap_txt) is True, wrap_txt
+
+        # Positive 25a: real question waits initial_delay_s, then fires POST /typing and refreshes cleanly
+        del_ticks = []
+        del_ka = TypingKeepalive(
+            interval_s=0.05,
+            max_secs=0.8,
+            initial_delay_s=0.12,
+            typing_fn=lambda c: del_ticks.append(time.monotonic()),
+        )
+        del_seen = []
+        r_real_q = process_gateway_message({
+            "id": "96001",
+            "channel_id": cfg["channel_id"],
+            "author": {"id": "333", "global_name": "syuan", "username": "syuan", "bot": False},
+            "content": "幫我查一下直播狀態",
+            "timestamp": "2026-12-16T01:40:00+08:00",
+        }, cfg, download_media=False, notify_fn=mock_notify,
+            seen_fn=lambda c, mid: del_seen.append(mid),
+            typing_keepalive=del_ka)
+        assert r_real_q["action"] == "enqueued_inbox" and r_real_q["quiet_wrapup"] is False
+        assert del_seen == ["96001"]
+        time.sleep(0.04)
+        assert len(del_ticks) == 0, f"Must not fire before initial_delay_s, got {del_ticks}"
+        time.sleep(0.18)
+        assert len(del_ticks) >= 2 and del_ka.active, f"Expected >=2 ticks after delay, got {len(del_ticks)}"
+        del_ka.stop()
+        time.sleep(0.05)
+        assert not del_ka.active
+
+        # Negative 25b: stop() before initial_delay_s elapses -> 0 POST /typing calls
+        stop_early_ticks = []
+        stop_early_ka = TypingKeepalive(
+            interval_s=0.05,
+            max_secs=0.8,
+            initial_delay_s=0.14,
+            typing_fn=lambda c: stop_early_ticks.append(time.monotonic()),
+        )
+        stop_early_ka.start_or_reset(cfg)
+        time.sleep(0.03)
+        stop_early_ka.stop()
+        time.sleep(0.18)
+        assert len(stop_early_ticks) == 0 and not stop_early_ka.active, stop_early_ticks
+
+        # Negative 25c: typing-stop.ts advances before initial_delay_s elapses -> 0 POST /typing calls
+        sig_early_ticks = []
+        sig_early_ka = TypingKeepalive(
+            interval_s=0.05,
+            max_secs=0.8,
+            initial_delay_s=0.15,
+            typing_fn=lambda c: sig_early_ticks.append(time.monotonic()),
+        )
+        sig_early_ka.start_or_reset(cfg)
+        time.sleep(0.03)
+        signal_reply_cleanup(cfg, request_fn=mock_seen_req)
+        time.sleep(0.20)
+        assert len(sig_early_ticks) == 0 and not sig_early_ka.active, sig_early_ticks
+
+        # Negative 25d: quiet wrap-ups ("就這樣吧", "停", "很好") put 👀 + enqueue inbox, NEVER start typing
+        wrap_seen = []
+        wrap_ticks = []
+        wrap_ka = TypingKeepalive(
+            interval_s=0.05,
+            max_secs=0.5,
+            initial_delay_s=0.0,
+            typing_fn=lambda c: wrap_ticks.append(1),
+        )
+        for idx_w, w_msg in enumerate(("就這樣吧", "停", "很好"), start=1):
+            mid_w = str(96100 + idx_w)
+            r_wrap = process_gateway_message({
+                "id": mid_w,
+                "channel_id": cfg["channel_id"],
+                "author": {"id": "333", "global_name": "syuan", "username": "syuan", "bot": False},
+                "content": w_msg,
+                "timestamp": "2026-12-16T01:41:00+08:00",
+            }, cfg, download_media=False, notify_fn=mock_notify,
+                seen_fn=lambda c, mid: wrap_seen.append(mid),
+                typing_keepalive=wrap_ka)
+            assert r_wrap["action"] == "enqueued_inbox" and r_wrap["quiet_wrapup"] is True
+        time.sleep(0.08)
+        assert wrap_seen == ["96101", "96102", "96103"]
+        assert len(wrap_ticks) == 0 and not wrap_ka.active, wrap_ticks
+
+        # 26. Emoji react CLI subcommand + typing/seen cleanup (positive + negative)
+        react_http_ops = []
+        def mock_react_req(method, url, token, timeout=5.0):
+            react_http_ops.append((method, url))
+            return True
+
+        save_pending_seen(cfg, "12345")
+        react_ka_ticks = []
+        react_ka = TypingKeepalive(
+            interval_s=0.05,
+            max_secs=0.8,
+            initial_delay_s=0.14,
+            typing_fn=lambda c: react_ka_ticks.append(1),
+        )
+        react_ka.start_or_reset(cfg)
+        time.sleep(0.02)
+        react_buf = io.StringIO()
+        with contextlib.redirect_stdout(react_buf):
+            rc_react_ok = cmd_react(["12345", "👍"], cfg, request_fn=mock_react_req)
+        assert rc_react_ok == 0
+        react_out = json.loads(react_buf.getvalue().strip())
+        assert react_out == {"ok": True, "reacted": True, "message_id": "12345", "emoji": "👍"}, react_out
+        assert len(react_http_ops) == 2
+        assert react_http_ops[0][0] == "PUT" and "/messages/12345/reactions/%F0%9F%91%8D/@me" in react_http_ops[0][1]
+        assert react_http_ops[1][0] == "DELETE" and "/messages/12345/reactions/%F0%9F%91%80/@me" in react_http_ops[1][1]
+        assert not os.path.exists(cfg["pending_seen_file"])
+        time.sleep(0.18)
+        assert len(react_ka_ticks) == 0 and not react_ka.active, react_ka_ticks
+
+        # Negative 26b: non-numeric message_id, missing/blank emoji, extra args, and HTTP error exit 1
+        err_buf = io.StringIO()
+        with contextlib.redirect_stderr(err_buf):
+            assert cmd_react(["abc", "👍"], cfg, request_fn=mock_react_req) == 1
+            assert cmd_react(["12345"], cfg, request_fn=mock_react_req) == 1
+            assert cmd_react(["12345", "   "], cfg, request_fn=mock_react_req) == 1
+            assert cmd_react([], cfg, request_fn=mock_react_req) == 1
+            assert cmd_react(["12345", "👍", "extra"], cfg, request_fn=mock_react_req) == 1
+            def fail_react_http(method, url, token, timeout=5.0):
+                raise urllib.error.HTTPError(url, 400, "Unknown Emoji", {}, None)
+            assert cmd_react(["12345", "👍"], cfg, request_fn=fail_react_http) == 1
+
     print(json.dumps({
         "ok": True,
         "selftest": "PASS",
@@ -7469,6 +7702,8 @@ def cmd_selftest():
             "zero_llm_instant_usage_quota_command_and_guards",
             "realtime_progress_watcher_tmux_transcript_rate_limit_and_no_clobber_guards",
             "progress_card_sticky_bottom_glide_debounce_and_anti_loop_guards",
+            "anti_ghost_typing_initial_delay_and_quiet_wrapup_guard",
+            "emoji_react_command_and_cleanup_guards",
         ],
     }, ensure_ascii=False))
     return 0
@@ -7482,7 +7717,7 @@ def main():
             "edit <msg_id> [TEXT | --stdin] [--embed-title T] [--embed-desc D] [--embed-color HEX] [--field 'name|val[|inline]'] [--clear-fields] [--button ...] [--select ...] [--modal-json JSON] [--clear-components] | "
             "progress <start|update> --key K [--no-sticky | --sticky] [--watch-pane T] [--watch-file PATH] [--field 'name|val[|inline]'] [--clear-fields] ... | "
             "panel | speak [--engine auto|gemini|edge] [--gemini-voice V] [--style S] [--voice V] [--rate R] [--pitch P] [--also-text] [--stdin | TEXT] | "
-            "typing-stop | health [--json] | history [N] [--json] | sync [N] | install-token --stdin | install-gemini-key --stdin [--voice V] | daemon | --selftest>",
+            "react <message_id> <emoji> | typing-stop | health [--json] | history [N] [--json] | sync [N] | install-token --stdin | install-gemini-key --stdin [--voice V] | daemon | --selftest>",
             file=sys.stderr,
         )
         return 1
@@ -7502,6 +7737,8 @@ def main():
         return cmd_panel(args[1:], cfg)
     if sub == "speak":
         return cmd_speak(args[1:], cfg)
+    if sub == "react":
+        return cmd_react(args[1:], cfg)
     if sub == "typing-stop":
         return cmd_typing_stop(args[1:], cfg)
     if sub == "health":
