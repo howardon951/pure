@@ -40,6 +40,9 @@ These baseline rules apply to **every** agent (Chief and workers) across **every
   Reading code alone is never verification.
 - **Visual Proof on Every UI/Visual Change (改介面必附實機截圖)**: Whenever modifying any webpage, dashboard, desktop UI, or visual asset, ALWAYS capture & inspect a real rendered screenshot (headless Chromium / real render) AND directly attach the rendered AFTER screenshot (or BEFORE/AFTER) to `#chief` Discord when reporting back to syuan so he can see exactly what changed at a glance.
 - **Surgical Scope & Cleanup**: Modify only files within assigned scope; delete every temp file in `/tmp` or `%TEMP%`; leave repos clean and pushed when commits are requested.
+- **Cross-Language Impact Sweep**: Before deleting or renaming any function, CLI flag, field, or config key, grep across all languages, shell scripts, systemd units, frontend assets, and remote scripts to eliminate silent breakage.
+- **Removal Regressions & Real-Data Grounding**: Whenever the owner asks to remove a feature, UI element, or phrase, add an explicit "must not exist" regression test; verify any signal or field actually exists in real production data before writing logic against it, and explicitly surface missing or stale data instead of interpolating fake values.
+- **Git-First Production Deploys**: Production hosts deploy strictly from committed, pushed, test-verified git state (never ad-hoc live edits on servers); run rehearsal/dry-run checks and keep a clean rollback path before risky changes.
 
 ## 3. Operational Defaults (Overridable by syuan)
 - **Live Stream Protection**: Default to checking offline status before production deploys, service restarts, or LivePilot update publishing (especially Taipei 20:00–05:00). If syuan explicitly orders a live deploy/override after seeing live state, execute immediately.

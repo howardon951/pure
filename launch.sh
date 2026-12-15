@@ -96,13 +96,19 @@ install_dotfiles_and_tmux() {
     for f in tmux.conf bashrc assistant-brief.md chief-discord.service tmux-fleet-patrol.service tmux-fleet-patrol.timer chief-proactive.service chief-proactive.timer; do
       [ -f "$PURE_DIR/coo/debian/$f" ] && install_dotfile "$PURE_DIR/coo/debian/$f" "$HOME/.config/debian/$f" 644
     done
-    for f in tmux-hub tmux-ai-engine.py tmux-mcp.py chief-discord.py chief-guard; do
+    for f in tmux-hub tmux-ai-engine.py tmux-mcp.py chief-discord.py chief-guard sync-agent-rules.sh; do
       [ -f "$PURE_DIR/coo/debian/$f" ] && install_dotfile "$PURE_DIR/coo/debian/$f" "$HOME/.config/debian/$f" 755
     done
     mkdir -p "$HOME/.config/systemd/user"
     for f in chief-discord.service tmux-fleet-patrol.service tmux-fleet-patrol.timer chief-proactive.service chief-proactive.timer; do
       [ -f "$PURE_DIR/coo/debian/$f" ] && install_dotfile "$PURE_DIR/coo/debian/$f" "$HOME/.config/systemd/user/$f" 644
     done
+  fi
+  if [ -f "$PURE_DIR/coo/gemini/plugins/syuan-core/plugin.json" ]; then
+    install_dotfile "$PURE_DIR/coo/gemini/plugins/syuan-core/plugin.json" "$HOME/.gemini/config/plugins/syuan-core/plugin.json" 644
+  fi
+  if [ -x "$HOME/.config/debian/sync-agent-rules.sh" ] && [ -f "$PURE_DIR/coo/gemini/plugins/syuan-core/rules/AGENTS.md" ]; then
+    AGENT_RULES_MASTER="$PURE_DIR/coo/gemini/plugins/syuan-core/rules/AGENTS.md" "$HOME/.config/debian/sync-agent-rules.sh"
   fi
   mkdir -p -m 700 "$HOME/.local/state/assistant" "$HOME/.local/state/tmux-ai"
 
