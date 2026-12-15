@@ -1604,7 +1604,7 @@ if rc_srv == 0:
         ln for ln in keys_root.splitlines()
         if ln.strip() and not re.search(r"Mouse|Wheel|Click", ln)
     ]
-    results.append(("Keys", "PASS" if len(non_mouse_root) == 13 else "FAIL", "root hotkeys", f"{len(non_mouse_root)} bindings (expected 13)"))
+    results.append(("Keys", "PASS" if len(non_mouse_root) == 15 else "FAIL", "root hotkeys", f"{len(non_mouse_root)} bindings (expected 15)"))
 
     rc_cp, cp_keys = run_out(["tmux", "list-keys", "-T", "chief-popup"])
     cp_cnt = len([ln for ln in cp_keys.splitlines() if ln.strip()]) if rc_cp == 0 else 0
@@ -1703,6 +1703,109 @@ sys.exit(1 if fails > 0 else 0)
 PY
 }
 
+cmd_extract_urls_stdin() {
+  python3 -c '
+import re, sys
+
+raw = sys.stdin.read()
+text = re.sub(r"\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)", "", raw)
+text = re.sub(r"\x1b\[[0-9;?]*[ -/]*[@-~]", "", text)
+
+URL_RE = re.compile(r"https?://[A-Za-z0-9._~:/?#\[\]@!$&\x27()*+,;=%-]+")
+TRAIL_STRIP = ".,;:!?\x27\"`~>"
+
+def clean_url(u):
+    while u:
+        if u[-1] in TRAIL_STRIP:
+            u = u[:-1]
+            continue
+        if u[-1] == ")" and u.count(")") > u.count("("):
+            u = u[:-1]
+            continue
+        if u[-1] == "]" and u.count("]") > u.count("["):
+            u = u[:-1]
+            continue
+        if u[-1] == "}" and u.count("}") > u.count("{"):
+            u = u[:-1]
+            continue
+        break
+    if not re.match(r"^https?://[^/.\s]+\.[^/\s]+", u) and not re.match(r"^https?://(?:localhost|\d{1,3}(?:\.\d{1,3}){3})(?::\d+)?", u):
+        return ""
+    return u
+
+found = URL_RE.findall(text)
+seen = set()
+ordered = []
+for raw_u in reversed(found):
+    u = clean_url(raw_u)
+    if u and u not in seen:
+        seen.add(u)
+        ordered.append(u)
+
+for u in ordered:
+    print(u)
+'
+}
+
+copy_url_to_clipboard() {
+  local url="$1" client_tty="${2:-}"
+  [[ -n "$url" ]] || return 1
+  if [[ -n "$client_tty" ]]; then
+    printf '%s' "$url" | tmux load-buffer -w -t "$client_tty" - 2>/dev/null \
+      || printf '%s' "$url" | tmux load-buffer -w - 2>/dev/null \
+      || printf '%s' "$url" | tmux load-buffer - 2>/dev/null
+  else
+    printf '%s' "$url" | tmux load-buffer -w - 2>/dev/null \
+      || printf '%s' "$url" | tmux load-buffer - 2>/dev/null
+  fi
+  local short_url="${url#https://}"
+  short_url="${short_url#http://}"
+  if (( ${#short_url} > 46 )); then
+    short_url="${short_url:0:45}…"
+  fi
+  toast_msg "✦ Copied URL: ${short_url}" 3200 done
+}
+
+cmd_urls_copy_latest() {
+  local pane_id="${1:-}" client_tty="${2:-}"
+  [[ -z "$pane_id" && -n "${TMUX:-}" ]] && pane_id="$(tmux display-message -p '#{pane_id}' 2>/dev/null || true)"
+  [[ -n "$pane_id" ]] || return 0
+  local urls first
+  urls="$(tmux capture-pane -J -p -t "$pane_id" -S -200 2>/dev/null | cmd_extract_urls_stdin)"
+  first="$(printf '%s\n' "$urls" | head -n 1)"
+  if [[ -z "$first" ]]; then
+    toast_msg "✦ No URL found in pane" 2200 info
+    return 0
+  fi
+  copy_url_to_clipboard "$first" "$client_tty"
+}
+
+cmd_urls() {
+  local pane_id="${1:-}" client_tty="${2:-}"
+  [[ -z "$pane_id" && -n "${TMUX:-}" ]] && pane_id="$(tmux display-message -p '#{pane_id}' 2>/dev/null || true)"
+  [[ -n "$pane_id" ]] || return 0
+
+  local urls
+  urls="$(tmux capture-pane -J -p -t "$pane_id" -S -200 2>/dev/null | cmd_extract_urls_stdin)"
+  if [[ -z "$urls" ]]; then
+    toast_msg "✦ No URL found in pane" 2200 info
+    return 0
+  fi
+
+  local chosen=""
+  chosen="$(printf '%s\n' "$urls" | fzf \
+    "${FZF_THEME[@]}" \
+    --margin=0,0 \
+    --padding=1,2 \
+    --no-input \
+    --wrap-sign='' \
+    --bind="j:down,k:up,l:accept,right:accept,h:abort,left:abort,q:abort,alt-u:abort,alt-U:abort,g:first,G:last" \
+    || true)"
+
+  [[ -n "$chosen" ]] || return 0
+  copy_url_to_clipboard "$chosen" "$client_tty"
+}
+
 cmd_doctor() {
   local sub="${1:-interactive}"
   case "$sub" in
@@ -1799,6 +1902,20 @@ case "${1:-}" in
     ;;
   --quota)
     cmd_quota_view
+    exit 0
+    ;;
+  --urls)
+    shift
+    cmd_urls "${1:-}" "${2:-}"
+    exit 0
+    ;;
+  --urls-copy-latest)
+    shift
+    cmd_urls_copy_latest "${1:-}" "${2:-}"
+    exit 0
+    ;;
+  --urls-extract)
+    cmd_extract_urls_stdin
     exit 0
     ;;
   --doctor)

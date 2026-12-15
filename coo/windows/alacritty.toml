@@ -145,6 +145,20 @@ bindings = [
   # Alt+A（硬體掃描碼 30 = 實體 A 鍵）：任何 IME 狀態下皆穩定送出 ESC+a 開關 Chief 彈窗（保留目前中文輸入模式方便對話）
   { key = 30, mods = "Alt", chars = "\u001ba" },
   { key = 30, mods = "Alt|Shift", chars = "\u001bA" },
+  # Alt+U（硬體掃描碼 22 = 實體 U 鍵）：切回英文半形 IME 再送出 ESC+u 開啟 tmux 網址掃描複製彈窗
+  { key = 22, mods = "Alt", command = { program = "C:\\Users\\YOUR_USER\\AppData\\Roaming\\alacritty\\ime-en.exe" } },
+  { key = 22, mods = "Alt", chars = "\u001bu" },
+  { key = 22, mods = "Alt|Shift", command = { program = "C:\\Users\\YOUR_USER\\AppData\\Roaming\\alacritty\\ime-en.exe" } },
+  { key = 22, mods = "Alt|Shift", chars = "\u001bU" },
   # Ctrl+Shift+P 開啟本機 PowerShell 的 Alacritty 視窗
   { key = "P", mods = "Control|Shift", command = { program = "C:\\Program Files\\Alacritty\\alacritty.exe", args = ["-T", "Alacritty - PowerShell", "-e", "powershell.exe"] } },
 ]
+
+# Ctrl+左鍵點擊任何網址直接用 Windows 預設瀏覽器開啟（使用 rundll32 避免 & 參數被 cmd 截斷）
+[[hints.enabled]]
+command = { program = "rundll32", args = ["url.dll,FileProtocolHandler"] }
+hyperlinks = true
+post_processing = true
+persist = false
+mouse = { enabled = true, mods = "Control" }
+regex = "https?://[A-Za-z0-9._~:/?#\\[\\]@!$&'()*+,;=%-]+"
