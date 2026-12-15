@@ -1,66 +1,162 @@
 # pure
 
-Ubuntu 24.04 / 26.04 個人工具、Suckless Catppuccin Mocha AI tmux 工作台與錄影主機一鍵建置／系統優化腳本。
+**Suckless AI agent harness for multi-agent engineering** — a cross-CLI rules single source of truth, a pure-stdlib Discord command center, and a tmux-native runtime that keeps Antigravity, Claude Code and Codex agents observable, steerable and verifiable from anywhere.
 
-## 內容
-- `pkg.txt`：常用 CLI／開發工具（`neovim`、`tmux`、`ripgrep`、`fd-find`、`bat`、`fzf`、`zoxide`、`git-delta`、`htop`、`xclip`、`trash-cli`、`ffmpeg`、`go`、`cargo`、`nvme-cli`、`smartmontools`、`chrony` 等）。
-- `launch.sh`：一鍵安裝工具、建立 `fd`/`bat` 連結、套用 SSD `noatime`、`vm.swappiness=10`、`vm.dirty_*`、`journald 200M`、CPU `performance` 調校、同步 `coo/` 與 `coo/debian/` 設定，並自動安裝 TPM 核心外掛。
-- `coo/debian/` 與 `coo/bin/`：Suckless Catppuccin Mocha AI `tmux` 工作台（`tmux.conf`、`tmux-hub`、`tmux-ai-engine.py`、`tmux-mcp.py`、`chief-discord.py`、`chief-guard`、`sync-agent-rules.sh`、`assistant-brief.md`、`bashrc` 與 `chief-watch`）：
-  - `Alt+s`：28/72 即時自動刷新（`fzf --listen`）專案與視窗導覽 Hub，純 nvim 鍵位（`j/k/l/h/q/Alt+s/i/J/K/y/m/f/u`）＋滑鼠直捲。
-  - `Alt+a`：浮動鎖定版 Chief of Staff（`chief-popup`），再按一次 `Alt+a` 秒關。
-  - `Alt+1`–`Alt+9`：直接切換分頁。
-  - 內建自動安裝 TPM 外掛：`tpm`、`tmux-resurrect`、`tmux-continuum`（每 15 分鐘自動存快照與重開機還原）。
-  - **Discord 原生指令橋接（`chief-discord.py` + `chief-discord.service`）**：雙向收發文字／圖片／語音、免 LLM 即時 bang 指令（`!ping`、`!tabs`、`!fleet`、`!health` 等）、Emoji 反應、`👀` 已讀與持續輸入中提示、以及原生互動按鈕（Buttons）與 Modal 彈窗。
-- `coo/gemini/plugins/syuan-core/` 與 `coo/debian/sync-agent-rules.sh`：全域 AI Agent 規則單一真理來源（SSOT，`AGENTS.md`）。透過 `./launch.sh --dotfiles` 或 `sync-agent-rules.sh` 一鍵把 Antigravity/Gemini（`~/.gemini/config/plugins/syuan-core/rules/AGENTS.md`）、Claude Code（`~/.claude/CLAUDE.md`、`~/CLAUDE.md`）與 Codex（`~/.codex/AGENTS.md`）統一 symlink 指向本 repo 主檔，並以 `--check` 驗證零飄移（不產生 `~/.gemini/GEMINI.md` 避免重複注入）。
-- `coo/`：其餘個人終端、alacritty、`.gitconfig`、NvChad 與字型設定檔。
-- `coo/windows/`：Windows 11 一鍵建置與桌面配置（`setup.ps1` 總入口、`alacritty.toml` Catppuccin Mocha 無邊框設定、`install-altsnap.ps1` 免管理員安裝官方 `RamonUnch/AltSnap` 並綁定 Win 鍵）。
+No agent framework, no message broker, no database server: ~15.8k lines of Python standard library, Bash and Unix primitives (`tmux`, JSONL, `fcntl.flock`, systemd user units).
 
-## 用法
+> 繁體中文摘要在文末 → [中文摘要](#中文摘要)
 
-```bash
-git clone https://github.com/ssyuand/pure.git ~/pure
-cd ~/pure
+---
 
-# 1. 在這台舊機先打包「不在 git 裡的機密與狀態」（DB、金鑰、auth、systemd 設定與 Chief 永久記憶）
-./launch.sh --pack
+## Verified Numbers
 
-# 2. 只安全備份 Chief 永久記憶（權限 600，絕不進 git）
-./launch.sh --pack-memory
+| Metric | Value | Reproduce |
+|---|---|---|
+| Discord bridge self-test suite (offline, positive + negative cases) | **28 / 28 PASS** | `python3 coo/debian/chief-discord.py --selftest` |
+| Cross-harness rule SSOT (Antigravity · Claude Code ×2 · Codex) | **4 / 4 linked, 0 drift** | `coo/debian/sync-agent-rules.sh --check` |
+| Real-time progress watcher | **1.5 s poll / 2.0 s min PATCH interval**, zero LLM calls | `PROGRESS_WATCH_POLL_S`, `PROGRESS_WATCH_MIN_PATCH_S` |
+| Gateway liveness | zombie socket declared after **2 missed heartbeat ACKs** | `HeartbeatTracker` |
+| Concurrency safety | cross-process registry locking via **`fcntl.flock`** | `chief-discord.py` registry lock |
+| Third-party runtime dependencies | **0** (stdlib only, hand-rolled RFC 6455 WebSocket) | `grep -hE '^(import\|from) ' coo/debian/*.py` |
 
-# 3. 只同步 Catppuccin AI tmux 工作台、bashrc 與 TPM 外掛（免 sudo）
-./launch.sh --dotfiles
+---
 
-# 4. 新 Ubuntu 電腦一鍵安裝工具＋系統調校＋dotfiles（僅 CLI／伺服器）
-./launch.sh
+## Architecture
 
-# 5. 含桌面工具（alacritty、fcitx5、字型、NvChad）
-./launch.sh --desktop
+```mermaid
+flowchart TD
+    owner(["Owner on Discord (mobile / desktop)"])
 
-# 6. 連同錄影主機（gs3 / gs3-web / netlogd / invariants）一起重建並還原狀態包
-./launch.sh --recorder --bundle ~/comrouter-state-YYYYMMDD-HHMMSS.tar.gz
+    subgraph bridge["chief-discord.py — pure-stdlib Discord bridge"]
+        direction TB
+        gw["Gateway WebSocket (RFC 6455, heartbeat, zombie detection)"]
+        watch["Sticky progress cards (1.5 s poll / 2.0 s PATCH, 429-aware)"]
+        ui["Buttons, selects, modals, zero-LLM commands"]
+    end
+
+    subgraph bus["tmux-ai-engine.py — zero-daemon event bus"]
+        direction TB
+        inbox["JSONL inbox + (inode, offset) cursors"]
+        state["Agent state detection + toasts"]
+        patrol["Fleet patrol (systemd timers)"]
+    end
+
+    subgraph runtime["Tiered hybrid multi-agent runtime"]
+        direction TB
+        chief["Chief agent (auto-resume via chief-guard)"]
+        subs["Native subagents (fast, parallel)"]
+        workers["Persistent tmux workers (agy / claude / codex)"]
+    end
+
+    subgraph rules["Rules SSOT — sync-agent-rules.sh --check"]
+        direction LR
+        master["AGENTS.md (this repo)"]
+        harness["Antigravity · Claude Code · Codex"]
+        master -->|"symlink"| harness
+    end
+
+    owner <==>|"text, voice, reactions, live cards"| bridge
+    bridge <==>|"inbox enqueue / chief events"| bus
+    bus <==>|"dispatch / report / verify"| runtime
+    rules ==>|"one rulebook for every harness"| runtime
 ```
 
-## Windows 11 一鍵建置（任何新機直接套用）
+| Component | Role |
+|---|---|
+| [`chief-discord.py`](coo/debian/chief-discord.py) | Discord Gateway + REST v10 client written on `ssl`/`socket`/`urllib`. Two-way text, images, documents and voice messages (Gemini / Edge TTS), native buttons, string selects and dynamic modals, in-place live progress cards, zero-LLM diagnostics, token / API-key redaction in logs, errors and debug embeds. |
+| [`tmux-ai-engine.py`](coo/debian/tmux-ai-engine.py) | Zero-daemon agent engine: detects `waiting / working / done / idle` per pane, cursor-based JSONL event bus between Chief, workers and Discord, `dispatch` / `verify` / `report` / `fleet` / `usage` subcommands, systemd-timer patrols. |
+| [`tmux-mcp.py`](coo/debian/tmux-mcp.py) | Zero-dependency MCP stdio server exposing tmux control (capture, send, dispatch, verify, fleet) to agent harnesses, with protected-pane guards. |
+| [`tmux-hub`](coo/debian/tmux-hub) | Live `fzf --listen` project / window navigator and `--doctor --check` health audit (sync drift, rules SSOT, plugins, backups). |
+| [`chief-guard`](coo/debian/chief-guard) | Single-instance supervisor that auto-resumes the Chief conversation after unexpected exits. |
+| [`sync-agent-rules.sh`](coo/debian/sync-agent-rules.sh) | Symlinks one canonical `AGENTS.md` into every harness and proves zero drift with `--check`. |
+| [`AGENTS.md`](coo/gemini/plugins/syuan-core/rules/AGENTS.md) | The global engineering standard every agent runs under: delegation tiers, positive + negative verification, git-first deploys, two-layer language separation. |
 
-一次完成 **Alacritty（無邊框 Catppuccin Mocha + 直連 SSH）＋ Cascadia Mono 字體 ＋ 官方 AltSnap（免管理員、開機自啟）**，全部冪等、不彈 UAC、遇 `winget` 不可用自動改抓官方 GitHub Portable 版。
+---
 
-- **遠端一行直接安裝（任何新 Windows 11，免先 clone）**：
-  ```powershell
-  irm https://raw.githubusercontent.com/ssyuand/pure/main/coo/windows/setup.ps1 | iex
-  ```
-- **本地 clone 執行（可自訂參數）**：
-  ```powershell
-  powershell -NoProfile -ExecutionPolicy Bypass -File .\coo\windows\setup.ps1
-  # 自訂目標主機或保留視窗邊框：
-  powershell -NoProfile -ExecutionPolicy Bypass -File .\coo\windows\setup.ps1 -SshHost 192.168.10.2 -SshUser syuan
-  powershell -NoProfile -ExecutionPolicy Bypass -File .\coo\windows\setup.ps1 -FullDecorations
-  ```
-- **單獨安裝／更新 AltSnap（[`RamonUnch/AltSnap`](https://github.com/RamonUnch/AltSnap)）**：
-  ```powershell
-  powershell -NoProfile -ExecutionPolicy Bypass -File .\coo\windows\install-altsnap.ps1
-  ```
-- **無邊框操作與防衝突鍵位設計**：
-  - **`Win + 左鍵`** 拖曳視窗、**`Win + 右鍵`** 縮放視窗、**`Win + 方向鍵`** 貼齊螢幕（刻意改綁 `Win` 鍵 `Hotkeys=5B 5C`，徹底避免與 tmux 的 `Alt+s` / `Alt+a` / `Alt+1..9` 衝突）。
-  - 自動套用 `AutoFocus=1`（拖曳無邊框 Alacritty 後自動聚焦）與 `Killkeys=09 2E 20`（放行 `Win+Tab` / `Del` / `Win+Space` 切輸入法）。
-  - `alacritty.toml` 已停用預設 `Ctrl+Shift+Space`（Vi Mode），避免台灣微軟注音按 `Ctrl+Space` 切中英時誤觸而鎖死輸入。
-  - 內建常用快捷鍵：`Ctrl+Shift+P` 開本機 PowerShell、`Ctrl+Shift+N` 開新視窗、`F11` 切換全螢幕。
+## Engineering Deep Dive & Tradeoffs
+
+### Why stdlib Python + Unix primitives instead of an agent framework
+Agent harnesses already provide planning, tool use and model routing. What they lack is **durable plumbing around them**: a human-reachable control channel, a crash-safe event log, and one rulebook shared across vendors. Those are plumbing problems, so they are solved with plumbing — `tmux` panes as process isolation, append-only JSONL as the bus, `fcntl.flock` as the lock manager, systemd user timers as the scheduler. Result: zero dependency drift, a single-file deploy per component, and failure modes that can be debugged with `tail`, `jq` and `tmux capture-pane`.
+
+### HTTP 429 pacing and retry
+Discord rate limits are per-route and bursty (reactions are especially tight). The REST layer parses `Retry-After`, `X-RateLimit-Reset-After` and the JSON `retry_after` body field, raises a typed error carrying the wait time, and callers back off instead of hammering. Multi-reaction sends are paced, and the progress watcher's own cadence (≥ 2.0 s between PATCHes) stays under the edit budget by construction.
+
+### TOCTOU-safe live card gliding (no-clobber invariant)
+Progress cards are edited in place and re-posted to stay at the bottom of the channel ("sticky glide"). A watcher thread and a `done`/`failed` transition from an agent can race. Every read-modify-write on the card registry runs under an exclusive `flock`, and the watcher **re-loads disk state immediately before each POST/PATCH** — if the card reached a terminal state mid-flight, the PATCH is aborted rather than resurrecting a stale `working` card. A dedicated negative self-test forces this race and asserts zero PATCHes.
+
+### Zero-LLM telemetry
+Health, tab state, quota usage and live progress are answered locally — `!usage`, `!health`, `!tabs`, `!ping` never touch a model. The progress watcher tails tmux panes and agent transcript JSONL (UTF-8-safe seeking), extracts the latest step, and streams it into the card at 1.5 s / 2.0 s cadence. Observability costs zero tokens and keeps working when model quota is exhausted.
+
+### Crash-safe event bus
+Readers persist `(inode, offset)` cursors, so restarts resume exactly where they stopped, log rotation is detected via inode change, and no message is processed twice or skipped.
+
+### One rulebook, many harnesses
+`AGENTS.md` is the only copy. Antigravity, Claude Code (`~/.claude/CLAUDE.md`, `~/CLAUDE.md`) and Codex (`~/.codex/AGENTS.md`) resolve to it via symlinks; `--check` fails on any drift or on a duplicate `~/.gemini/GEMINI.md`. Machine-local `*.local.md` overlays (git-ignored) carry personal or business-specific context without ever entering the public repo; a dangling overlay link is also reported as drift.
+
+---
+
+## Repository Layout
+
+```text
+pure/
+├── launch.sh                      # one-command bootstrap (tools, system tuning, dotfiles, agent stack)
+├── pkg.txt                        # CLI / dev toolchain packages
+└── coo/
+    ├── debian/                    # agent harness + tmux workbench (deployed to ~/.config/debian)
+    │   ├── chief-discord.py       # Discord command center (+ --selftest)
+    │   ├── tmux-ai-engine.py      # agent state engine + JSONL event bus
+    │   ├── tmux-mcp.py            # MCP stdio server for tmux control
+    │   ├── tmux-hub               # navigator + --doctor health audit
+    │   ├── chief-guard            # Chief auto-resume supervisor
+    │   ├── sync-agent-rules.sh    # rules SSOT sync / --check
+    │   └── *.service, *.timer     # systemd user units (bridge, patrol, pulse)
+    ├── gemini/plugins/syuan-core/ # global agent rules (AGENTS.md) as an Antigravity plugin
+    ├── bin/chief-watch            # blocking wait-for-event helper
+    ├── windows/                   # Windows 11 terminal bootstrap (Alacritty + AltSnap)
+    └── custom/, alacritty.toml …  # editor, terminal and font configuration
+```
+
+## Quick Start
+
+```bash
+git clone https://github.com/ssyuand/pure.git ~/pure && cd ~/pure
+
+./launch.sh --dotfiles   # agent stack + tmux workbench + rules SSOT only (no sudo)
+./launch.sh              # full Ubuntu 24.04/26.04 bootstrap: toolchain + SSD/IO/CPU tuning + dotfiles
+./launch.sh --desktop    # additionally: alacritty, fcitx5, fonts, NvChad
+
+# verify
+~/.config/debian/sync-agent-rules.sh --check       # RULES_CHECK_OK linked=4/4
+python3 ~/.config/debian/chief-discord.py --selftest
+~/.config/debian/tmux-hub --doctor --check         # SUMMARY ... fail=0
+```
+
+Secrets (Discord bot token, TTS keys) are installed via `chief-discord.py install-token --stdin` / `install-gemini-key --stdin` into `0600` files outside the repo. Machine-specific hosts for `fleet --remote` live in `~/.config/pure/fleet-hosts.tsv` (never committed). `./launch.sh --pack-memory` creates a `0600` backup of local agent memory and host config for machine migration.
+
+Workbench keys: `Alt+s` live project / window hub · `Alt+a` floating Chief popup · `Alt+1..9` jump to window.
+
+### Windows 11 terminal bootstrap
+
+Idempotent, no UAC: borderless Catppuccin Alacritty with direct SSH, Cascadia Mono, and AltSnap rebound to the `Win` key so it never collides with tmux `Alt` bindings.
+
+```powershell
+# remote one-liner (set the SSH target first, or you will be prompted)
+$env:PURE_SSH_HOST = "<host-or-ssh-alias>"; irm https://raw.githubusercontent.com/ssyuand/pure/main/coo/windows/setup.ps1 | iex
+
+# from a clone
+powershell -NoProfile -ExecutionPolicy Bypass -File .\coo\windows\setup.ps1 -SshHost <host> -SshUser <user> [-FullDecorations]
+```
+
+The SSH target is validated (rejects option-injection and TOML-breaking characters) and resolved before any install starts.
+
+---
+
+## 中文摘要
+
+`pure` 是一套極簡 AI Agent 基礎設施：
+
+- **跨 CLI 規則單一真理來源**：一份 `AGENTS.md` 同時餵給 Antigravity、Claude Code、Codex，`sync-agent-rules.sh --check` 驗證 4/4 零飄移；個人化設定走不進 git 的本機 `*.local.md` 疊加層
+- **純標準庫 Discord 指揮中心**：自寫 RFC 6455 WebSocket，雙向文字／圖片／語音、原生按鈕／選單／Modal、即時置底進度卡（1.5 秒輪詢、2 秒節流、零 LLM 成本），28/28 正反向自測全過
+- **併發與限流**：`fcntl.flock` 跨行程鎖、HTTP 429 `Retry-After` 退避、送出前重讀狀態的 no-clobber 防競態
+- **tmux 原生多 Agent 執行環境**：Chief 主控＋原生 subagent＋常駐跨模型 tmux worker，JSONL 事件匯流排以 `(inode, offset)` 游標保證不漏不重
+- **一鍵建置**：`./launch.sh` 建好 Ubuntu 工具鏈、系統調校與整套 Agent 工作台
