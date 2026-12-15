@@ -9,6 +9,7 @@ Never prints or logs bot tokens or webhook URLs.
 
 import base64
 import contextlib
+import fcntl
 import hashlib
 import io
 import json
@@ -256,12 +257,14 @@ QUIET_WRAPUP_MESSAGES = frozenset({
     "好", "好的", "可以", "很棒", "很好", "ok", "OK", "收到", "了解",
     "就這樣吧", "就這樣", "沒事", "沒事了", "算了", "停", "停下來", "效果我很滿意",
 })
+_QUIET_WRAPUP_LOWER = frozenset(s.lower() for s in QUIET_WRAPUP_MESSAGES)
+_BENIGN_WRAPUP_TRAILING = " \t\r\n.。!！~～,，…、"
 
 
 def is_quiet_wrapup_message(text):
-    """Return True if stripped message text is an exact short wrap-up/stop acknowledgement."""
-    cleaned = str(text or "").strip()
-    return bool(cleaned) and cleaned in QUIET_WRAPUP_MESSAGES
+    """Return True if message text is a short wrap-up/stop ack (allowing benign trailing punctuation, never '?')."""
+    cleaned = str(text or "").strip().rstrip(_BENIGN_WRAPUP_TRAILING).strip()
+    return bool(cleaned) and cleaned.lower() in _QUIET_WRAPUP_LOWER
 
 DISCORD_API = "https://discord.com/api/v10"
 DISCORD_USER_AGENT = "DiscordBot (https://github.com/ssyuand/pure, 1.0)"
@@ -377,6 +380,35 @@ def parse_kv_file(path):
     except OSError:
         pass
     return data
+
+
+_REGISTRY_THREAD_LOCKS = {}
+_REGISTRY_THREAD_LOCKS_GUARD = threading.Lock()
+
+
+@contextlib.contextmanager
+def _locked_registry(path):
+    """Serialize read-modify-write registry access across threads and processes via .lock + fcntl.flock."""
+    abs_path = os.path.abspath(str(path))
+    with _REGISTRY_THREAD_LOCKS_GUARD:
+        tlock = _REGISTRY_THREAD_LOCKS.get(abs_path)
+        if tlock is None:
+            tlock = threading.RLock()
+            _REGISTRY_THREAD_LOCKS[abs_path] = tlock
+    lock_path = f"{abs_path}.lock"
+    parent = os.path.dirname(lock_path)
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+    with tlock:
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            fcntl.flock(fd, fcntl.LOCK_EX)
+            try:
+                yield
+            finally:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+        finally:
+            os.close(fd)
 
 
 def atomic_write_private(path, content_bytes, mode=0o600):
@@ -663,42 +695,43 @@ def read_history(history_file):
 
 
 def merge_history_records(new_records, history_file):
-    existing = read_history(history_file)
-    by_id = {}
-    order_fallback = []
+    with _locked_registry(history_file):
+        existing = read_history(history_file)
+        by_id = {}
+        order_fallback = []
 
-    def _absorb(rec):
-        rid = str(rec.get("id") or "").strip()
-        if not rid:
-            order_fallback.append(rec)
-            return
-        if rid in by_id:
-            prev = by_id[rid]
-            merged = dict(prev)
-            merged.update({k: v for k, v in rec.items() if v not in (None, "", [])})
-            for mkey in ("images", "audio", "files"):
-                vals = []
-                for p in list(prev.get(mkey) or []) + list(rec.get(mkey) or []):
-                    if p and p not in vals:
-                        vals.append(p)
-                merged[mkey] = vals
-            by_id[rid] = merged
-        else:
-            item = dict(rec)
-            item.setdefault("images", [])
-            item.setdefault("audio", [])
-            item.setdefault("files", [])
-            by_id[rid] = item
+        def _absorb(rec):
+            rid = str(rec.get("id") or "").strip()
+            if not rid:
+                order_fallback.append(rec)
+                return
+            if rid in by_id:
+                prev = by_id[rid]
+                merged = dict(prev)
+                merged.update({k: v for k, v in rec.items() if v not in (None, "", [])})
+                for mkey in ("images", "audio", "files"):
+                    vals = []
+                    for p in list(prev.get(mkey) or []) + list(rec.get(mkey) or []):
+                        if p and p not in vals:
+                            vals.append(p)
+                    merged[mkey] = vals
+                by_id[rid] = merged
+            else:
+                item = dict(rec)
+                item.setdefault("images", [])
+                item.setdefault("audio", [])
+                item.setdefault("files", [])
+                by_id[rid] = item
 
-    for r in existing:
-        _absorb(r)
-    for r in new_records:
-        _absorb(r)
+        for r in existing:
+            _absorb(r)
+        for r in new_records:
+            _absorb(r)
 
-    all_recs = sorted(by_id.values(), key=_sort_key_record) + order_fallback
-    payload = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in all_recs).encode("utf-8")
-    atomic_write_private(history_file, payload, mode=0o600)
-    return len(all_recs)
+        all_recs = sorted(by_id.values(), key=_sort_key_record) + order_fallback
+        payload = "".join(json.dumps(r, ensure_ascii=False) + "\n" for r in all_recs).encode("utf-8")
+        atomic_write_private(history_file, payload, mode=0o600)
+        return len(all_recs)
 
 
 def extract_reply_context(msg, history_file=None, history_by_id=None, max_chars=240):
@@ -1345,6 +1378,72 @@ def trigger_typing(cfg, timeout=2.5, background=True):
     return True
 
 
+REACTION_PACING_S = 0.30
+REACTION_429_MAX_RETRIES = 2
+REACTION_429_MAX_SLEEP_S = 3.0
+PENDING_SEEN_MAX_AGE_S = 3600.0
+PENDING_SEEN_MAX_ITEMS = 5
+
+
+def _reaction_http_with_retry(
+    method,
+    url,
+    token,
+    *,
+    timeout=5.0,
+    request_fn=None,
+    max_retries=REACTION_429_MAX_RETRIES,
+    sleep_fn=None,
+):
+    """Execute a Discord reaction PUT/DELETE with bounded HTTP 429 retry (honoring retry_after <= 3.0s)."""
+    slp = sleep_fn if sleep_fn is not None else time.sleep
+    attempts = max(1, int(max_retries) + 1)
+    for attempt in range(attempts):
+        try:
+            if request_fn is not None:
+                request_fn(method, url, token, timeout=timeout)
+                return True
+            headers = {
+                "User-Agent": DISCORD_USER_AGENT,
+                "Authorization": f"Bot {token}",
+            }
+            data = None
+            if method == "PUT":
+                headers["Content-Length"] = "0"
+                data = b""
+            req = urllib.request.Request(url, data=data, headers=headers, method=method)
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                if not (200 <= getattr(resp, "status", 200) < 300):
+                    raise DiscordHTTPError(getattr(resp, "status", 500), f"HTTP {getattr(resp, 'status', 500)}")
+                return True
+        except urllib.error.HTTPError as exc:
+            err_body = ""
+            try:
+                err_body = exc.read().decode("utf-8", errors="replace")
+            except Exception:
+                pass
+            ra = _parse_retry_after(getattr(exc, "headers", None), err_body) if exc.code == 429 else None
+            if exc.code == 429 and (attempt + 1) < attempts:
+                delay = min(REACTION_429_MAX_SLEEP_S, max(0.25, float(ra if ra is not None else 0.35)) + 0.03)
+                slp(delay)
+                continue
+            raise DiscordHTTPError(
+                exc.code,
+                f"HTTP {exc.code}: {redact_secrets(err_body[:240])}",
+                retry_after=ra,
+            ) from None
+        except DiscordHTTPError as exc:
+            if exc.code == 429 and (attempt + 1) < attempts:
+                delay = min(
+                    REACTION_429_MAX_SLEEP_S,
+                    max(0.25, float(exc.retry_after if exc.retry_after is not None else 0.35)) + 0.03,
+                )
+                slp(delay)
+                continue
+            raise
+    return False
+
+
 def _seen_reaction_url(cfg, msg_id):
     ch_id = str(cfg.get("channel_id") or "").strip()
     mid = str(msg_id or "").strip()
@@ -1353,29 +1452,17 @@ def _seen_reaction_url(cfg, msg_id):
     return f"{DISCORD_API}/channels/{ch_id}/messages/{mid}/reactions/{SEEN_EMOJI_ENC}/@me"
 
 
-def _put_seen_reaction_sync(cfg, msg_id, timeout=5.0, request_fn=None):
+def _put_seen_reaction_sync(cfg, msg_id, timeout=5.0, request_fn=None, sleep_fn=None):
     """Fail-safe PUT 👀 read receipt on a human message (never raises or blocks inbox delivery)."""
     token = (cfg.get("token") or "").strip()
     url = _seen_reaction_url(cfg, msg_id)
     if not url or (not token and request_fn is None):
         return False
     try:
-        if request_fn is not None:
-            request_fn("PUT", url, token, timeout=timeout)
-            return True
-        req = urllib.request.Request(
-            url,
-            data=b"",
-            headers={
-                "User-Agent": DISCORD_USER_AGENT,
-                "Authorization": f"Bot {token}",
-                "Content-Length": "0",
-            },
-            method="PUT",
+        return _reaction_http_with_retry(
+            "PUT", url, token, timeout=timeout, request_fn=request_fn, sleep_fn=sleep_fn
         )
-        with urllib.request.urlopen(req, timeout=timeout):
-            return True
-    except urllib.error.HTTPError as exc:
+    except (DiscordHTTPError, urllib.error.HTTPError) as exc:
         log_info(f"seen reaction PUT ignored (HTTP {exc.code}) for msg={msg_id}")
         return False
     except Exception as exc:
@@ -1383,27 +1470,17 @@ def _put_seen_reaction_sync(cfg, msg_id, timeout=5.0, request_fn=None):
         return False
 
 
-def _delete_seen_reaction_sync(cfg, msg_id, timeout=5.0, request_fn=None):
+def _delete_seen_reaction_sync(cfg, msg_id, timeout=5.0, request_fn=None, sleep_fn=None):
     """Fail-safe DELETE 👀 read receipt when Chief replies or silences typing."""
     token = (cfg.get("token") or "").strip()
     url = _seen_reaction_url(cfg, msg_id)
     if not url or (not token and request_fn is None):
         return False
     try:
-        if request_fn is not None:
-            request_fn("DELETE", url, token, timeout=timeout)
-            return True
-        req = urllib.request.Request(
-            url,
-            headers={
-                "User-Agent": DISCORD_USER_AGENT,
-                "Authorization": f"Bot {token}",
-            },
-            method="DELETE",
+        return _reaction_http_with_retry(
+            "DELETE", url, token, timeout=timeout, request_fn=request_fn, sleep_fn=sleep_fn
         )
-        with urllib.request.urlopen(req, timeout=timeout):
-            return True
-    except urllib.error.HTTPError as exc:
+    except (DiscordHTTPError, urllib.error.HTTPError) as exc:
         if exc.code != 404:
             log_info(f"seen reaction DELETE ignored (HTTP {exc.code}) for msg={msg_id}")
         return False
@@ -1420,34 +1497,64 @@ def _typing_stop_path(cfg):
     return cfg.get("typing_stop_file") or os.path.join(cfg["data_dir"], "typing-stop.ts")
 
 
-def save_pending_seen(cfg, msg_id):
+def _extract_pending_seen_items(obj, now_ts, max_age_s=PENDING_SEEN_MAX_AGE_S):
+    items = []
+    if not isinstance(obj, dict):
+        return items
+    fallback_ts = float(obj.get("ts") or now_ts)
+    if isinstance(obj.get("items"), list):
+        for it in obj["items"]:
+            if not isinstance(it, dict):
+                continue
+            mid = str(it.get("id") or "").strip()
+            its = float(it.get("ts") or fallback_ts)
+            if mid and (now_ts - its) <= max_age_s:
+                items.append({"id": mid, "ts": its})
+    elif isinstance(obj.get("message_ids"), list):
+        if (now_ts - fallback_ts) <= max_age_s:
+            for raw in obj["message_ids"]:
+                mid = str(raw).strip()
+                if mid:
+                    items.append({"id": mid, "ts": fallback_ts})
+    elif obj.get("message_id"):
+        if (now_ts - fallback_ts) <= max_age_s:
+            mid = str(obj["message_id"]).strip()
+            if mid:
+                items.append({"id": mid, "ts": fallback_ts})
+    return items[-PENDING_SEEN_MAX_ITEMS:]
+
+
+def save_pending_seen(cfg, msg_id, now=None):
     mid = str(msg_id or "").strip()
     if not mid:
         return
     pfile = _pending_seen_path(cfg)
-    prev_ids = []
-    if os.path.isfile(pfile):
+    now_ts = float(now if now is not None else time.time())
+    with _locked_registry(pfile):
+        prev_items = []
+        if os.path.isfile(pfile):
+            try:
+                obj = json.loads(open(pfile, "r", encoding="utf-8").read())
+                prev_items = _extract_pending_seen_items(obj, now_ts)
+            except Exception:
+                prev_items = []
+        prev_items = [it for it in prev_items if it["id"] != mid]
+        prev_items.append({"id": mid, "ts": round(now_ts, 3)})
+        prev_items = prev_items[-PENDING_SEEN_MAX_ITEMS:]
+        prev_ids = [it["id"] for it in prev_items]
         try:
-            obj = json.loads(open(pfile, "r", encoding="utf-8").read())
-            if isinstance(obj, dict):
-                if isinstance(obj.get("message_ids"), list):
-                    prev_ids = [str(x).strip() for x in obj["message_ids"] if str(x).strip()]
-                elif obj.get("message_id"):
-                    prev_ids = [str(obj["message_id"]).strip()]
-        except Exception:
-            prev_ids = []
-    if mid in prev_ids:
-        prev_ids.remove(mid)
-    prev_ids.append(mid)
-    prev_ids = prev_ids[-5:]
-    try:
-        atomic_write_private(
-            pfile,
-            (json.dumps({"message_id": mid, "message_ids": prev_ids, "ts": round(time.time(), 3)}) + "\n").encode("utf-8"),
-            mode=0o600,
-        )
-    except OSError:
-        pass
+            atomic_write_private(
+                pfile,
+                (json.dumps({
+                    "message_id": mid,
+                    "message_ids": prev_ids,
+                    "items": prev_items,
+                    "ts": round(now_ts, 3),
+                }) + "\n").encode("utf-8"),
+                mode=0o600,
+            )
+        except OSError:
+            pass
 
 
 def trigger_seen_receipt(cfg, msg_id, background=True, request_fn=None):
@@ -1469,27 +1576,28 @@ def trigger_seen_receipt(cfg, msg_id, background=True, request_fn=None):
     return _put_seen_reaction_sync(cfg, mid, timeout=5.0, request_fn=request_fn)
 
 
-def clear_pending_seen(cfg, request_fn=None):
+def clear_pending_seen(cfg, request_fn=None, sleep_fn=None, now=None):
     """Clear all pending 👀 bot reactions and remove pending-seen.json cleanly (non-fatal)."""
     pfile = _pending_seen_path(cfg)
+    now_ts = float(now if now is not None else time.time())
     mids = []
-    if os.path.isfile(pfile):
-        try:
-            obj = json.loads(open(pfile, "r", encoding="utf-8").read())
-            if isinstance(obj, dict):
-                if isinstance(obj.get("message_ids"), list):
-                    mids = [str(x).strip() for x in obj["message_ids"] if str(x).strip()]
-                elif obj.get("message_id"):
-                    mids = [str(obj["message_id"]).strip()]
-        except Exception:
-            mids = []
-        try:
-            os.unlink(pfile)
-        except OSError:
-            pass
+    with _locked_registry(pfile):
+        if os.path.isfile(pfile):
+            try:
+                obj = json.loads(open(pfile, "r", encoding="utf-8").read())
+                mids = [it["id"] for it in _extract_pending_seen_items(obj, now_ts)]
+            except Exception:
+                mids = []
+            try:
+                os.unlink(pfile)
+            except OSError:
+                pass
+    slp = sleep_fn if sleep_fn is not None else (time.sleep if request_fn is None else (lambda _s: None))
     cleared = 0
-    for mid in mids:
-        if _delete_seen_reaction_sync(cfg, mid, timeout=5.0, request_fn=request_fn):
+    for idx, mid in enumerate(mids):
+        if idx > 0:
+            slp(REACTION_PACING_S)
+        if _delete_seen_reaction_sync(cfg, mid, timeout=5.0, request_fn=request_fn, sleep_fn=slp):
             cleared += 1
     return cleared
 
@@ -1515,10 +1623,10 @@ def read_typing_stop_signal(cfg):
         return 0.0
 
 
-def signal_reply_cleanup(cfg, request_fn=None, now_mono=None):
+def signal_reply_cleanup(cfg, request_fn=None, now_mono=None, sleep_fn=None):
     """Stop active typing keepalive and clear any pending 👀 read receipt."""
     write_typing_stop_signal(cfg, now_mono=now_mono)
-    return clear_pending_seen(cfg, request_fn=request_fn)
+    return clear_pending_seen(cfg, request_fn=request_fn, sleep_fn=sleep_fn)
 
 
 class TypingKeepalive:
@@ -1777,23 +1885,24 @@ def register_dynamic_modals(specs, registry_path, ttl_s=DYNAMIC_MODAL_TTL_S, now
     validated = [validate_dynamic_modal_spec(s) for s in (specs or [])]
     if not validated:
         return []
-    reg = _load_json_registry(registry_path)
-    pruned = {
-        k: v for k, v in reg.items()
-        if isinstance(v, dict) and float(v.get("expires_ts") or 0) > now_ts
-    }
-    for sp in validated:
-        pruned[sp["custom_id"]] = {
-            "spec": sp,
-            "created_ts": now_ts,
-            "expires_ts": now_ts + float(ttl_s),
+    with _locked_registry(registry_path):
+        reg = _load_json_registry(registry_path)
+        pruned = {
+            k: v for k, v in reg.items()
+            if isinstance(v, dict) and float(v.get("expires_ts") or 0) > now_ts
         }
-    atomic_write_private(registry_path, (json.dumps(pruned, ensure_ascii=False, indent=2) + "\n").encode("utf-8"), mode=0o600)
+        for sp in validated:
+            pruned[sp["custom_id"]] = {
+                "spec": sp,
+                "created_ts": now_ts,
+                "expires_ts": now_ts + float(ttl_s),
+            }
+        atomic_write_private(registry_path, (json.dumps(pruned, ensure_ascii=False, indent=2) + "\n").encode("utf-8"), mode=0o600)
     return validated
 
 
 def lookup_dynamic_modal(custom_id, registry_path, now=None):
-    """Look up a non-expired dynamic modal definition; returns spec dict or None."""
+    """Look up a non-expired dynamic modal definition; returns validated spec dict or None."""
     cid = str(custom_id or "").strip()
     if not cid:
         return None
@@ -1805,7 +1914,12 @@ def lookup_dynamic_modal(custom_id, registry_path, now=None):
     if float(entry.get("expires_ts") or 0) <= now_ts:
         return None
     spec = entry.get("spec")
-    return spec if isinstance(spec, dict) else None
+    if not isinstance(spec, dict):
+        return None
+    try:
+        return validate_dynamic_modal_spec(spec)
+    except ValueError:
+        return None
 
 
 def build_dynamic_modal_callback(spec):
@@ -2000,13 +2114,18 @@ def normalize_embed_fields(fields):
 
 
 def build_progress_embed(title, state, detail="", steps=None, step_done=0, elapsed_s=None, fields=None, spinner_frame=None):
-    """Build a polished cold Catppuccin Mocha live progress card embed (ZERO orange)."""
+    """Build a polished cold Catppuccin Mocha live progress card embed (ZERO orange, secret-redacted, <=5800 total chars)."""
     st = str(state or "").strip().lower()
     if st not in PROGRESS_STATES:
         raise ValueError(f"invalid progress state '{state}' (allowed: {', '.join(PROGRESS_STATES.keys())})")
     meta = PROGRESS_STATES[st]
-    clean_title = _strip_button_emojis(title) or str(title or "").strip() or "Task"
-    step_list = [_strip_button_emojis(s) for s in (steps or []) if _strip_button_emojis(s)]
+    safe_title = redact_secrets(str(title or ""))
+    clean_title = _strip_button_emojis(safe_title) or safe_title.strip() or "Task"
+    step_list = [
+        _strip_button_emojis(redact_secrets(str(s)))
+        for s in (steps or [])
+        if _strip_button_emojis(redact_secrets(str(s)))
+    ]
     total = len(step_list)
     done_n = max(0, int(step_done or 0))
     if st == "done" and total:
@@ -2041,7 +2160,8 @@ def build_progress_embed(title, state, detail="", steps=None, step_done=0, elaps
                 step_lines.append(f"○  {st_txt}")
         sections.append("\n\n".join(step_lines))
 
-    detail_lines = [f"> {ln.strip()}" for ln in str(detail or "").splitlines() if ln.strip()]
+    safe_detail = redact_secrets(str(detail or ""))
+    detail_lines = [f"> {ln.strip()}" for ln in safe_detail.splitlines() if ln.strip()]
     if detail_lines:
         sections.append("\n".join(detail_lines))
 
@@ -2053,14 +2173,40 @@ def build_progress_embed(title, state, detail="", steps=None, step_done=0, elaps
     else:
         footer_text = f"{now_hms} 更新"
 
+    author_s = author_name[:256]
+    title_s = clean_title[:256]
+    desc_s = ("\n\n".join(sections) or f"{meta['icon']} {meta['label']}")[:4000]
+    norm_fields = normalize_embed_fields(fields)
+
+    # Enforce Discord's 6000-char aggregate embed limit safely (<= 5800 chars)
+    overhead = len(author_s) + len(title_s) + len(footer_text)
+    max_total = 5800
+    if overhead + len(desc_s) + sum(len(f["name"]) + len(f["value"]) for f in norm_fields) > max_total:
+        budget_for_fields = max(0, max_total - overhead - min(len(desc_s), 2000))
+        if overhead + len(desc_s) + sum(len(f["name"]) + len(f["value"]) for f in norm_fields) > max_total:
+            if len(desc_s) > 2000:
+                desc_s = desc_s[:1999].rstrip() + "…"
+            trimmed_fields = []
+            used_f = 0
+            for f in norm_fields:
+                name_len = len(f["name"])
+                rem = budget_for_fields - used_f - name_len
+                if rem < 16:
+                    break
+                val = f["value"]
+                if len(val) > rem:
+                    val = val[: max(1, rem - 1)].rstrip() + "…"
+                trimmed_fields.append({"name": f["name"], "value": val, "inline": f["inline"]})
+                used_f += name_len + len(val)
+            norm_fields = trimmed_fields
+
     embed = {
-        "author": {"name": author_name[:256]},
-        "title": clean_title[:256],
-        "description": ("\n\n".join(sections) or f"{meta['icon']} {meta['label']}")[:4000],
+        "author": {"name": author_s},
+        "title": title_s,
+        "description": desc_s,
         "color": meta["color"],
         "footer": {"text": footer_text},
     }
-    norm_fields = normalize_embed_fields(fields)
     if norm_fields:
         embed["fields"] = norm_fields
     return embed
@@ -2324,8 +2470,8 @@ def _format_transcript_tool_call(tc):
     return f"● {name}", None
 
 
-def extract_transcript_live_snapshot(path, tail_bytes=65536):
-    """Safely read tail of a transcript JSONL file and extract redacted activity + checklist."""
+def extract_transcript_live_snapshot(path, tail_bytes=262144):
+    """Safely read tail of a transcript JSONL file (aligning mid-file seek to line boundary) and extract snapshot."""
     fpath = str(path or "").strip()
     if not fpath or not os.path.isfile(fpath):
         return {"activity": "", "checklist": [], "raw_hash": ""}
@@ -2334,8 +2480,15 @@ def extract_transcript_live_snapshot(path, tail_bytes=65536):
             f.seek(0, os.SEEK_END)
             size = f.tell()
             start = max(0, size - int(tail_bytes))
-            f.seek(start)
+            prev_is_nl = True
+            if start > 0:
+                f.seek(start - 1)
+                prev_is_nl = f.read(1) == b"\n"
+            else:
+                f.seek(0)
             raw = f.read()
+        if start > 0 and not prev_is_nl:
+            raw = raw.split(b"\n", 1)[1] if b"\n" in raw else b""
     except OSError:
         return {"activity": "", "checklist": [], "raw_hash": ""}
 
@@ -2516,19 +2669,21 @@ class ProgressWatcher:
 
     def _clear_expired_watch(self, key, expected_mid, now_ts):
         try:
-            fresh_cards = load_progress_cards(self.cfg["progress_cards_file"], now=now_ts)
-            fresh = fresh_cards.get(key)
-            if not isinstance(fresh, dict):
-                return
-            if str(fresh.get("message_id") or "") != str(expected_mid):
-                return
-            if str(fresh.get("state") or "").strip().lower() not in ("working", "verifying"):
-                return
-            fresh["watch_pane"] = ""
-            fresh["watch_file"] = ""
-            fresh["sticky"] = False
-            fresh_cards[key] = fresh
-            save_progress_cards(fresh_cards, self.cfg["progress_cards_file"], now=now_ts)
+            cards_file = self.cfg["progress_cards_file"]
+            with _locked_registry(cards_file):
+                fresh_cards = load_progress_cards(cards_file, now=now_ts)
+                fresh = fresh_cards.get(key)
+                if not isinstance(fresh, dict):
+                    return
+                if str(fresh.get("message_id") or "") != str(expected_mid):
+                    return
+                if str(fresh.get("state") or "").strip().lower() not in ("working", "verifying"):
+                    return
+                fresh["watch_pane"] = ""
+                fresh["watch_file"] = ""
+                fresh["sticky"] = False
+                fresh_cards[key] = fresh
+                save_progress_cards(fresh_cards, cards_file, now=now_ts)
         except Exception:
             pass
 
@@ -2686,6 +2841,9 @@ class ProgressWatcher:
             payload = {"embeds": [embed]}
 
             if should_glide:
+                fresh_components = fresh.get("components")
+                if isinstance(fresh_components, list) and fresh_components:
+                    payload["components"] = fresh_components
                 post_url = f"{DISCORD_API}/channels/{self.cfg['channel_id']}/messages"
                 try:
                     if self.send_fn is not None:
@@ -2710,15 +2868,25 @@ class ProgressWatcher:
 
                 self._record_own_repost_id(new_mid)
 
-                # Re-check disk state after POST before replacing message_id or deleting old message
+                # Re-check disk state under lock after POST before replacing message_id or deleting old message
                 post_ts = float(self.time_fn())
-                after_cards = load_progress_cards(cards_file, now=post_ts)
-                after_entry = after_cards.get(key)
-                if (
-                    not isinstance(after_entry, dict)
-                    or str(after_entry.get("state") or "").strip().lower() not in ("working", "verifying")
-                    or str(after_entry.get("message_id") or "").strip() != mid
-                ):
+                aborted_orphan = False
+                with _locked_registry(cards_file):
+                    after_cards = load_progress_cards(cards_file, now=post_ts)
+                    after_entry = after_cards.get(key)
+                    if (
+                        not isinstance(after_entry, dict)
+                        or str(after_entry.get("state") or "").strip().lower() not in ("working", "verifying")
+                        or str(after_entry.get("message_id") or "").strip() != mid
+                    ):
+                        aborted_orphan = True
+                    else:
+                        after_entry["message_id"] = new_mid
+                        after_entry["updated_ts"] = post_ts
+                        after_cards[key] = after_entry
+                        save_progress_cards(after_cards, cards_file, now=post_ts)
+
+                if aborted_orphan:
                     # Card finished/changed concurrently during POST: delete orphan repost and abort cleanly
                     orphan_url = f"{DISCORD_API}/channels/{self.cfg['channel_id']}/messages/{new_mid}"
                     try:
@@ -2731,11 +2899,6 @@ class ProgressWatcher:
                     with self._lock:
                         self._cards_state.pop(key, None)
                     continue
-
-                after_entry["message_id"] = new_mid
-                after_entry["updated_ts"] = post_ts
-                after_cards[key] = after_entry
-                save_progress_cards(after_cards, cards_file, now=post_ts)
 
                 del_url = f"{DISCORD_API}/channels/{self.cfg['channel_id']}/messages/{mid}"
                 try:
@@ -3543,7 +3706,10 @@ def build_usage_embed(usage_fn=None):
             for b in buckets:
                 if not isinstance(b, dict):
                     continue
-                frac = float(b.get("remaining_fraction"))
+                raw_frac = b.get("remaining_fraction")
+                if raw_frac is None:
+                    continue
+                frac = float(raw_frac)
                 if frac < min_frac:
                     min_frac = frac
                 pct = int(round(max(0.0, min(1.0, frac)) * 100))
@@ -4299,7 +4465,7 @@ def process_gateway_interaction(
         raw_fields = extract_modal_fields(ix_data)
         safe_fields = {k: redact_secrets(v) for k, v in raw_fields.items()}
         embed_fields = [
-            {"name": k, "value": (v[:900] if v else "(empty)"), "inline": len(v) <= 40}
+            {"name": str(k)[:256], "value": (v[:900] if v else "(empty)"), "inline": len(v) <= 40}
             for k, v in safe_fields.items()
         ]
         summary_parts = [f"{k}={v[:80]}" for k, v in safe_fields.items() if v]
@@ -4786,7 +4952,7 @@ def cmd_send(args, cfg):
         return 1
 
     text = sys.stdin.read() if use_stdin else " ".join(pos)
-    text = text.strip()
+    text = redact_secrets(text).strip()
 
     for fp in files:
         if not os.path.isfile(fp):
@@ -4831,7 +4997,11 @@ def cmd_send(args, cfg):
             reply_to=(reply_to if (idx == 0 and reply_to and use_bot) else None),
             components=(components if (is_last and components and use_bot) else None),
         ) or None
-        _, resp = discord_send_request(url, token, chunk, file_paths=chunk_files, extra_payload=extra)
+        try:
+            _, resp = discord_send_request(url, token, chunk, file_paths=chunk_files, extra_payload=extra)
+        except Exception as exc:
+            print(f"Error: send failed ({redact_secrets(exc)})", file=sys.stderr)
+            return 1
         if isinstance(resp, dict) and resp.get("id"):
             rec, _ = normalize_discord_message(
                 resp, cfg["media_dir"], source="send", download_media=False, history_file=cfg["history_file"]
@@ -5348,15 +5518,15 @@ def cmd_edit(args, cfg, *, patch_fn=None):
             return 1
 
     payload = {}
-    text = (sys.stdin.read() if use_stdin else " ".join(pos)).strip()
+    text = redact_secrets(sys.stdin.read() if use_stdin else " ".join(pos)).strip()
     if text:
         payload["content"] = text[:2000]
     if embed_title is not None or embed_desc is not None or parsed_fields or clear_fields:
         emb = {"color": color_int}
         if embed_title is not None:
-            emb["title"] = str(embed_title)[:256]
+            emb["title"] = redact_secrets(str(embed_title))[:256]
         if embed_desc is not None:
-            emb["description"] = str(embed_desc)[:4000]
+            emb["description"] = redact_secrets(str(embed_desc))[:4000]
         if parsed_fields:
             emb["fields"] = parsed_fields
         elif clear_fields:
@@ -5380,10 +5550,14 @@ def cmd_edit(args, cfg, *, patch_fn=None):
         register_dynamic_modals(modal_specs, cfg["dynamic_modals_file"])
 
     url = f"{DISCORD_API}/channels/{cfg['channel_id']}/messages/{message_id}"
-    if patch_fn is not None:
-        patch_fn(url, cfg.get("token"), payload)
-    else:
-        discord_patch_request(url, cfg["token"], payload)
+    try:
+        if patch_fn is not None:
+            patch_fn(url, cfg.get("token"), payload)
+        else:
+            discord_patch_request(url, cfg["token"], payload)
+    except Exception as exc:
+        print(f"Error: edit failed ({redact_secrets(exc)})", file=sys.stderr)
+        return 1
     print(json.dumps({"ok": True, "edited": True, "message_id": message_id}, ensure_ascii=False))
     return 0
 
@@ -5396,7 +5570,7 @@ def cmd_progress(args, cfg, *, send_fn=None, patch_fn=None):
     action = args[0]
     key = ""
     title = None
-    detail = ""
+    detail = None
     steps_raw = None
     state = "working" if action == "start" else ""
     step_done = None
@@ -5552,7 +5726,7 @@ def cmd_progress(args, cfg, *, send_fn=None, patch_fn=None):
         step_done_int = int(step_done)
 
     ensure_data_dirs(cfg)
-    cards = load_progress_cards(cfg["progress_cards_file"])
+    cards_file = cfg["progress_cards_file"]
     now_ts = time.time()
 
     if action == "start":
@@ -5562,7 +5736,9 @@ def cmd_progress(args, cfg, *, send_fn=None, patch_fn=None):
         if send_fn is None and not (cfg.get("token") and cfg.get("channel_id")):
             print("Error: DISCORD_BOT_TOKEN + DISCORD_CHANNEL_ID required for progress start", file=sys.stderr)
             return 1
-        steps = [s.strip() for s in (steps_raw or "").split("|") if s.strip()]
+        eff_title = redact_secrets(title).strip()
+        eff_detail = redact_secrets(detail or "")
+        steps = [redact_secrets(s.strip()) for s in (steps_raw or "").split("|") if s.strip()]
         eff_fields = parsed_fields if parsed_fields else []
         eff_watch_pane = (watch_pane or "").strip()
         eff_watch_file = (
@@ -5571,37 +5747,44 @@ def cmd_progress(args, cfg, *, send_fn=None, patch_fn=None):
             else ""
         )
         embed = build_progress_embed(
-            title, "working", detail=detail, steps=steps, step_done=step_done_int or 0, elapsed_s=0,
+            eff_title, "working", detail=eff_detail, steps=steps, step_done=step_done_int or 0, elapsed_s=0,
             fields=eff_fields,
         )
         extra = build_send_extra_payload(embeds=[embed], components=components)
         if modal_specs:
             register_dynamic_modals(modal_specs, cfg["dynamic_modals_file"])
         url = f"{DISCORD_API}/channels/{cfg['channel_id']}/messages"
-        if send_fn is not None:
-            _, resp = send_fn(url, cfg.get("token"), "", extra_payload=extra)
-        else:
-            _, resp = discord_send_request(url, cfg["token"], "", extra_payload=extra)
+        try:
+            if send_fn is not None:
+                _, resp = send_fn(url, cfg.get("token"), "", extra_payload=extra)
+            else:
+                _, resp = discord_send_request(url, cfg["token"], "", extra_payload=extra)
+        except Exception as exc:
+            print(f"Error: progress start failed ({redact_secrets(exc)})", file=sys.stderr)
+            return 1
         mid = str((resp or {}).get("id") or "")
         if not mid:
             print("Error: Discord did not return message_id for progress card", file=sys.stderr)
             return 1
         eff_sticky = not no_sticky
-        cards[key] = {
-            "message_id": mid,
-            "title": _strip_button_emojis(title) or title.strip(),
-            "detail": redact_secrets(detail),
-            "steps": steps,
-            "step_done": step_done_int or 0,
-            "state": "working",
-            "fields": eff_fields,
-            "watch_pane": eff_watch_pane,
-            "watch_file": eff_watch_file,
-            "sticky": eff_sticky,
-            "created_ts": now_ts,
-            "updated_ts": now_ts,
-        }
-        save_progress_cards(cards, cfg["progress_cards_file"], now=now_ts)
+        with _locked_registry(cards_file):
+            cards = load_progress_cards(cards_file, now=now_ts)
+            cards[key] = {
+                "message_id": mid,
+                "title": _strip_button_emojis(eff_title) or eff_title,
+                "detail": eff_detail,
+                "steps": steps,
+                "step_done": step_done_int or 0,
+                "state": "working",
+                "fields": eff_fields,
+                "components": components if components else [],
+                "watch_pane": eff_watch_pane,
+                "watch_file": eff_watch_file,
+                "sticky": eff_sticky,
+                "created_ts": now_ts,
+                "updated_ts": now_ts,
+            }
+            save_progress_cards(cards, cards_file, now=now_ts)
         if send_fn is None:
             signal_reply_cleanup(cfg)
         out_start = {"ok": True, "key": key, "message_id": mid, "state": "working", "sticky": eff_sticky}
@@ -5616,7 +5799,9 @@ def cmd_progress(args, cfg, *, send_fn=None, patch_fn=None):
     if state not in PROGRESS_STATES:
         print(f"Error: invalid --state '{state}' (allowed: {', '.join(PROGRESS_STATES.keys())})", file=sys.stderr)
         return 1
-    entry = cards.get(key)
+    with _locked_registry(cards_file):
+        cards = load_progress_cards(cards_file, now=now_ts)
+        entry = cards.get(key)
     if not isinstance(entry, dict) or not str(entry.get("message_id") or "").isdigit():
         print(f"Error: unknown progress card key '{key}'", file=sys.stderr)
         return 1
@@ -5625,11 +5810,12 @@ def cmd_progress(args, cfg, *, send_fn=None, patch_fn=None):
         return 1
 
     mid = str(entry["message_id"])
-    eff_title = title.strip() if (title and title.strip()) else str(entry.get("title") or key)
+    eff_title = redact_secrets(title).strip() if (title and title.strip()) else redact_secrets(str(entry.get("title") or key))
+    eff_detail = redact_secrets(detail) if detail is not None else redact_secrets(str(entry.get("detail") or ""))
     eff_steps = (
-        [s.strip() for s in steps_raw.split("|") if s.strip()]
+        [redact_secrets(s.strip()) for s in steps_raw.split("|") if s.strip()]
         if steps_raw is not None
-        else list(entry.get("steps") or [])
+        else [redact_secrets(str(s)) for s in (entry.get("steps") or [])]
     )
     eff_done = step_done_int if step_done_int is not None else int(entry.get("step_done") or 0)
     if state == "done" and eff_steps:
@@ -5642,8 +5828,15 @@ def cmd_progress(args, cfg, *, send_fn=None, patch_fn=None):
         eff_fields = []
     else:
         eff_fields = normalize_embed_fields(entry.get("fields") or [])
+    if clear_components:
+        eff_components = []
+    elif components is not None:
+        eff_components = components
+    else:
+        eff_components = list(entry.get("components") or [])
+
     embed = build_progress_embed(
-        eff_title, state, detail=detail, steps=eff_steps, step_done=eff_done, elapsed_s=elapsed_s,
+        eff_title, state, detail=eff_detail, steps=eff_steps, step_done=eff_done, elapsed_s=elapsed_s,
         fields=eff_fields,
     )
     payload = {"embeds": [embed]}
@@ -5654,11 +5847,36 @@ def cmd_progress(args, cfg, *, send_fn=None, patch_fn=None):
 
     if modal_specs:
         register_dynamic_modals(modal_specs, cfg["dynamic_modals_file"])
-    url = f"{DISCORD_API}/channels/{cfg['channel_id']}/messages/{mid}"
-    if patch_fn is not None:
-        patch_fn(url, cfg.get("token"), payload)
-    else:
-        discord_patch_request(url, cfg["token"], payload)
+
+    def _do_patch(target_mid):
+        u = f"{DISCORD_API}/channels/{cfg['channel_id']}/messages/{target_mid}"
+        if patch_fn is not None:
+            patch_fn(u, cfg.get("token"), payload)
+        else:
+            discord_patch_request(u, cfg["token"], payload)
+
+    patched_mid = mid
+    try:
+        _do_patch(patched_mid)
+    except Exception as exc:
+        is_404 = (isinstance(exc, DiscordHTTPError) and exc.code == 404) or "HTTP 404" in str(exc)
+        if is_404:
+            with _locked_registry(cards_file):
+                latest_cards = load_progress_cards(cards_file, now=now_ts)
+                latest_mid = str((latest_cards.get(key) or {}).get("message_id") or "").strip()
+            if latest_mid.isdigit() and latest_mid != patched_mid:
+                patched_mid = latest_mid
+                try:
+                    _do_patch(patched_mid)
+                except Exception as exc2:
+                    print(f"Error: progress update failed ({redact_secrets(exc2)})", file=sys.stderr)
+                    return 1
+            else:
+                print(f"Error: progress update failed ({redact_secrets(exc)})", file=sys.stderr)
+                return 1
+        else:
+            print(f"Error: progress update failed ({redact_secrets(exc)})", file=sys.stderr)
+            return 1
 
     if state in ("done", "failed"):
         eff_watch_pane = ""
@@ -5677,21 +5895,36 @@ def cmd_progress(args, cfg, *, send_fn=None, patch_fn=None):
         else:
             eff_watch_file = str(entry.get("watch_file") or "").strip()
 
-    entry.update({
-        "title": _strip_button_emojis(eff_title) or eff_title,
-        "detail": redact_secrets(detail),
-        "steps": eff_steps,
-        "step_done": eff_done,
-        "state": state,
-        "fields": eff_fields,
-        "watch_pane": eff_watch_pane,
-        "watch_file": eff_watch_file,
-        "sticky": eff_sticky,
-        "updated_ts": now_ts,
-    })
-    cards[key] = entry
-    save_progress_cards(cards, cfg["progress_cards_file"], now=now_ts)
-    out_upd = {"ok": True, "key": key, "message_id": mid, "state": state, "sticky": eff_sticky}
+    with _locked_registry(cards_file):
+        latest_cards = load_progress_cards(cards_file, now=now_ts)
+        latest_entry = latest_cards.get(key) if isinstance(latest_cards.get(key), dict) else dict(entry)
+        disk_mid = str(latest_entry.get("message_id") or "").strip()
+        final_mid = disk_mid if disk_mid.isdigit() else patched_mid
+        latest_entry.update({
+            "message_id": final_mid,
+            "title": _strip_button_emojis(eff_title) or eff_title,
+            "detail": eff_detail,
+            "steps": eff_steps,
+            "step_done": eff_done,
+            "state": state,
+            "fields": eff_fields,
+            "components": eff_components,
+            "watch_pane": eff_watch_pane,
+            "watch_file": eff_watch_file,
+            "sticky": eff_sticky,
+            "updated_ts": now_ts,
+        })
+        latest_cards[key] = latest_entry
+        save_progress_cards(latest_cards, cards_file, now=now_ts)
+
+    # If sticky glide replaced message_id while PATCH was in-flight, sync final state onto the new message too
+    if final_mid != patched_mid:
+        try:
+            _do_patch(final_mid)
+        except Exception as sync_exc:
+            log_info(f"progress update post-glide sync PATCH msg={final_mid} ignored: {redact_secrets(sync_exc)}")
+
+    out_upd = {"ok": True, "key": key, "message_id": final_mid, "state": state, "sticky": eff_sticky}
     if eff_watch_pane:
         out_upd["watch_pane"] = eff_watch_pane
     if eff_watch_file:
@@ -5729,7 +5962,7 @@ def cmd_typing_stop(args, cfg):
     return 0
 
 
-def cmd_react(args, cfg, *, request_fn=None):
+def cmd_react(args, cfg, *, request_fn=None, sleep_fn=None):
     """React to a #chief message with one or more emojis/moods, stop typing keepalive, and clear pending 👀 receipt."""
     if len(args) < 2:
         print("Error: react requires <message_id> <e1> [e2 ...]", file=sys.stderr)
@@ -5760,42 +5993,27 @@ def cmd_react(args, cfg, *, request_fn=None):
         return 1
 
     ensure_data_dirs(cfg)
+    slp = sleep_fn if sleep_fn is not None else (time.sleep if request_fn is None else (lambda _s: None))
     for idx, emoji in enumerate(resolved_list):
-        if idx > 0 and request_fn is None:
-            time.sleep(0.28)
+        if idx > 0:
+            slp(REACTION_PACING_S)
         encoded_emoji = encode_reaction_for_url(emoji)
         url = f"{DISCORD_API}/channels/{ch_id}/messages/{message_id}/reactions/{encoded_emoji}/@me"
         try:
-            if request_fn is not None:
-                request_fn("PUT", url, token, timeout=5.0)
-            else:
-                req = urllib.request.Request(
-                    url,
-                    data=b"",
-                    headers={
-                        "User-Agent": DISCORD_USER_AGENT,
-                        "Authorization": f"Bot {token}",
-                        "Content-Length": "0",
-                    },
-                    method="PUT",
-                )
-                with urllib.request.urlopen(req, timeout=5.0) as resp:
-                    if not (200 <= getattr(resp, "status", 200) < 300):
-                        raise RuntimeError(f"HTTP {resp.status}")
-        except urllib.error.HTTPError as exc:
-            body = ""
-            try:
-                body = exc.read().decode("utf-8", errors="replace")
-            except Exception:
-                pass
-            print(f"Error: react failed (HTTP {exc.code}): {redact_secrets(body[:240])}", file=sys.stderr)
+            _reaction_http_with_retry(
+                "PUT", url, token, timeout=5.0, request_fn=request_fn, sleep_fn=slp
+            )
+        except (DiscordHTTPError, urllib.error.HTTPError) as exc:
+            print(f"Error: react failed (HTTP {exc.code}): {redact_secrets(str(exc))}", file=sys.stderr)
             return 1
         except Exception as exc:
             print(f"Error: react failed ({redact_secrets(exc)})", file=sys.stderr)
             return 1
 
     save_reaction_state(cfg, last_by_mood)
-    signal_reply_cleanup(cfg, request_fn=request_fn)
+    if os.path.isfile(_pending_seen_path(cfg)):
+        slp(REACTION_PACING_S)
+    signal_reply_cleanup(cfg, request_fn=request_fn, sleep_fn=slp)
     print(json.dumps({
         "ok": True,
         "reacted": True,
@@ -8000,6 +8218,217 @@ def cmd_selftest():
         assert {v["icon"] for v in PROGRESS_STATES.values()} == {"◉", "◎", "✓", "✕"}
         assert _has_button_emoji("🔥 按鈕") and _has_button_emoji("✓ 完成") and not _has_button_emoji("確認送出")
 
+        # 28. Adversarial audit bugfix regressions (429 retry + pacing, sticky components, progress race/404, UTF-8 seek, wrap-up punctuation, redaction/caps)
+        # 28a Positive: cmd_react + clear_pending_seen retry transient HTTP 429 cleanly (bounded <= 3.0s) and pace multi-emoji + seen cleanup
+        now_t = time.time()
+        save_pending_seen(cfg, "88001", now=now_t - 100.0)
+        save_pending_seen(cfg, "88002", now=now_t - 50.0)
+        # Stale entry (> 3600s) is pruned on save_pending_seen while keeping fresh entries
+        stale_p = _pending_seen_path(cfg)
+        atomic_write_private(
+            stale_p,
+            json.dumps({
+                "message_id": "88002",
+                "message_ids": ["87000", "88001", "88002"],
+                "items": [
+                    {"id": "87000", "ts": now_t - 4000.0},
+                    {"id": "88001", "ts": now_t - 100.0},
+                    {"id": "88002", "ts": now_t - 50.0},
+                ],
+                "ts": now_t - 50.0,
+            }).encode("utf-8"),
+            mode=0o600,
+        )
+        save_pending_seen(cfg, "88003", now=now_t)
+        assert [it["id"] for it in _extract_pending_seen_items(json.loads(open(stale_p).read()), now_t)] == ["88001", "88002", "88003"]
+
+        r429_calls = []
+        r429_sleeps = []
+        r429_state = {"put_429_left": 1, "del_429_left": 1}
+
+        def mock_429_react(method, url, token, timeout=5.0):
+            r429_calls.append((method, url))
+            if method == "PUT" and "/%F0%9F%94%A5/" in url and r429_state["put_429_left"] > 0:
+                r429_state["put_429_left"] -= 1
+                raise urllib.error.HTTPError(
+                    url, 429, "Too Many Requests", {"Retry-After": "0.3"},
+                    _io.BytesIO(b'{"retry_after": 0.3}'),
+                )
+            if method == "DELETE" and "/88001/" in url and r429_state["del_429_left"] > 0:
+                r429_state["del_429_left"] -= 1
+                raise urllib.error.HTTPError(
+                    url, 429, "Too Many Requests", {"Retry-After": "999.0"},
+                    _io.BytesIO(b'{"retry_after": 999.0}'),
+                )
+            return True
+
+        r429_buf = _io.StringIO()
+        with _ctx.redirect_stdout(r429_buf):
+            rc_429_ok = cmd_react(
+                ["88003", "👌", "🔥"],
+                cfg,
+                request_fn=mock_429_react,
+                sleep_fn=lambda s: r429_sleeps.append(round(s, 3)),
+            )
+        assert rc_429_ok == 0
+        # Calls: PUT 👌, PUT 🔥 (429 -> retry -> OK), DELETE 88001 (429 -> retry -> OK), DELETE 88002, DELETE 88003
+        assert len(r429_calls) == 7, r429_calls
+        assert any(abs(s - 0.33) < 0.02 for s in r429_sleeps), f"expected 0.3+0.03s retry sleep in {r429_sleeps}"
+        assert REACTION_429_MAX_SLEEP_S in r429_sleeps and all(s <= REACTION_429_MAX_SLEEP_S for s in r429_sleeps), r429_sleeps
+        assert r429_sleeps.count(REACTION_PACING_S) >= 4, f"expected pacing between PUTs, before cleanup, and between DELETEs: {r429_sleeps}"
+        assert not os.path.exists(stale_p)
+
+        # 28a Negative: persistent 429 (> max 2 retries) exits 1 cleanly instead of infinite loop
+        always_429_calls = []
+        always_429_sleeps = []
+        def mock_always_429(method, url, token, timeout=5.0):
+            always_429_calls.append(method)
+            raise urllib.error.HTTPError(
+                url, 429, "Too Many Requests", {"Retry-After": "0.3"},
+                _io.BytesIO(b'{"retry_after": 0.3}'),
+            )
+        with _ctx.redirect_stderr(err_buf):
+            assert cmd_react(
+                ["88003", "👍"], cfg, request_fn=mock_always_429,
+                sleep_fn=lambda s: always_429_sleeps.append(s),
+            ) == 1
+        assert len(always_429_calls) == 1 + REACTION_429_MAX_RETRIES and len(always_429_sleeps) == REACTION_429_MAX_RETRIES
+
+        # 28b Positive + Negative: Sticky glide preserves interactive components & clears after --clear-components
+        rc_sc, _ = _run_prog_json(
+            [
+                "start", "--key", "sticky-comp", "--title", "按鈕保留浮游測試",
+                "--detail", "初始細節", "--button", "確認|primary|act:keep_btn",
+            ],
+            s_fn=lambda u, t, c, extra_payload=None: (200, {"id": "970001"}),
+        )
+        assert rc_sc == 0
+        sc_clk = [float(load_progress_cards(cfg["progress_cards_file"])["sticky-comp"]["updated_ts"])]
+        sc_posts = []
+        sc_w = ProgressWatcher(
+            cfg,
+            send_fn=lambda u, t, p: sc_posts.append(p) or (200, {"id": "970002"}),
+            delete_fn=lambda u, t: (204, {}),
+            time_fn=lambda: sc_clk[0],
+            mono_fn=lambda: sc_clk[0],
+        )
+        sc_w.notify_channel_message("78001")
+        sc_w.notify_channel_message("78002")
+        sc_clk[0] += 7.0
+        assert sc_w.step() == 1 and len(sc_posts) == 1
+        assert sc_posts[0].get("components") and sc_posts[0]["components"][0]["components"][0]["custom_id"] == "act:keep_btn"
+
+        # 28c Positive + Negative: cmd_progress update preserves omitted --detail, recovers from 404 glide race, preserves other concurrent cards, and fails cleanly on true 404
+        assert _run_prog_json(
+            ["start", "--key", "other-concurrent", "--title", "併發卡"],
+            s_fn=lambda u, t, c, extra_payload=None: (200, {"id": "971001"}),
+        )[0] == 0
+
+        race_patch_calls = []
+        def mock_glide_404_then_ok(u, t, p):
+            race_patch_calls.append(u)
+            if u.endswith("/messages/970002"):
+                # Simulate Sticky Glide updating disk message_id 970002 -> 970003 right before PATCH hit Discord
+                with _locked_registry(cfg["progress_cards_file"]):
+                    c_map = load_progress_cards(cfg["progress_cards_file"])
+                    c_map["sticky-comp"]["message_id"] = "970003"
+                    save_progress_cards(c_map, cfg["progress_cards_file"])
+                raise DiscordHTTPError(404, "HTTP 404: Unknown Message")
+            return 200, {"id": "970003"}
+
+        rc_race_ok, out_race_ok = _run_prog_json(
+            ["update", "--key", "sticky-comp", "--state", "verifying", "--clear-components"],
+            p_fn=mock_glide_404_then_ok,
+        )
+        assert rc_race_ok == 0 and out_race_ok["message_id"] == "970003"
+        assert len(race_patch_calls) == 2 and race_patch_calls[1].endswith("/messages/970003")
+        disk_after_race = load_progress_cards(cfg["progress_cards_file"])
+        assert disk_after_race["sticky-comp"]["detail"] == "初始細節", "omitted --detail must preserve existing detail"
+        assert disk_after_race["sticky-comp"]["components"] == []
+        assert "other-concurrent" in disk_after_race
+
+        # Clear detail explicitly with --detail "" and verify true 404 returns exit 1 cleanly
+        assert _run_prog_json(
+            ["update", "--key", "sticky-comp", "--state", "done", "--detail", ""],
+            p_fn=lambda u, t, p: (200, {"id": "970003"}),
+        )[0] == 0
+        assert load_progress_cards(cfg["progress_cards_file"])["sticky-comp"]["detail"] == ""
+        with _ctx.redirect_stderr(err_buf):
+            assert _run_prog_json(
+                ["update", "--key", "other-concurrent", "--state", "done"],
+                p_fn=lambda u, t, p: (_ for _ in ()).throw(DiscordHTTPError(404, "HTTP 404: Unknown Message")),
+            )[0] == 1
+
+        # 28d Positive: build_progress_embed redacts secrets in title/steps/detail & enforces <= 5800 total embed chars
+        fake_prog_sec = "AIzaSyFAKE_PROGRESS_EMBED_SECRET_777"
+        register_secret(fake_prog_sec)
+        big_fields = [f"F{k}|{'X' * 950}" for k in range(8)]
+        capped_emb = build_progress_embed(
+            f"標題 {fake_prog_sec}",
+            "working",
+            detail=f"細節 {fake_prog_sec} " + ("D" * 1200),
+            steps=[f"步驟 {fake_prog_sec}"],
+            fields=big_fields,
+        )
+        capped_dump = json.dumps(capped_emb, ensure_ascii=False)
+        assert fake_prog_sec not in capped_dump and "[REDACTED" in capped_dump
+        total_emb_chars = (
+            len(capped_emb["author"]["name"]) + len(capped_emb["title"]) + len(capped_emb["description"])
+            + len(capped_emb["footer"]["text"]) + sum(len(f["name"]) + len(f["value"]) for f in capped_emb.get("fields", []))
+        )
+        assert total_emb_chars <= 5800, f"embed size {total_emb_chars} exceeds safe 5800 cap"
+
+        # 28e Positive + Negative: extract_transcript_live_snapshot mid-file UTF-8 boundary seek discards only partial first line
+        utf8_tr_path = os.path.join(td, "utf8-boundary-transcript.jsonl")
+        with open(utf8_tr_path, "wb") as uf:
+            # First line has multi-byte Chinese chars; tail_bytes=160 will land inside this line
+            uf.write((json.dumps({
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [{"name": "run_command", "args": {"toolSummary": "前面很長的中文字元確保切在UTF8中間位元組位置" * 3}}],
+            }, ensure_ascii=False) + "\n").encode("utf-8"))
+            uf.write((json.dumps({
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [
+                    {"name": "edit_file", "args": {"Path": "/tmp/target.py"}},
+                    {"name": "update_steps", "args": {"steps": [{"title": "邊界測試通過", "status": "done"}]}},
+                ],
+            }, ensure_ascii=False) + "\n").encode("utf-8"))
+        utf8_snap = extract_transcript_live_snapshot(utf8_tr_path, tail_bytes=260)
+        assert "● Edit target.py" in utf8_snap["activity"], utf8_snap
+        assert utf8_snap["checklist"] == ["✓ 邊界測試通過"], utf8_snap
+        # Single huge line > tail_bytes with no newline in tail returns empty cleanly
+        single_big_path = os.path.join(td, "single-big.jsonl")
+        with open(single_big_path, "wb") as sf:
+            sf.write(b'{"name":"run_command","args":{"CommandLine":"' + (b"a" * 300) + b'"}}\n')
+        assert extract_transcript_live_snapshot(single_big_path, tail_bytes=50) == {"activity": "", "checklist": [], "raw_hash": ""}
+
+        # 28f Positive + Negative: is_quiet_wrapup_message handles trailing punctuation + case, rejects questions
+        for ok_wrap in ("很好！", "就這樣吧。", "ok!", "Ok", "好~", "收到。"):
+            assert is_quiet_wrapup_message(ok_wrap) is True, ok_wrap
+        for not_wrap in ("好？", "ok?", "可以嗎", "好不好?"):
+            assert is_quiet_wrapup_message(not_wrap) is False, not_wrap
+
+        # 28g Defensive: build_usage_embed skips None remaining_fraction & lookup_dynamic_modal rejects corrupt stored spec
+        partial_usage = {
+            "command": {"data": {"groups": [{
+                "name": "Gemini",
+                "buckets": [
+                    {"window": "5h", "remaining_fraction": None, "reset_time": ""},
+                    {"window": "weekly", "remaining_fraction": 0.75, "reset_time": ""},
+                ],
+            }]}}
+        }
+        pu_emb = build_usage_embed(usage_fn=lambda: partial_usage)
+        assert pu_emb["title"] == "AI 額度狀態" and "75%" in pu_emb["fields"][0]["value"]
+        atomic_write_private(
+            cfg["dynamic_modals_file"],
+            json.dumps({
+                "dmodal:corrupt_01": {"spec": {"custom_id": "dmodal:corrupt_01", "title": "bad", "fields": []}, "expires_ts": 9999999999.0}
+            }).encode("utf-8"),
+            mode=0o600,
+        )
+        assert lookup_dynamic_modal("dmodal:corrupt_01", cfg["dynamic_modals_file"], now=1000.0) is None
+
     print(json.dumps({
         "ok": True,
         "selftest": "PASS",
@@ -8031,6 +8460,7 @@ def cmd_selftest():
             "anti_ghost_typing_initial_delay_and_quiet_wrapup_guard",
             "emoji_react_command_and_cleanup_guards",
             "expressive_reaction_palette_mood_custom_emojis_and_ui_guards",
+            "bugfix_regressions_429_locking_sticky_components_utf8_wrapup_redaction",
         ],
     }, ensure_ascii=False))
     return 0
