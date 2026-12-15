@@ -38,6 +38,7 @@ These baseline rules apply to **every** agent (Chief and workers) across **every
   1. **Positive**: valid cases pass with exact observed numbers.
   2. **Negative**: intentionally broken/tampered/edge cases are actually rejected by the guard.
   Reading code alone is never verification.
+- **Visual Proof on Every UI/Visual Change (改介面必附實機截圖)**: Whenever modifying any webpage, dashboard, desktop UI, or visual asset, ALWAYS capture & inspect a real rendered screenshot (headless Chromium / real render) AND directly attach the rendered AFTER screenshot (or BEFORE/AFTER) to `#chief` Discord when reporting back to syuan so he can see exactly what changed at a glance.
 - **Surgical Scope & Cleanup**: Modify only files within assigned scope; delete every temp file in `/tmp` or `%TEMP%`; leave repos clean and pushed when commits are requested.
 
 ## 3. Operational Defaults (Overridable by syuan)
