@@ -58,6 +58,23 @@ CONTENT_TYPE_EXT = {
     "image/heic": ".heic",
     "image/avif": ".avif",
 }
+ALLOWED_AUDIO_EXTS = {
+    ".ogg", ".opus", ".mp3", ".m4a", ".wav", ".webm", ".aac", ".flac",
+}
+AUDIO_CONTENT_TYPE_EXT = {
+    "audio/ogg": ".ogg",
+    "audio/opus": ".opus",
+    "audio/mpeg": ".mp3",
+    "audio/mp3": ".mp3",
+    "audio/mp4": ".m4a",
+    "audio/m4a": ".m4a",
+    "audio/x-m4a": ".m4a",
+    "audio/wav": ".wav",
+    "audio/x-wav": ".wav",
+    "audio/webm": ".webm",
+    "audio/aac": ".aac",
+    "audio/flac": ".flac",
+}
 
 _SENSITIVE_VALUES = []
 
@@ -216,62 +233,74 @@ def split_message_chunks(text, limit=MAX_CHUNK_CHARS):
 
 
 def validate_and_build_media_path(att, msg_id, idx, media_dir):
-    """Validate an attachment dict strictly.
+    """Validate an image or audio attachment dict strictly.
 
-    Returns (ok: bool, dest_path_or_reason: str).
-    Rejects path traversal, non-images, and oversized (>20MB) attachments.
+    Returns (ok: bool, dest_path_or_reason: str, media_kind: 'image'|'audio'|None).
+    Rejects path traversal, unsupported types, and oversized (>20MB) attachments.
     """
     if not isinstance(att, dict):
-        return False, "invalid attachment object"
+        return False, "invalid attachment object", None
 
     raw_name = str(att.get("filename") or "")
     if not raw_name:
-        return False, "empty filename"
+        return False, "empty filename", None
     if "\x00" in raw_name or "/" in raw_name or "\\" in raw_name or ".." in raw_name:
-        return False, f"unsafe filename rejected: {raw_name!r}"
+        return False, f"unsafe filename rejected: {raw_name!r}", None
 
     size = att.get("size")
     if size is not None:
         try:
             size_i = int(size)
         except (TypeError, ValueError):
-            return False, "invalid size"
+            return False, "invalid size", None
         if size_i < 0 or size_i > MAX_ATTACHMENT_BYTES:
-            return False, f"attachment exceeds 20MB cap ({size_i} bytes)"
+            return False, f"attachment exceeds 20MB cap ({size_i} bytes)", None
 
     ctype = str(att.get("content_type") or "").split(";", 1)[0].strip().lower()
     stem, ext = os.path.splitext(raw_name)
     ext_l = ext.lower()
     is_img = ctype.startswith("image/") or ext_l in ALLOWED_IMG_EXTS
-    if not is_img:
-        return False, f"non-image attachment ignored ({ctype or ext_l or 'unknown'})"
+    is_audio = (not is_img) and (
+        ctype.startswith("audio/")
+        or (ext_l in ALLOWED_AUDIO_EXTS and (not ctype or ctype.startswith("audio/") or ctype == "application/ogg"))
+    )
+    if not is_img and not is_audio:
+        return False, f"unsupported attachment ignored ({ctype or ext_l or 'unknown'})", None
 
-    if ext_l not in ALLOWED_IMG_EXTS:
-        ext_l = CONTENT_TYPE_EXT.get(ctype, ".png")
+    if is_img:
+        media_kind = "image"
+        if ext_l not in ALLOWED_IMG_EXTS:
+            ext_l = CONTENT_TYPE_EXT.get(ctype, ".png")
+        default_stem = "image"
+    else:
+        media_kind = "audio"
+        if ext_l not in ALLOWED_AUDIO_EXTS:
+            ext_l = AUDIO_CONTENT_TYPE_EXT.get(ctype, ".ogg")
+        default_stem = "voice"
 
     safe_msg = re.sub(r"[^0-9A-Za-z_-]", "", str(msg_id or "msg"))[:32] or "msg"
-    safe_stem = re.sub(r"[^0-9A-Za-z._-]", "_", stem).strip("._-")[:48] or "image"
+    safe_stem = re.sub(r"[^0-9A-Za-z._-]", "_", stem).strip("._-")[:48] or default_stem
     fname = f"{safe_msg}_{int(idx)}_{safe_stem}{ext_l}"
 
     media_real = os.path.realpath(media_dir)
     dest = os.path.realpath(os.path.join(media_real, fname))
     if not dest.startswith(media_real + os.sep):
-        return False, "destination escaped media_dir"
-    return True, dest
+        return False, "destination escaped media_dir", None
+    return True, dest, media_kind
 
 
-def download_image_attachment(att, msg_id, idx, media_dir, timeout=20):
-    ok, dest_or_reason = validate_and_build_media_path(att, msg_id, idx, media_dir)
+def download_media_attachment(att, msg_id, idx, media_dir, timeout=20):
+    ok, dest_or_reason, media_kind = validate_and_build_media_path(att, msg_id, idx, media_dir)
     if not ok:
-        return None, dest_or_reason
+        return None, dest_or_reason, None
 
     dest = dest_or_reason
     if os.path.isfile(dest) and os.path.getsize(dest) > 0:
-        return dest, "cached"
+        return dest, "cached", media_kind
 
     url = str(att.get("url") or att.get("proxy_url") or "").strip()
     if not url or not url.startswith(("https://", "http://")):
-        return None, "missing attachment URL"
+        return None, "missing attachment URL", None
 
     os.makedirs(media_dir, mode=0o700, exist_ok=True)
     tmp = f"{dest}.{os.getpid()}.part"
@@ -281,7 +310,7 @@ def download_image_attachment(att, msg_id, idx, media_dir, timeout=20):
         with urllib.request.urlopen(req, timeout=timeout) as resp:
             cl = resp.headers.get("Content-Length")
             if cl and cl.isdigit() and int(cl) > MAX_ATTACHMENT_BYTES:
-                return None, f"Content-Length exceeds 20MB cap ({cl})"
+                return None, f"Content-Length exceeds 20MB cap ({cl})", None
             fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
             try:
                 os.fchmod(fd, 0o600)
@@ -297,16 +326,16 @@ def download_image_attachment(att, msg_id, idx, media_dir, timeout=20):
                 os.close(fd)
         if total == 0:
             os.unlink(tmp)
-            return None, "empty download"
+            return None, "empty download", None
         os.replace(tmp, dest)
-        return dest, "downloaded"
+        return dest, "downloaded", media_kind
     except Exception as exc:
         try:
             if os.path.exists(tmp):
                 os.unlink(tmp)
         except OSError:
             pass
-        return None, f"download failed: {redact_secrets(exc)}"
+        return None, f"download failed: {redact_secrets(exc)}", None
 
 
 # -----------------------------------------------------------------------------
@@ -359,6 +388,11 @@ def merge_history_records(new_records, history_file):
                 if p and p not in imgs:
                     imgs.append(p)
             merged["images"] = imgs
+            auds = []
+            for p in list(prev.get("audio") or []) + list(rec.get("audio") or []):
+                if p and p not in auds:
+                    auds.append(p)
+            merged["audio"] = auds
             by_id[rid] = merged
         else:
             by_id[rid] = dict(rec)
@@ -391,18 +425,25 @@ def normalize_discord_message(msg, media_dir, source="gateway", download_media=T
     ch_id = str(msg.get("channel_id") or "")
 
     images = []
+    audio = []
     rejected = []
     for idx, att in enumerate(msg.get("attachments") or []):
         if download_media:
-            path, info = download_image_attachment(att, mid, idx, media_dir)
+            path, info, media_kind = download_media_attachment(att, mid, idx, media_dir)
             if path:
-                images.append(path)
+                if media_kind == "audio":
+                    audio.append(path)
+                else:
+                    images.append(path)
             else:
                 rejected.append(info)
         else:
-            ok, dest_or_reason = validate_and_build_media_path(att, mid, idx, media_dir)
+            ok, dest_or_reason, media_kind = validate_and_build_media_path(att, mid, idx, media_dir)
             if ok:
-                images.append(dest_or_reason)
+                if media_kind == "audio":
+                    audio.append(dest_or_reason)
+                else:
+                    images.append(dest_or_reason)
             else:
                 rejected.append(dest_or_reason)
 
@@ -416,6 +457,7 @@ def normalize_discord_message(msg, media_dir, source="gateway", download_media=T
         "channel_id": ch_id,
         "content": content,
         "images": images,
+        "audio": audio,
         "source": source,
     }
     return record, rejected
@@ -513,7 +555,7 @@ def discord_send_request(url, token, content, file_paths=None, timeout=30):
 # -----------------------------------------------------------------------------
 # Dynamic Island #chief Chat Preview Toast
 # -----------------------------------------------------------------------------
-def format_island_preview(direction, text, image_count=0, max_chars=36):
+def format_island_preview(direction, text, image_count=0, audio_count=0, max_chars=36):
     """Format a safe, compact Dynamic Island chat preview (supports CJK, strips tmux style tags)."""
     prefix = "Discord <- " if direction == "in" else "Discord -> "
     s = re.sub(r"\s+", " ", (text or "").replace("\r", " ").replace("\n", " ")).strip()
@@ -523,18 +565,31 @@ def format_island_preview(direction, text, image_count=0, max_chars=36):
     s = re.sub(r"\s+", " ", s).strip()
 
     img_n = max(0, int(image_count or 0))
+    aud_n = max(0, int(audio_count or 0))
     if not s:
+        tags = []
+        if aud_n == 1:
+            tags.append("voice")
+        elif aud_n > 1:
+            tags.append(f"voice x{aud_n}")
         if img_n == 1:
-            return f"{prefix}[img]"
-        if img_n > 1:
-            return f"{prefix}[img x{img_n}]"
-        return ""
+            tags.append("img")
+        elif img_n > 1:
+            tags.append(f"img x{img_n}")
+        if not tags:
+            return ""
+        return f"{prefix}[{' +'.join(tags)}]"
 
-    suffix = ""
+    suffix_parts = []
     if img_n == 1:
-        suffix = " +img"
+        suffix_parts.append("+img")
     elif img_n > 1:
-        suffix = f" +img x{img_n}"
+        suffix_parts.append(f"+img x{img_n}")
+    if aud_n == 1:
+        suffix_parts.append("+voice")
+    elif aud_n > 1:
+        suffix_parts.append(f"+voice x{aud_n}")
+    suffix = (" " + " ".join(suffix_parts)) if suffix_parts else ""
 
     budget = max(8, int(max_chars) - len(suffix))
     if len(s) > budget:
@@ -542,9 +597,9 @@ def format_island_preview(direction, text, image_count=0, max_chars=36):
     return f"{prefix}{s}{suffix}"
 
 
-def _island_toast(direction, text, image_count=0, engine_path=DEFAULT_TMUX_ENGINE):
+def _island_toast(direction, text, image_count=0, audio_count=0, engine_path=DEFAULT_TMUX_ENGINE):
     """Best-effort non-blocking Dynamic Island preview toast (never breaks messaging)."""
-    preview = format_island_preview(direction, text, image_count=image_count)
+    preview = format_island_preview(direction, text, image_count=image_count, audio_count=audio_count)
     if not preview or not os.path.isfile(engine_path):
         return False
     try:
@@ -572,6 +627,7 @@ def append_inbox_message(record, inbox_file):
         "author": str(record.get("author") or "syuan"),
         "content": str(record.get("content") or ""),
         "images": list(record.get("images") or []),
+        "audio": list(record.get("audio") or []),
     }
     line = (json.dumps(compact, ensure_ascii=False) + "\n").encode("utf-8")
     fd = os.open(inbox_file, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
@@ -613,13 +669,13 @@ def process_gateway_message(msg, cfg, download_media=True, notify_fn=None):
     if allowed and record["author_id"] not in allowed:
         return {"action": "recorded_only_unallowed_user", "record": record, "rejected_attachments": rejected}
 
-    if not record["content"].strip() and not record["images"]:
+    if not record["content"].strip() and not record["images"] and not record["audio"]:
         return {"action": "recorded_only_empty", "record": record, "rejected_attachments": rejected}
 
     if notify_fn is not None:
-        notify_fn("in", record["content"], len(record["images"]))
+        notify_fn("in", record["content"], len(record["images"]), len(record["audio"]))
     else:
-        _island_toast("in", record["content"], len(record["images"]))
+        _island_toast("in", record["content"], len(record["images"]), len(record["audio"]))
 
     inbox_rec = append_inbox_message(record, cfg["inbox_file"])
     return {
@@ -857,6 +913,8 @@ def cmd_send(args, cfg):
 
     chunks = split_message_chunks(text, MAX_CHUNK_CHARS) if text else [""]
     ensure_data_dirs(cfg)
+    sent_img_files = [fp for fp in files if os.path.splitext(fp)[1].lower() not in ALLOWED_AUDIO_EXTS]
+    sent_aud_files = [fp for fp in files if os.path.splitext(fp)[1].lower() in ALLOWED_AUDIO_EXTS]
     sent_records = []
     for idx, chunk in enumerate(chunks):
         chunk_files = files if idx == len(chunks) - 1 else []
@@ -864,7 +922,8 @@ def cmd_send(args, cfg):
         if isinstance(resp, dict) and resp.get("id"):
             rec, _ = normalize_discord_message(resp, cfg["media_dir"], source="send", download_media=False)
             if chunk_files:
-                rec["images"] = list(chunk_files)
+                rec["images"] = list(sent_img_files)
+                rec["audio"] = list(sent_aud_files)
         else:
             rec = {
                 "id": f"local_{time.time_ns()}",
@@ -875,13 +934,14 @@ def cmd_send(args, cfg):
                 "is_webhook": not use_bot,
                 "channel_id": cfg["channel_id"],
                 "content": chunk,
-                "images": list(chunk_files),
+                "images": list(sent_img_files) if chunk_files else [],
+                "audio": list(sent_aud_files) if chunk_files else [],
                 "source": "send",
             }
         sent_records.append(rec)
 
     merge_history_records(sent_records, cfg["history_file"])
-    _island_toast("out", text, len(files))
+    _island_toast("out", text, len(sent_img_files), len(sent_aud_files))
     print(json.dumps({
         "ok": True,
         "via": "bot" if use_bot else "webhook",
@@ -915,10 +975,13 @@ def cmd_history(args, cfg):
         author = r.get("author") or "unknown"
         content = (r.get("content") or "").strip()
         imgs = r.get("images") or []
+        auds = r.get("audio") or []
         line = f"[{ts}] ({role}) {author}: {content}" if content else f"[{ts}] ({role}) {author}:"
         print(line)
         for p in imgs:
             print(f"    [image: {p}]")
+        for p in auds:
+            print(f"    [audio: {p}]")
     return 0
 
 
@@ -944,19 +1007,22 @@ def cmd_sync(args, cfg):
 
     # Discord returns newest-first; normalize oldest-first
     records = []
-    downloaded = 0
+    downloaded_img = 0
+    downloaded_aud = 0
     rejected = 0
     for msg in reversed(msgs):
         rec, rej = normalize_discord_message(msg, cfg["media_dir"], source="sync", download_media=True)
         records.append(rec)
-        downloaded += len(rec["images"])
+        downloaded_img += len(rec["images"])
+        downloaded_aud += len(rec["audio"])
         rejected += len(rej)
 
     total = merge_history_records(records, cfg["history_file"])
     print(json.dumps({
         "ok": True,
         "fetched": len(records),
-        "images": downloaded,
+        "images": downloaded_img,
+        "audio": downloaded_aud,
         "rejected_attachments": rejected,
         "history_total": total,
     }, ensure_ascii=False))
@@ -1200,40 +1266,70 @@ def cmd_selftest():
         assert len(chunks) >= 2 and all(len(c) <= MAX_CHUNK_CHARS for c in chunks), chunks
         assert "\n".join(chunks).replace("\n", "") == long_text.replace("\n", "")
 
-        # 2. Attachment safety (positive + negative: path traversal, >20MB cap, non-image)
-        ok_img, p_img = validate_and_build_media_path(
+        # 2. Attachment safety (positive + negative: images, audio/voice, path traversal, >20MB cap, bad ext)
+        ok_img, p_img, k_img = validate_and_build_media_path(
             {"filename": "Screen Shot (1).PNG", "content_type": "image/png", "size": 1024},
             "1001", 0, cfg["media_dir"],
         )
-        assert ok_img and p_img.startswith(os.path.realpath(cfg["media_dir"]) + os.sep) and p_img.endswith(".png")
+        assert ok_img and k_img == "image" and p_img.startswith(os.path.realpath(cfg["media_dir"]) + os.sep) and p_img.endswith(".png")
 
-        ok_trav, r_trav = validate_and_build_media_path(
+        ok_voice, p_voice, k_voice = validate_and_build_media_path(
+            {"filename": "voice-message.ogg", "content_type": "audio/ogg", "size": 24576},
+            "1001v", 0, cfg["media_dir"],
+        )
+        assert ok_voice and k_voice == "audio" and p_voice.endswith("1001v_0_voice-message.ogg")
+
+        ok_m4a, p_m4a, k_m4a = validate_and_build_media_path(
+            {"filename": "memo.m4a", "content_type": "audio/mp4", "size": 8192},
+            "1001m", 0, cfg["media_dir"],
+        )
+        assert ok_m4a and k_m4a == "audio" and p_m4a.endswith(".m4a")
+
+        ok_trav, r_trav, _ = validate_and_build_media_path(
             {"filename": "../../etc/passwd", "content_type": "image/png", "size": 100},
             "1002", 0, cfg["media_dir"],
         )
         assert not ok_trav and "unsafe" in r_trav
 
-        ok_trav2, _ = validate_and_build_media_path(
+        ok_trav_aud, _, _ = validate_and_build_media_path(
+            {"filename": "../../evil.ogg", "content_type": "audio/ogg", "size": 100},
+            "1002a", 0, cfg["media_dir"],
+        )
+        assert not ok_trav_aud
+
+        ok_trav2, _, _ = validate_and_build_media_path(
             {"filename": "..\\..\\windows\\win.ini.png", "content_type": "image/png", "size": 100},
             "1003", 0, cfg["media_dir"],
         )
         assert not ok_trav2
 
-        ok_big, r_big = validate_and_build_media_path(
+        ok_big, r_big, _ = validate_and_build_media_path(
             {"filename": "huge.png", "content_type": "image/png", "size": MAX_ATTACHMENT_BYTES + 1},
             "1004", 0, cfg["media_dir"],
         )
         assert not ok_big and "20MB" in r_big
 
-        ok_exe, _ = validate_and_build_media_path(
+        ok_big_aud, r_big_aud, _ = validate_and_build_media_path(
+            {"filename": "huge-voice.ogg", "content_type": "audio/ogg", "size": MAX_ATTACHMENT_BYTES + 1},
+            "1004a", 0, cfg["media_dir"],
+        )
+        assert not ok_big_aud and "20MB" in r_big_aud
+
+        ok_exe, _, _ = validate_and_build_media_path(
             {"filename": "payload.exe", "content_type": "application/octet-stream", "size": 512},
             "1005", 0, cfg["media_dir"],
         )
         assert not ok_exe
 
+        ok_vid, _, _ = validate_and_build_media_path(
+            {"filename": "clip.webm", "content_type": "video/webm", "size": 512},
+            "1006", 0, cfg["media_dir"],
+        )
+        assert not ok_vid
+
         # 3. Mock Gateway MESSAGE_CREATE: wrong channel rejected
         toasts_seen = []
-        mock_notify = lambda d, t, n: toasts_seen.append((d, t, n))
+        mock_notify = lambda d, t, n, a=0: toasts_seen.append((d, t, n, a))
 
         res_wrong = process_gateway_message({
             "id": "2000",
@@ -1276,7 +1372,7 @@ def cmd_selftest():
             ],
         }, cfg, download_media=False, notify_fn=mock_notify)
         assert res_human["action"] == "enqueued_inbox"
-        assert toasts_seen[-1] == ("in", "check this screenshot", 1)
+        assert toasts_seen[-1] == ("in", "check this screenshot", 1, 0)
 
         # 5b. Multiline human message enqueued cleanly to inbox.jsonl
         res_ml = process_gateway_message({
@@ -1288,13 +1384,32 @@ def cmd_selftest():
         }, cfg, download_media=False, notify_fn=mock_notify)
         assert res_ml["action"] == "enqueued_inbox"
 
+        # 5c. Discord mobile voice-only message (IS_VOICE_MESSAGE flags=8192, empty content, voice-message.ogg)
+        res_voice = process_gateway_message({
+            "id": "2005",
+            "flags": 8192,
+            "channel_id": cfg["channel_id"],
+            "author": {"id": "333", "global_name": "syuan", "username": "syuan", "bot": False},
+            "content": "",
+            "timestamp": "2026-12-15T12:44:00+08:00",
+            "attachments": [
+                {"filename": "voice-message.ogg", "content_type": "audio/ogg", "size": 19456},
+                {"filename": "bad.exe", "content_type": "application/octet-stream", "size": 128},
+            ],
+        }, cfg, download_media=False, notify_fn=mock_notify)
+        assert res_voice["action"] == "enqueued_inbox"
+        assert toasts_seen[-1] == ("in", "", 0, 1)
+
         inbox_lines = [json.loads(ln) for ln in open(cfg["inbox_file"], encoding="utf-8") if ln.strip()]
-        assert len(inbox_lines) == 2, inbox_lines
-        assert [x["id"] for x in inbox_lines] == ["2003", "2004"]
+        assert len(inbox_lines) == 3, inbox_lines
+        assert [x["id"] for x in inbox_lines] == ["2003", "2004", "2005"]
         assert inbox_lines[0]["author"] == "syuan" and inbox_lines[0]["content"] == "check this screenshot"
         assert len(inbox_lines[0]["images"]) == 1 and inbox_lines[0]["images"][0].endswith("2003_0_shot.png")
+        assert inbox_lines[0]["audio"] == []
         assert "passwd" not in json.dumps(inbox_lines[0])
         assert inbox_lines[1]["content"] == "line one\nline two"
+        assert inbox_lines[2]["content"] == "" and inbox_lines[2]["images"] == []
+        assert len(inbox_lines[2]["audio"]) == 1 and inbox_lines[2]["audio"][0].endswith("2005_0_voice-message.ogg")
 
         # Verify zero tmux input-injection calls remain anywhere in chief-discord.py executable code
         code_lines = [
@@ -1305,30 +1420,34 @@ def cmd_selftest():
         assert ("paste-" + "buffer") not in code_body and ("send_to_" + "tmux_pane") not in code_body
         assert ('"' + "send-" + "keys" + '"') not in code_body and ("'" + "send-" + "keys" + "'") not in code_body
 
-        # 6. History merge/dedup of BOTH human and bot/webhook messages
-        dup_count = merge_history_records([res_human["record"], res_bot["record"]], cfg["history_file"])
-        assert dup_count == 4, f"Expected 4 deduplicated records, got {dup_count}"
+        # 6. History merge/dedup of BOTH human (including voice) and bot/webhook messages
+        dup_count = merge_history_records([res_human["record"], res_bot["record"], res_voice["record"]], cfg["history_file"])
+        assert dup_count == 5, f"Expected 5 deduplicated records, got {dup_count}"
         hist = read_history(cfg["history_file"])
-        assert [h["id"] for h in hist] == ["2001", "2002", "2003", "2004"]
+        assert [h["id"] for h in hist] == ["2001", "2002", "2003", "2004", "2005"]
         assert hist[0]["is_bot"] is True and hist[1]["is_webhook"] is True and hist[2]["is_bot"] is False
+        assert len(hist[4]["audio"]) == 1 and hist[4]["audio"][0].endswith("2005_0_voice-message.ogg")
 
         # 7. Secret redaction check
         register_secret("FAKE_SUPER_SECRET_TOKEN_1234567890")
         red = redact_secrets("failed https://discord.com/api/webhooks/123/abc and Bot FAKE_SUPER_SECRET_TOKEN_1234567890")
         assert "webhooks/123" not in red and "FAKE_SUPER_SECRET_TOKEN" not in red
 
-        # 8. Dynamic Island chat preview sanitization (CJK, style injection, newlines, truncation, images)
-        p_cjk = format_island_preview("in", "幫我看一下\n\t直播狀況", 0)
+        # 8. Dynamic Island chat preview sanitization (CJK, style injection, newlines, truncation, images & voice)
+        p_cjk = format_island_preview("in", "幫我看一下\n\t直播狀況", 0, 0)
         assert p_cjk == "Discord <- 幫我看一下 直播狀況", p_cjk
-        p_out = format_island_preview("out", "搞定了 剛推上線", 0)
+        p_out = format_island_preview("out", "搞定了 剛推上線", 0, 0)
         assert p_out == "Discord -> 搞定了 剛推上線", p_out
-        p_inj = format_island_preview("in", "#[fg=red]evil #[bg=yellow]alert #{session_name}", 0)
+        p_inj = format_island_preview("in", "#[fg=red]evil #[bg=yellow]alert #{session_name}", 0, 0)
         assert "#[fg=red]" not in p_inj and re.search(r"(?<!#)#\{", p_inj) is None and "##{" in p_inj and "evil alert" in p_inj, p_inj
-        p_long = format_island_preview("in", "a" * 60, 0)
+        p_long = format_island_preview("in", "a" * 60, 0, 0)
         assert p_long.startswith("Discord <- ") and p_long.endswith("…") and len(p_long) <= len("Discord <- ") + 36, p_long
-        assert format_island_preview("in", "", 1) == "Discord <- [img]"
-        assert format_island_preview("out", "", 3) == "Discord -> [img x3]"
-        p_txt_img = format_island_preview("in", "看截圖", 1)
+        assert format_island_preview("in", "", 1, 0) == "Discord <- [img]"
+        assert format_island_preview("out", "", 3, 0) == "Discord -> [img x3]"
+        assert format_island_preview("in", "", 0, 1) == "Discord <- [voice]"
+        assert format_island_preview("in", "", 0, 2) == "Discord <- [voice x2]"
+        assert format_island_preview("in", "聽一下", 0, 1) == "Discord <- 聽一下 +voice"
+        p_txt_img = format_island_preview("in", "看截圖", 1, 0)
         assert p_txt_img == "Discord <- 看截圖 +img", p_txt_img
 
     print(json.dumps({
@@ -1336,13 +1455,13 @@ def cmd_selftest():
         "selftest": "PASS",
         "checks": [
             "chunking_1900",
-            "attachment_sanitization_and_20mb_cap",
+            "attachment_sanitization_images_audio_and_20mb_cap",
             "wrong_channel_rejected",
             "anti_loop_bot_and_webhook_excluded_from_inbox",
-            "silent_inbox_jsonl_enqueue_zero_tmux_send_keys",
-            "history_merge_dedup_both_sides",
+            "silent_inbox_jsonl_enqueue_including_voice_zero_tmux_send_keys",
+            "history_merge_dedup_both_sides_and_audio",
             "secret_redaction",
-            "island_preview_sanitization_cjk_and_images",
+            "island_preview_sanitization_cjk_images_and_voice",
         ],
     }, ensure_ascii=False))
     return 0
