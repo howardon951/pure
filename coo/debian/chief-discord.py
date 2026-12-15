@@ -35,8 +35,9 @@ DEFAULT_META_FILE = os.path.join(HOME, ".config", "hermes", "chief-discord.meta"
 DEFAULT_ENV_FILE = os.path.join(HOME, ".config", "hermes", "chief-discord.env")
 DEFAULT_DATA_DIR = os.path.join(HOME, ".local", "share", "chief-discord")
 DEFAULT_TTS_BIN = os.path.join(DEFAULT_DATA_DIR, "tts-venv", "bin", "edge-tts")
-DEFAULT_TTS_VOICE = "zh-TW-HsiaoChenNeural"
-DEFAULT_TTS_RATE = "+8%"
+DEFAULT_TTS_VOICE = "zh-TW-HsiaoYuNeural"
+DEFAULT_TTS_RATE = "-3%"
+DEFAULT_TTS_PITCH = "-16Hz"
 DISCORD_FLAG_VOICE_MESSAGE = 1 << 13  # 8192
 DEFAULT_TMUX_ENGINE = os.path.join(HOME, ".config", "debian", "tmux-ai-engine.py")
 DEFAULT_TARGET = "assistant:1.1"
@@ -611,7 +612,15 @@ def build_voice_message_payload(duration_secs, waveform_b64, filename="voice-mes
     }
 
 
-def synthesize_discord_voice_ogg(text, ogg_path, voice=DEFAULT_TTS_VOICE, rate=DEFAULT_TTS_RATE, tts_bin=None):
+def build_tts_command(exe, text, mp3_path, voice=DEFAULT_TTS_VOICE, rate=DEFAULT_TTS_RATE, pitch=DEFAULT_TTS_PITCH):
+    cmd = [exe, "--voice", voice, f"--rate={rate}"]
+    if pitch:
+        cmd.append(f"--pitch={pitch}")
+    cmd.extend(["--text", text, "--write-media", mp3_path])
+    return cmd
+
+
+def synthesize_discord_voice_ogg(text, ogg_path, voice=DEFAULT_TTS_VOICE, rate=DEFAULT_TTS_RATE, pitch=DEFAULT_TTS_PITCH, tts_bin=None):
     """Synthesize text via edge-tts, transcode to 48kHz mono Opus OGG, and return (duration_secs, waveform_b64)."""
     exe = tts_bin or (DEFAULT_TTS_BIN if os.path.isfile(DEFAULT_TTS_BIN) else shutil.which("edge-tts"))
     if not exe or not os.path.isfile(exe):
@@ -623,7 +632,7 @@ def synthesize_discord_voice_ogg(text, ogg_path, voice=DEFAULT_TTS_VOICE, rate=D
     mp3_path = ogg_path + ".src.mp3"
     try:
         r_tts = subprocess.run(
-            [exe, "--voice", voice, f"--rate={rate}", "--text", text, "--write-media", mp3_path],
+            build_tts_command(exe, text, mp3_path, voice=voice, rate=rate, pitch=pitch),
             capture_output=True, text=True, timeout=45,
         )
         if r_tts.returncode != 0 or not os.path.isfile(mp3_path) or os.path.getsize(mp3_path) == 0:
@@ -1059,10 +1068,10 @@ def cmd_send(args, cfg):
     return 0
 
 
-def cmd_speak(args, cfg):
-    """Synthesize Taiwanese Mandarin speech and post a native Discord voice message (flags=8192) to #chief."""
+def _parse_speak_args(args):
     voice = DEFAULT_TTS_VOICE
     rate = DEFAULT_TTS_RATE
+    pitch = DEFAULT_TTS_PITCH
     also_text = False
     use_stdin = False
     pos = []
@@ -1081,6 +1090,12 @@ def cmd_speak(args, cfg):
         elif tok.startswith("--rate="):
             rate = tok.split("=", 1)[1].strip()
             i += 1
+        elif tok == "--pitch" and i + 1 < len(args):
+            pitch = args[i + 1].strip()
+            i += 2
+        elif tok.startswith("--pitch="):
+            pitch = tok.split("=", 1)[1].strip()
+            i += 1
         elif tok == "--also-text":
             also_text = True
             i += 1
@@ -1088,11 +1103,20 @@ def cmd_speak(args, cfg):
             use_stdin = True
             i += 1
         elif tok.startswith("-"):
-            print(f"Error: unknown option '{tok}'", file=sys.stderr)
-            return 1
+            raise ValueError(f"unknown option '{tok}'")
         else:
             pos.append(tok)
             i += 1
+    return voice, rate, pitch, also_text, use_stdin, pos
+
+
+def cmd_speak(args, cfg):
+    """Synthesize Taiwanese Mandarin speech and post a native Discord voice message (flags=8192) to #chief."""
+    try:
+        voice, rate, pitch, also_text, use_stdin, pos = _parse_speak_args(args)
+    except ValueError as exc:
+        print(f"Error: {exc}", file=sys.stderr)
+        return 1
 
     text = sys.stdin.read() if use_stdin else " ".join(pos)
     text = re.sub(r"\s+", " ", (text or "").strip())
@@ -1109,7 +1133,7 @@ def cmd_speak(args, cfg):
     with tempfile.TemporaryDirectory(prefix="chief-tts-") as td:
         ogg_path = os.path.join(td, "voice-message.ogg")
         try:
-            duration_secs, waveform_b64 = synthesize_discord_voice_ogg(text, ogg_path, voice=voice, rate=rate)
+            duration_secs, waveform_b64 = synthesize_discord_voice_ogg(text, ogg_path, voice=voice, rate=rate, pitch=pitch)
         except Exception as exc:
             print(f"Error: TTS synthesis failed: {redact_secrets(exc)}", file=sys.stderr)
             return 1
@@ -1174,6 +1198,7 @@ def cmd_speak(args, cfg):
         "native_voice": native_voice,
         "voice": voice,
         "rate": rate,
+        "pitch": pitch,
         "duration_secs": duration_secs,
         "message_id": mid,
     }, ensure_ascii=False))
@@ -1699,6 +1724,18 @@ def cmd_selftest():
         # Negative: speak rejects empty text cleanly (rc=1)
         assert cmd_speak([], cfg) == 1
 
+        # 10. Default Voice #7 (zh-TW-HsiaoYuNeural, -3%, -16Hz) + --pitch pass-through
+        assert DEFAULT_TTS_VOICE == "zh-TW-HsiaoYuNeural"
+        assert DEFAULT_TTS_RATE == "-3%"
+        assert DEFAULT_TTS_PITCH == "-16Hz"
+        cmd_def = build_tts_command("edge-tts", "hi", "/tmp/x.mp3")
+        assert "--voice" in cmd_def and "zh-TW-HsiaoYuNeural" in cmd_def
+        assert "--rate=-3%" in cmd_def and "--pitch=-16Hz" in cmd_def, cmd_def
+        v_p, r_p, pi_p, at_p, si_p, pos_p = _parse_speak_args(["--pitch", "-10Hz", "--rate=-5%", "hello"])
+        assert (v_p, r_p, pi_p, at_p, si_p, pos_p) == ("zh-TW-HsiaoYuNeural", "-5%", "-10Hz", False, False, ["hello"])
+        cmd_custom = build_tts_command("edge-tts", "hi", "/tmp/x.mp3", voice=v_p, rate=r_p, pitch=pi_p)
+        assert "--pitch=-10Hz" in cmd_custom and "--rate=-5%" in cmd_custom, cmd_custom
+
     print(json.dumps({
         "ok": True,
         "selftest": "PASS",
@@ -1722,7 +1759,7 @@ def main():
     if not args or args[0] in ("-h", "--help", "help"):
         print(
             "Usage: chief-discord.py <send [--file PATH ...] [--stdin | TEXT] | "
-            "speak [--voice VOICE] [--rate RATE] [--also-text] [--stdin | TEXT] | "
+            "speak [--voice VOICE] [--rate RATE] [--pitch PITCH] [--also-text] [--stdin | TEXT] | "
             "history [N] [--json] | sync [N] | install-token --stdin | daemon | --selftest>",
             file=sys.stderr,
         )
