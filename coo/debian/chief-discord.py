@@ -67,6 +67,9 @@ HEALTH_ACK_MAX_AGE_S = 90.0
 HEALTH_INBOX_MAX_LAG_S = 180.0
 MAX_MISSED_HEARTBEAT_ACKS = 2
 BANG_COMMANDS = ("!ping", "!health", "!tabs", "!debug")
+SEEN_EMOJI_ENC = "%F0%9F%91%80"  # 👀
+TYPING_KEEPALIVE_INTERVAL_S = 7.0
+TYPING_KEEPALIVE_MAX_S = 75.0
 
 DISCORD_API = "https://discord.com/api/v10"
 DISCORD_USER_AGENT = "DiscordBot (https://github.com/ssyuand/pure, 1.0)"
@@ -262,6 +265,8 @@ def load_config(data_dir=None, meta_file=None, env_file=None, webhook_file=None,
         "inbox_file": inbox_file,
         "inbox_cursor": inbox_cursor,
         "health_file": health_file,
+        "pending_seen_file": os.path.join(d_dir, "pending-seen.json"),
+        "typing_stop_file": os.path.join(d_dir, "typing-stop.ts"),
         "target": merged.get("CHIEF_DISCORD_TARGET", DEFAULT_TARGET).strip() or DEFAULT_TARGET,
     }
 
@@ -1078,6 +1083,257 @@ def trigger_typing(cfg, timeout=2.5, background=True):
         return True
     _fire()
     return True
+
+
+def _seen_reaction_url(cfg, msg_id):
+    ch_id = str(cfg.get("channel_id") or "").strip()
+    mid = str(msg_id or "").strip()
+    if not ch_id or not mid:
+        return ""
+    return f"{DISCORD_API}/channels/{ch_id}/messages/{mid}/reactions/{SEEN_EMOJI_ENC}/@me"
+
+
+def _put_seen_reaction_sync(cfg, msg_id, timeout=5.0, request_fn=None):
+    """Fail-safe PUT 👀 read receipt on a human message (never raises or blocks inbox delivery)."""
+    token = (cfg.get("token") or "").strip()
+    url = _seen_reaction_url(cfg, msg_id)
+    if not url or (not token and request_fn is None):
+        return False
+    try:
+        if request_fn is not None:
+            request_fn("PUT", url, token, timeout=timeout)
+            return True
+        req = urllib.request.Request(
+            url,
+            data=b"",
+            headers={
+                "User-Agent": DISCORD_USER_AGENT,
+                "Authorization": f"Bot {token}",
+                "Content-Length": "0",
+            },
+            method="PUT",
+        )
+        with urllib.request.urlopen(req, timeout=timeout):
+            return True
+    except urllib.error.HTTPError as exc:
+        log_info(f"seen reaction PUT ignored (HTTP {exc.code}) for msg={msg_id}")
+        return False
+    except Exception as exc:
+        log_info(f"seen reaction PUT ignored ({redact_secrets(exc)}) for msg={msg_id}")
+        return False
+
+
+def _delete_seen_reaction_sync(cfg, msg_id, timeout=5.0, request_fn=None):
+    """Fail-safe DELETE 👀 read receipt when Chief replies or silences typing."""
+    token = (cfg.get("token") or "").strip()
+    url = _seen_reaction_url(cfg, msg_id)
+    if not url or (not token and request_fn is None):
+        return False
+    try:
+        if request_fn is not None:
+            request_fn("DELETE", url, token, timeout=timeout)
+            return True
+        req = urllib.request.Request(
+            url,
+            headers={
+                "User-Agent": DISCORD_USER_AGENT,
+                "Authorization": f"Bot {token}",
+            },
+            method="DELETE",
+        )
+        with urllib.request.urlopen(req, timeout=timeout):
+            return True
+    except urllib.error.HTTPError as exc:
+        if exc.code != 404:
+            log_info(f"seen reaction DELETE ignored (HTTP {exc.code}) for msg={msg_id}")
+        return False
+    except Exception as exc:
+        log_info(f"seen reaction DELETE ignored ({redact_secrets(exc)}) for msg={msg_id}")
+        return False
+
+
+def _pending_seen_path(cfg):
+    return cfg.get("pending_seen_file") or os.path.join(cfg["data_dir"], "pending-seen.json")
+
+
+def _typing_stop_path(cfg):
+    return cfg.get("typing_stop_file") or os.path.join(cfg["data_dir"], "typing-stop.ts")
+
+
+def save_pending_seen(cfg, msg_id):
+    mid = str(msg_id or "").strip()
+    if not mid:
+        return
+    pfile = _pending_seen_path(cfg)
+    prev_ids = []
+    if os.path.isfile(pfile):
+        try:
+            obj = json.loads(open(pfile, "r", encoding="utf-8").read())
+            if isinstance(obj, dict):
+                if isinstance(obj.get("message_ids"), list):
+                    prev_ids = [str(x).strip() for x in obj["message_ids"] if str(x).strip()]
+                elif obj.get("message_id"):
+                    prev_ids = [str(obj["message_id"]).strip()]
+        except Exception:
+            prev_ids = []
+    if mid in prev_ids:
+        prev_ids.remove(mid)
+    prev_ids.append(mid)
+    prev_ids = prev_ids[-5:]
+    try:
+        atomic_write_private(
+            pfile,
+            (json.dumps({"message_id": mid, "message_ids": prev_ids, "ts": round(time.time(), 3)}) + "\n").encode("utf-8"),
+            mode=0o600,
+        )
+    except OSError:
+        pass
+
+
+def trigger_seen_receipt(cfg, msg_id, background=True, request_fn=None):
+    """Persist pending 👀 message ID and fire non-blocking PUT reaction (strictly fail-safe)."""
+    mid = str(msg_id or "").strip()
+    if not mid:
+        return False
+    save_pending_seen(cfg, mid)
+    if background:
+        t = threading.Thread(
+            target=_put_seen_reaction_sync,
+            args=(cfg, mid),
+            kwargs={"timeout": 5.0, "request_fn": request_fn},
+            name="discord-seen-put",
+            daemon=True,
+        )
+        t.start()
+        return True
+    return _put_seen_reaction_sync(cfg, mid, timeout=5.0, request_fn=request_fn)
+
+
+def clear_pending_seen(cfg, request_fn=None):
+    """Clear all pending 👀 bot reactions and remove pending-seen.json cleanly (non-fatal)."""
+    pfile = _pending_seen_path(cfg)
+    mids = []
+    if os.path.isfile(pfile):
+        try:
+            obj = json.loads(open(pfile, "r", encoding="utf-8").read())
+            if isinstance(obj, dict):
+                if isinstance(obj.get("message_ids"), list):
+                    mids = [str(x).strip() for x in obj["message_ids"] if str(x).strip()]
+                elif obj.get("message_id"):
+                    mids = [str(obj["message_id"]).strip()]
+        except Exception:
+            mids = []
+        try:
+            os.unlink(pfile)
+        except OSError:
+            pass
+    cleared = 0
+    for mid in mids:
+        if _delete_seen_reaction_sync(cfg, mid, timeout=5.0, request_fn=request_fn):
+            cleared += 1
+    return cleared
+
+
+def write_typing_stop_signal(cfg, now_mono=None):
+    """Write monotonic timestamp to typing-stop.ts (0600) so daemon keepalive halts immediately."""
+    ts_val = time.monotonic() if now_mono is None else float(now_mono)
+    try:
+        atomic_write_private(_typing_stop_path(cfg), f"{ts_val:.6f}\n".encode("utf-8"), mode=0o600)
+        return ts_val
+    except OSError:
+        return ts_val
+
+
+def read_typing_stop_signal(cfg):
+    pfile = _typing_stop_path(cfg)
+    if not pfile or not os.path.isfile(pfile):
+        return 0.0
+    try:
+        raw = open(pfile, "r", encoding="utf-8").read().strip()
+        return float(raw) if raw else 0.0
+    except Exception:
+        return 0.0
+
+
+def signal_reply_cleanup(cfg, request_fn=None, now_mono=None):
+    """Stop active typing keepalive and clear any pending 👀 read receipt."""
+    write_typing_stop_signal(cfg, now_mono=now_mono)
+    return clear_pending_seen(cfg, request_fn=request_fn)
+
+
+class TypingKeepalive:
+    """Single lightweight background typing-keepalive loop (every 7s, hard 75s safety ceiling)."""
+
+    def __init__(self, interval_s=TYPING_KEEPALIVE_INTERVAL_S, max_secs=TYPING_KEEPALIVE_MAX_S, typing_fn=None):
+        self.interval_s = max(0.02, float(interval_s))
+        self.max_secs = max(self.interval_s, float(max_secs))
+        self._typing_fn = typing_fn
+        self._lock = threading.Lock()
+        self._wake = threading.Event()
+        self._active = False
+        self._cfg = None
+        self._started_mono = 0.0
+        self._last_fire_mono = 0.0
+        self._thread = None
+
+    def _fire(self, cfg):
+        try:
+            if self._typing_fn is not None:
+                self._typing_fn(cfg)
+            else:
+                trigger_typing(cfg, timeout=2.5, background=False)
+        except Exception:
+            pass
+
+    def start_or_reset(self, cfg):
+        now_m = time.monotonic()
+        with self._lock:
+            self._cfg = cfg
+            self._started_mono = now_m
+            self._last_fire_mono = now_m
+            self._active = True
+            need_thread = self._thread is None or not self._thread.is_alive()
+            if need_thread:
+                self._thread = threading.Thread(target=self._run, name="discord-typing-keepalive", daemon=True)
+                self._thread.start()
+            self._wake.set()
+        # Immediate first typing indicator (non-blocking)
+        if self._typing_fn is not None:
+            self._fire(cfg)
+        else:
+            trigger_typing(cfg, timeout=2.5, background=True)
+
+    def stop(self):
+        with self._lock:
+            self._active = False
+            self._wake.set()
+
+    @property
+    def active(self):
+        with self._lock:
+            return self._active
+
+    def _run(self):
+        poll_step = min(0.25, max(0.01, self.interval_s / 4.0))
+        while True:
+            self._wake.wait(poll_step)
+            self._wake.clear()
+            fire_cfg = None
+            with self._lock:
+                if not self._active or self._cfg is None:
+                    return
+                now_m = time.monotonic()
+                if (now_m - self._started_mono) >= self.max_secs:
+                    self._active = False
+                    return
+                if read_typing_stop_signal(self._cfg) >= self._started_mono:
+                    self._active = False
+                    return
+                if (now_m - self._last_fire_mono) >= self.interval_s:
+                    self._last_fire_mono = now_m
+                    fire_cfg = self._cfg
+            if fire_cfg is not None:
+                self._fire(fire_cfg)
 
 
 def build_send_extra_payload(reply_to=None, embeds=None):
@@ -1907,6 +2163,8 @@ def process_gateway_message(
     download_media=True,
     notify_fn=None,
     typing_fn=None,
+    seen_fn=None,
+    typing_keepalive=None,
     bang_reply_fn=None,
     runtime_state=None,
     async_bang=False,
@@ -1966,8 +2224,15 @@ def process_gateway_message(
         )
         return {"action": "bang_command", "command": bang_cmd, "result": bres, "record": record}
 
-    # Instant typing indicator (<150ms, non-blocking) so syuan sees "typing..." right away
-    if typing_fn is not None:
+    # Instant 👀 read receipt + continuous typing keepalive (non-blocking, fail-safe)
+    if seen_fn is not None:
+        seen_fn(cfg, record["id"])
+    else:
+        trigger_seen_receipt(cfg, record["id"], background=True)
+
+    if typing_keepalive is not None:
+        typing_keepalive.start_or_reset(cfg)
+    elif typing_fn is not None:
         typing_fn(cfg)
     else:
         trigger_typing(cfg, background=True)
@@ -2262,6 +2527,7 @@ def cmd_send(args, cfg):
         sent_records.append(rec)
 
     merge_history_records(sent_records, cfg["history_file"])
+    signal_reply_cleanup(cfg)
     _island_toast("out", text, len(sent_img_files), len(sent_aud_files), len(sent_doc_files))
     out_obj = {
         "ok": True,
@@ -2439,6 +2705,7 @@ def cmd_speak(args, cfg):
             "source": "speak",
         }
         merge_history_records([rec], cfg["history_file"])
+        signal_reply_cleanup(cfg)
         _island_toast("out", f"[voice] {text}", 0, 0)
 
     if opts["also_text"]:
@@ -2605,6 +2872,14 @@ def cmd_sync(args, cfg):
     return 0
 
 
+def cmd_typing_stop(args, cfg):
+    """Stop active typing keepalive and clear any pending 👀 read receipt (e.g. intentional silence)."""
+    ensure_data_dirs(cfg)
+    cleared = signal_reply_cleanup(cfg)
+    print(json.dumps({"ok": True, "typing_stopped": True, "cleared_seen": cleared}, ensure_ascii=False))
+    return 0
+
+
 def cmd_health(args, cfg):
     """Deep health check CLI for chief-discord daemon & inbox (exit 0 healthy, 1 unhealthy)."""
     as_json = "--json" in args
@@ -2713,6 +2988,7 @@ def cmd_daemon(cfg):
     last_seq = None
     backoff = 2.0
     hb = HeartbeatTracker(max_missed_acks=MAX_MISSED_HEARTBEAT_ACKS)
+    keepalive = TypingKeepalive(interval_s=TYPING_KEEPALIVE_INTERVAL_S, max_secs=TYPING_KEEPALIVE_MAX_S)
     health_file = cfg.get("health_file") or os.path.join(cfg["data_dir"], "health.json")
 
     runtime_state = {
@@ -2875,6 +3151,7 @@ def cmd_daemon(cfg):
                         res = process_gateway_message(
                             d,
                             cfg,
+                            typing_keepalive=keepalive,
                             runtime_state=runtime_state,
                             async_bang=True,
                         )
@@ -2884,6 +3161,17 @@ def cmd_daemon(cfg):
                                 runtime_state["messages_in"] += 1
                             elif act == "bang_command":
                                 runtime_state["bang_commands"] += 1
+                            elif act == "recorded_only_bot":
+                                bot_uid = str(runtime_state.get("bot_user_id") or "")
+                                msg_uid = str(((d.get("author") or {}).get("id")) or "")
+                                if bot_uid and msg_uid == bot_uid:
+                                    keepalive.stop()
+                                    threading.Thread(
+                                        target=clear_pending_seen,
+                                        args=(cfg,),
+                                        name="discord-seen-clear",
+                                        daemon=True,
+                                    ).start()
                             _flush_health()
                             log_info(f"MESSAGE_CREATE id={d.get('id')} action={act}")
                     elif ev == "MESSAGE_REACTION_ADD" and isinstance(d, dict):
@@ -2921,6 +3209,7 @@ def cmd_daemon(cfg):
                 time.sleep(0.25)
             backoff = min(60.0, backoff * 2.0)
 
+    keepalive.stop()
     runtime_state["state"] = "STOPPED"
     _flush_health()
     return 0
@@ -2946,6 +3235,8 @@ def cmd_selftest():
             "inbox_file": os.path.join(td, "inbox.jsonl"),
             "inbox_cursor": os.path.join(td, "inbox.cursor"),
             "health_file": os.path.join(td, "health.json"),
+            "pending_seen_file": os.path.join(td, "pending-seen.json"),
+            "typing_stop_file": os.path.join(td, "typing-stop.ts"),
             "target": "assistant:1.1",
         }
         ensure_data_dirs(cfg)
@@ -3465,6 +3756,94 @@ def cmd_selftest():
         h_lag = evaluate_health(cfg, now_ts=lag_now, service_state="active", check_pid=True)
         assert h_lag["ok"] is False and h_lag["reasons"] and all("unread inbox lag" in r for r in h_lag["reasons"]), h_lag
 
+        # 15. Live Presence: Instant 👀 read receipt + auto-clear + continuous typing keepalive (positive + negative)
+        if os.path.exists(cfg["pending_seen_file"]):
+            os.unlink(cfg["pending_seen_file"])
+        seen_ops = []
+        def mock_seen_req(method, url, token, timeout=5.0):
+            seen_ops.append((method, url))
+            return True
+
+        # Positive: human message triggers 👀 PUT + continuous typing keepalive ticks; stop signal clears 👀 & halts keepalive
+        ka_ticks = []
+        ka = TypingKeepalive(interval_s=0.05, max_secs=2.0, typing_fn=lambda c: ka_ticks.append(time.monotonic()))
+        r_pres = process_gateway_message({
+            "id": "3001",
+            "channel_id": cfg["channel_id"],
+            "author": {"id": "333", "global_name": "syuan", "username": "syuan", "bot": False},
+            "content": "please run a long check",
+            "timestamp": "2026-12-16T00:45:00+08:00",
+        }, cfg, download_media=False, notify_fn=mock_notify,
+            seen_fn=lambda c, mid: trigger_seen_receipt(c, mid, background=False, request_fn=mock_seen_req),
+            typing_keepalive=ka)
+        assert r_pres["action"] == "enqueued_inbox"
+        assert len(seen_ops) == 1 and seen_ops[0][0] == "PUT" and "/3001/reactions/%F0%9F%91%80/@me" in seen_ops[0][1], seen_ops
+        assert os.path.isfile(cfg["pending_seen_file"])
+        time.sleep(0.16)
+        assert len(ka_ticks) >= 2 and ka.active, f"Expected >=2 keepalive typing ticks, got {len(ka_ticks)}"
+
+        # Stop signal / reply cleanup clears 👀 via DELETE and halts keepalive cleanly
+        cleared_n = signal_reply_cleanup(cfg, request_fn=mock_seen_req)
+        assert cleared_n == 1, cleared_n
+        assert len(seen_ops) == 2 and seen_ops[1][0] == "DELETE" and "/3001/reactions/%F0%9F%91%80/@me" in seen_ops[1][1], seen_ops
+        assert not os.path.exists(cfg["pending_seen_file"])
+        time.sleep(0.08)
+        assert not ka.active, "Keepalive must stop immediately after typing-stop.ts signal"
+        ticks_after_stop = len(ka_ticks)
+        time.sleep(0.10)
+        assert len(ka_ticks) == ticks_after_stop, "No further typing ticks allowed after stop"
+
+        # Negative 1: Hard ceiling stops keepalive automatically even without reply
+        ka_cap_ticks = []
+        ka_cap = TypingKeepalive(interval_s=0.04, max_secs=0.14, typing_fn=lambda c: ka_cap_ticks.append(time.monotonic()))
+        ka_cap.start_or_reset(cfg)
+        time.sleep(0.26)
+        assert not ka_cap.active, "Keepalive must halt automatically at hard max_secs ceiling"
+        assert 1 <= len(ka_cap_ticks) <= 5, ka_cap_ticks
+
+        # Negative 2: HTTP 403 on reaction endpoint fails gracefully without breaking inbox enqueue or typing
+        def mock_403(method, url, token, timeout=5.0):
+            raise urllib.error.HTTPError(url, 403, "Missing Permissions", {}, None)
+        t_403_calls = []
+        r_403 = process_gateway_message({
+            "id": "3002",
+            "channel_id": cfg["channel_id"],
+            "author": {"id": "333", "global_name": "syuan", "username": "syuan", "bot": False},
+            "content": "still deliver even if reaction 403",
+            "timestamp": "2026-12-16T00:46:00+08:00",
+        }, cfg, download_media=False, notify_fn=mock_notify,
+            seen_fn=lambda c, mid: trigger_seen_receipt(c, mid, background=False, request_fn=mock_403),
+            typing_fn=lambda c: t_403_calls.append(1))
+        assert r_403["action"] == "enqueued_inbox" and len(t_403_calls) == 1
+        clear_pending_seen(cfg, request_fn=mock_403)
+
+        # Negative 3: Bang command (!ping) and bot messages NEVER trigger 👀 or typing keepalive
+        neg_seen = []
+        neg_ka_ticks = []
+        neg_ka = TypingKeepalive(interval_s=0.05, max_secs=0.5, typing_fn=lambda c: neg_ka_ticks.append(1))
+        r_b_neg = process_gateway_message({
+            "id": "3003",
+            "channel_id": cfg["channel_id"],
+            "author": {"id": "333", "global_name": "syuan", "username": "syuan", "bot": False},
+            "content": "!ping",
+            "timestamp": "2026-12-16T00:47:00+08:00",
+        }, cfg, download_media=False, notify_fn=mock_notify,
+            seen_fn=lambda c, mid: neg_seen.append(mid),
+            typing_keepalive=neg_ka,
+            bang_reply_fn=_capture_bang, runtime_state=mock_runtime)
+        assert r_b_neg["action"] == "bang_command"
+        r_bot_neg = process_gateway_message({
+            "id": "3004",
+            "channel_id": cfg["channel_id"],
+            "author": {"id": "222", "username": "ChiefBot", "bot": True},
+            "content": "bot message",
+            "timestamp": "2026-12-16T00:47:05+08:00",
+        }, cfg, download_media=False, notify_fn=mock_notify,
+            seen_fn=lambda c, mid: neg_seen.append(mid),
+            typing_keepalive=neg_ka)
+        assert r_bot_neg["action"] == "recorded_only_bot"
+        assert len(neg_seen) == 0 and len(neg_ka_ticks) == 0 and not neg_ka.active
+
     print(json.dumps({
         "ok": True,
         "selftest": "PASS",
@@ -3475,6 +3854,7 @@ def cmd_selftest():
             "anti_loop_bot_and_webhook_excluded_from_inbox",
             "silent_inbox_jsonl_enqueue_voice_docs_reply_to_zero_tmux_send_keys",
             "zero_llm_bang_commands_excluded_from_inbox_and_cold_catppuccin_embeds",
+            "discord_emoji_reactions_intake_and_anti_bot_guard",
             "debug_embed_secret_redaction",
             "history_merge_dedup_both_sides_audio_and_files",
             "secret_redaction",
@@ -3484,6 +3864,7 @@ def cmd_selftest():
             "outbound_reply_to_payload_and_validation",
             "heartbeat_tracker_zombie_2_missed_acks",
             "deep_health_check_pass_stale_ack_and_inbox_lag_fail",
+            "live_presence_seen_receipt_auto_clear_and_typing_keepalive_ceiling",
         ],
     }, ensure_ascii=False))
     return 0
@@ -3495,7 +3876,7 @@ def main():
         print(
             "Usage: chief-discord.py <send [--file PATH ...] [--reply-to MSG_ID] [--stdin | TEXT] | "
             "speak [--engine auto|gemini|edge] [--gemini-voice V] [--style S] [--voice V] [--rate R] [--pitch P] [--also-text] [--stdin | TEXT] | "
-            "health [--json] | history [N] [--json] | sync [N] | install-token --stdin | install-gemini-key --stdin [--voice V] | daemon | --selftest>",
+            "typing-stop | health [--json] | history [N] [--json] | sync [N] | install-token --stdin | install-gemini-key --stdin [--voice V] | daemon | --selftest>",
             file=sys.stderr,
         )
         return 1
@@ -3509,6 +3890,8 @@ def main():
         return cmd_send(args[1:], cfg)
     if sub == "speak":
         return cmd_speak(args[1:], cfg)
+    if sub == "typing-stop":
+        return cmd_typing_stop(args[1:], cfg)
     if sub == "health":
         return cmd_health(args[1:], cfg)
     if sub == "history":
