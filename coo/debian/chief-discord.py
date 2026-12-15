@@ -15,6 +15,7 @@ import os
 import random
 import re
 import select
+import shutil
 import signal
 import socket
 import ssl
@@ -33,6 +34,10 @@ DEFAULT_WEBHOOK_FILE = os.path.join(HOME, ".config", "hermes", "chief-discord-we
 DEFAULT_META_FILE = os.path.join(HOME, ".config", "hermes", "chief-discord.meta")
 DEFAULT_ENV_FILE = os.path.join(HOME, ".config", "hermes", "chief-discord.env")
 DEFAULT_DATA_DIR = os.path.join(HOME, ".local", "share", "chief-discord")
+DEFAULT_TTS_BIN = os.path.join(DEFAULT_DATA_DIR, "tts-venv", "bin", "edge-tts")
+DEFAULT_TTS_VOICE = "zh-TW-HsiaoChenNeural"
+DEFAULT_TTS_RATE = "+8%"
+DISCORD_FLAG_VOICE_MESSAGE = 1 << 13  # 8192
 DEFAULT_TMUX_ENGINE = os.path.join(HOME, ".config", "debian", "tmux-ai-engine.py")
 DEFAULT_TARGET = "assistant:1.1"
 DEFAULT_SERVICE_NAME = "chief-discord.service"
@@ -490,7 +495,11 @@ def discord_json_request(method, url, token=None, payload=None, timeout=15):
         raise RuntimeError(f"Request failed: {redact_secrets(e)}") from None
 
 
-def build_multipart_body(payload_dict, file_paths):
+def build_multipart_body(payload_dict, file_specs):
+    """Build multipart/form-data body.
+
+    file_specs items can be either a file path str or (file_path, override_filename, override_ctype).
+    """
     boundary = f"----ChiefDiscord{os.getpid()}{random.randint(100000, 999999)}"
     parts = []
 
@@ -503,9 +512,13 @@ def build_multipart_body(payload_dict, file_paths):
         + b"\r\n"
     )
 
-    for idx, fpath in enumerate(file_paths):
-        fname = os.path.basename(fpath)
-        ctype = mimetypes.guess_type(fname)[0] or "application/octet-stream"
+    for idx, spec in enumerate(file_specs):
+        if isinstance(spec, tuple):
+            fpath, fname, ctype = spec
+        else:
+            fpath = spec
+            fname = os.path.basename(fpath)
+            ctype = mimetypes.guess_type(fname)[0] or "application/octet-stream"
         with open(fpath, "rb") as f:
             fbytes = f.read()
         parts.append(
@@ -520,12 +533,12 @@ def build_multipart_body(payload_dict, file_paths):
     return boundary, b"".join(parts)
 
 
-def discord_send_request(url, token, content, file_paths=None, timeout=30):
+def discord_send_request(url, token, content, file_paths=None, timeout=30, extra_payload=None):
     headers = {"User-Agent": DISCORD_USER_AGENT}
     if token:
         headers["Authorization"] = f"Bot {token}"
 
-    payload = {}
+    payload = dict(extra_payload) if isinstance(extra_payload, dict) else {}
     if content:
         payload["content"] = content
 
@@ -550,6 +563,101 @@ def discord_send_request(url, token, content, file_paths=None, timeout=30):
         raise RuntimeError(f"HTTP {e.code}: {redact_secrets(err_body[:240])}") from None
     except Exception as e:
         raise RuntimeError(f"Send failed: {redact_secrets(e)}") from None
+
+
+# -----------------------------------------------------------------------------
+# Native Discord Voice Message Synthesis & Waveform (edge-tts + ffmpeg opus)
+# -----------------------------------------------------------------------------
+def compute_pcm_waveform_and_duration(pcm_s16le, sample_rate=8000, max_bins=256):
+    """Compute real duration_secs and Discord 256-byte peak-amplitude base64 waveform from s16le mono PCM."""
+    n_samples = len(pcm_s16le) // 2
+    if n_samples <= 0 or sample_rate <= 0:
+        return 0.0, base64.b64encode(bytes([0])).decode("ascii")
+
+    duration_secs = round(n_samples / float(sample_rate), 2)
+    samples = struct.unpack(f"<{n_samples}h", pcm_s16le[: n_samples * 2])
+    bins = min(max_bins, max(1, n_samples))
+    peaks = []
+    for i in range(bins):
+        lo = (i * n_samples) // bins
+        hi = ((i + 1) * n_samples) // bins
+        if hi <= lo:
+            hi = lo + 1
+        peak = max(abs(s) for s in samples[lo:hi])
+        peaks.append(peak)
+
+    max_peak = max(peaks) if peaks else 0
+    scale = max(max_peak, 1)
+    # Slight perceptual boost (sqrt curve) so normal speech renders rich visible bars
+    wave = bytearray()
+    for p in peaks:
+        norm = (p / float(scale)) ** 0.7 if max_peak > 0 else 0.0
+        wave.append(max(0, min(255, int(round(norm * 255.0)))))
+    return duration_secs, base64.b64encode(bytes(wave)).decode("ascii")
+
+
+def build_voice_message_payload(duration_secs, waveform_b64, filename="voice-message.ogg"):
+    """Build Discord native IS_VOICE_MESSAGE (flags=8192) payload_json (content MUST be omitted/empty)."""
+    return {
+        "flags": DISCORD_FLAG_VOICE_MESSAGE,
+        "attachments": [
+            {
+                "id": 0,
+                "filename": filename,
+                "duration_secs": round(max(0.01, float(duration_secs)), 2),
+                "waveform": str(waveform_b64),
+            }
+        ],
+    }
+
+
+def synthesize_discord_voice_ogg(text, ogg_path, voice=DEFAULT_TTS_VOICE, rate=DEFAULT_TTS_RATE, tts_bin=None):
+    """Synthesize text via edge-tts, transcode to 48kHz mono Opus OGG, and return (duration_secs, waveform_b64)."""
+    exe = tts_bin or (DEFAULT_TTS_BIN if os.path.isfile(DEFAULT_TTS_BIN) else shutil.which("edge-tts"))
+    if not exe or not os.path.isfile(exe):
+        raise RuntimeError(f"edge-tts binary not found (expected {DEFAULT_TTS_BIN})")
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("ffmpeg not found in PATH")
+
+    mp3_path = ogg_path + ".src.mp3"
+    try:
+        r_tts = subprocess.run(
+            [exe, "--voice", voice, f"--rate={rate}", "--text", text, "--write-media", mp3_path],
+            capture_output=True, text=True, timeout=45,
+        )
+        if r_tts.returncode != 0 or not os.path.isfile(mp3_path) or os.path.getsize(mp3_path) == 0:
+            raise RuntimeError(f"edge-tts failed (rc={r_tts.returncode}): {(r_tts.stderr or r_tts.stdout).strip()[:200]}")
+
+        r_enc = subprocess.run(
+            [
+                ffmpeg, "-y", "-loglevel", "error", "-i", mp3_path,
+                "-c:a", "libopus", "-b:a", "32k", "-ar", "48000", "-ac", "1", "-vbr", "on",
+                ogg_path,
+            ],
+            capture_output=True, text=True, timeout=30,
+        )
+        if r_enc.returncode != 0 or not os.path.isfile(ogg_path) or os.path.getsize(ogg_path) == 0:
+            raise RuntimeError(f"ffmpeg opus encode failed: {r_enc.stderr.strip()[:200]}")
+
+        r_pcm = subprocess.run(
+            [
+                ffmpeg, "-loglevel", "error", "-i", ogg_path,
+                "-f", "s16le", "-acodec", "pcm_s16le", "-ac", "1", "-ar", "8000", "pipe:1",
+            ],
+            capture_output=True, timeout=20,
+        )
+        if r_pcm.returncode != 0 or not r_pcm.stdout:
+            raise RuntimeError("ffmpeg PCM decode failed for waveform calculation")
+
+        dur_s, wave_b64 = compute_pcm_waveform_and_duration(r_pcm.stdout, sample_rate=8000, max_bins=256)
+        return dur_s, wave_b64
+    finally:
+        try:
+            if os.path.exists(mp3_path):
+                os.unlink(mp3_path)
+        except OSError:
+            pass
 
 
 # -----------------------------------------------------------------------------
@@ -947,6 +1055,127 @@ def cmd_send(args, cfg):
         "via": "bot" if use_bot else "webhook",
         "chunks": len(sent_records),
         "message_ids": [r["id"] for r in sent_records],
+    }, ensure_ascii=False))
+    return 0
+
+
+def cmd_speak(args, cfg):
+    """Synthesize Taiwanese Mandarin speech and post a native Discord voice message (flags=8192) to #chief."""
+    voice = DEFAULT_TTS_VOICE
+    rate = DEFAULT_TTS_RATE
+    also_text = False
+    use_stdin = False
+    pos = []
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok == "--voice" and i + 1 < len(args):
+            voice = args[i + 1].strip()
+            i += 2
+        elif tok.startswith("--voice="):
+            voice = tok.split("=", 1)[1].strip()
+            i += 1
+        elif tok == "--rate" and i + 1 < len(args):
+            rate = args[i + 1].strip()
+            i += 2
+        elif tok.startswith("--rate="):
+            rate = tok.split("=", 1)[1].strip()
+            i += 1
+        elif tok == "--also-text":
+            also_text = True
+            i += 1
+        elif tok == "--stdin":
+            use_stdin = True
+            i += 1
+        elif tok.startswith("-"):
+            print(f"Error: unknown option '{tok}'", file=sys.stderr)
+            return 1
+        else:
+            pos.append(tok)
+            i += 1
+
+    text = sys.stdin.read() if use_stdin else " ".join(pos)
+    text = re.sub(r"\s+", " ", (text or "").strip())
+    if not text:
+        print("Error: spoken text required (pass TEXT or --stdin)", file=sys.stderr)
+        return 1
+
+    use_bot = bool(cfg["token"] and cfg["channel_id"])
+    if not use_bot and not cfg["webhook_url"]:
+        print("Error: neither DISCORD_BOT_TOKEN+DISCORD_CHANNEL_ID nor webhook is configured", file=sys.stderr)
+        return 1
+
+    ensure_data_dirs(cfg)
+    with tempfile.TemporaryDirectory(prefix="chief-tts-") as td:
+        ogg_path = os.path.join(td, "voice-message.ogg")
+        try:
+            duration_secs, waveform_b64 = synthesize_discord_voice_ogg(text, ogg_path, voice=voice, rate=rate)
+        except Exception as exc:
+            print(f"Error: TTS synthesis failed: {redact_secrets(exc)}", file=sys.stderr)
+            return 1
+
+        native_voice = False
+        via = "bot" if use_bot else "webhook"
+        resp = {}
+
+        if use_bot:
+            bot_url = f"{DISCORD_API}/channels/{cfg['channel_id']}/messages"
+            voice_payload = build_voice_message_payload(duration_secs, waveform_b64, filename="voice-message.ogg")
+            try:
+                _, resp = discord_send_request(
+                    bot_url,
+                    cfg["token"],
+                    content="",
+                    file_paths=[(ogg_path, "voice-message.ogg", "audio/ogg")],
+                    extra_payload=voice_payload,
+                )
+                native_voice = True
+            except Exception as exc:
+                log_info(f"native voice message rejected ({redact_secrets(exc)}); falling back to audio attachment")
+                _, resp = discord_send_request(
+                    bot_url,
+                    cfg["token"],
+                    content="",
+                    file_paths=[(ogg_path, "voice-message.ogg", "audio/ogg")],
+                )
+        else:
+            sep = "&" if "?" in cfg["webhook_url"] else "?"
+            wh_url = f"{cfg['webhook_url']}{sep}wait=true"
+            _, resp = discord_send_request(
+                wh_url,
+                None,
+                content="",
+                file_paths=[(ogg_path, "voice-message.ogg", "audio/ogg")],
+            )
+
+        mid = str((resp or {}).get("id") or f"local_{time.time_ns()}")
+        rec = {
+            "id": mid,
+            "ts": str((resp or {}).get("timestamp") or datetime.now().astimezone().isoformat(timespec="seconds")),
+            "author": "Chief",
+            "author_id": str(((resp or {}).get("author") or {}).get("id") or ""),
+            "is_bot": True,
+            "is_webhook": not use_bot,
+            "channel_id": cfg["channel_id"],
+            "content": f"[voice] {text}",
+            "images": [],
+            "audio": [],
+            "source": "speak",
+        }
+        merge_history_records([rec], cfg["history_file"])
+        _island_toast("out", f"[voice] {text}", 0, 0)
+
+    if also_text:
+        cmd_send([text], cfg)
+
+    print(json.dumps({
+        "ok": True,
+        "via": via,
+        "native_voice": native_voice,
+        "voice": voice,
+        "rate": rate,
+        "duration_secs": duration_secs,
+        "message_id": mid,
     }, ensure_ascii=False))
     return 0
 
@@ -1450,6 +1679,26 @@ def cmd_selftest():
         p_txt_img = format_island_preview("in", "看截圖", 1, 0)
         assert p_txt_img == "Discord <- 看截圖 +img", p_txt_img
 
+        # 9. Native Discord voice message waveform + payload + empty-text rejection
+        import math
+        pcm_samples = [int(20000 * math.sin(2.0 * math.pi * 440.0 * i / 8000.0)) for i in range(8000)]
+        pcm_bytes = struct.pack(f"<{len(pcm_samples)}h", *pcm_samples)
+        dur_s, wave_b64 = compute_pcm_waveform_and_duration(pcm_bytes, sample_rate=8000, max_bins=256)
+        wave_raw = base64.b64decode(wave_b64)
+        assert abs(dur_s - 1.0) < 0.02 and len(wave_raw) == 256 and max(wave_raw) >= 200, (dur_s, len(wave_raw), max(wave_raw))
+
+        # Negative: empty PCM buffer never crashes
+        dur_z, wave_z = compute_pcm_waveform_and_duration(b"", sample_rate=8000)
+        assert dur_z == 0.0 and len(base64.b64decode(wave_z)) == 1
+
+        vp = build_voice_message_payload(dur_s, wave_b64)
+        assert vp["flags"] == 8192 and "content" not in vp
+        assert vp["attachments"][0]["id"] == 0 and vp["attachments"][0]["filename"] == "voice-message.ogg"
+        assert vp["attachments"][0]["waveform"] == wave_b64 and vp["attachments"][0]["duration_secs"] == dur_s
+
+        # Negative: speak rejects empty text cleanly (rc=1)
+        assert cmd_speak([], cfg) == 1
+
     print(json.dumps({
         "ok": True,
         "selftest": "PASS",
@@ -1462,6 +1711,7 @@ def cmd_selftest():
             "history_merge_dedup_both_sides_and_audio",
             "secret_redaction",
             "island_preview_sanitization_cjk_images_and_voice",
+            "voice_waveform_payload_and_empty_text_guard",
         ],
     }, ensure_ascii=False))
     return 0
@@ -1472,6 +1722,7 @@ def main():
     if not args or args[0] in ("-h", "--help", "help"):
         print(
             "Usage: chief-discord.py <send [--file PATH ...] [--stdin | TEXT] | "
+            "speak [--voice VOICE] [--rate RATE] [--also-text] [--stdin | TEXT] | "
             "history [N] [--json] | sync [N] | install-token --stdin | daemon | --selftest>",
             file=sys.stderr,
         )
@@ -1484,6 +1735,8 @@ def main():
     cfg = load_config()
     if sub == "send":
         return cmd_send(args[1:], cfg)
+    if sub == "speak":
+        return cmd_speak(args[1:], cfg)
     if sub == "history":
         return cmd_history(args[1:], cfg)
     if sub == "sync":
