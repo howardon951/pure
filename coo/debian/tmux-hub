@@ -1677,6 +1677,30 @@ if os.path.isdir(pure_deb):
     ])
     results.append(("Sync", "PASS" if rc_d == 0 else "WARN", "~/pure sync", "identical" if rc_d == 0 else "diff detected"))
 
+# 6. Global agent rules SSOT check (4 harnesses symlinked to ~/pure master; no ~/.gemini/GEMINI.md duplicate)
+rules_master = os.path.realpath(os.path.join(home, "pure/coo/gemini/plugins/syuan-core/rules/AGENTS.md"))
+rule_targets = [
+    ("gemini", os.path.join(home, ".gemini/config/plugins/syuan-core/rules/AGENTS.md")),
+    ("claude", os.path.join(home, ".claude/CLAUDE.md")),
+    ("home", os.path.join(home, "CLAUDE.md")),
+    ("codex", os.path.join(home, ".codex/AGENTS.md")),
+]
+bad_rules = []
+if not os.path.isfile(rules_master):
+    bad_rules.append("master-missing")
+else:
+    for r_lbl, r_path in rule_targets:
+        if not os.path.islink(r_path) or os.path.realpath(r_path) != rules_master:
+            bad_rules.append(r_lbl)
+if os.path.lexists(os.path.join(home, ".gemini/GEMINI.md")):
+    bad_rules.append("GEMINI.md-dup")
+results.append((
+    "Rules",
+    "PASS" if not bad_rules else "FAIL",
+    "global agent rules",
+    f"{len(rule_targets)}/{len(rule_targets)} linked to ~/pure" if not bad_rules else f"drift: {', '.join(bad_rules)}",
+))
+
 fails = sum(1 for _, lv, _, _ in results if lv == "FAIL")
 warns = sum(1 for _, lv, _, _ in results if lv == "WARN")
 passes = sum(1 for _, lv, _, _ in results if lv == "PASS")

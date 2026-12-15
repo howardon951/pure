@@ -52,6 +52,7 @@ DEFAULT_GEMINI_STYLE = (
 DISCORD_FLAG_VOICE_MESSAGE = 1 << 13  # 8192
 DEFAULT_TMUX_ENGINE = os.path.join(HOME, ".config", "debian", "tmux-ai-engine.py")
 DEFAULT_TMUX_HUB = os.path.join(HOME, ".config", "debian", "tmux-hub")
+DEFAULT_LEAD_RADAR = os.path.join(HOME, "hermes", "scripts", "lead-radar.py")
 DEFAULT_ENGINE_ERROR_LOG = os.path.join(HOME, ".local", "state", "tmux-ai", "errors.log")
 DEFAULT_TARGET = "assistant:1.1"
 DEFAULT_SERVICE_NAME = "chief-discord.service"
@@ -152,6 +153,7 @@ def redact_secrets(text):
         if sec in out:
             out = out.replace(sec, "[REDACTED]")
     out = re.sub(r"https://(?:ptb\.|canary\.)?discord(?:app)?\.com/api/webhooks/\S+", "[REDACTED_WEBHOOK]", out)
+    out = re.sub(r"/interactions/\d+/[^/\s]+/callback", "/interactions/[ID]/[REDACTED]/callback", out)
     out = re.sub(r"Bot\s+[A-Za-z0-9._-]{20,}", "Bot [REDACTED]", out)
     out = re.sub(r"AIza[0-9A-Za-z_-]{20,}", "[REDACTED_GEMINI_KEY]", out)
     out = re.sub(r"([?&]key=)[^&\s]+", r"\1[REDACTED]", out)
@@ -214,6 +216,7 @@ def load_config(data_dir=None, meta_file=None, env_file=None, webhook_file=None,
         "DISCORD_BOT_TOKEN",
         "DISCORD_CHANNEL_ID",
         "DISCORD_GUILD_ID",
+        "DISCORD_OWNER_USER_ID",
         "DISCORD_ALLOWED_USER_IDS",
         "CHIEF_DISCORD_TARGET",
         "GEMINI_API_KEY",
@@ -254,6 +257,7 @@ def load_config(data_dir=None, meta_file=None, env_file=None, webhook_file=None,
         "gemini_env_file": g_path,
         "channel_id": merged.get("DISCORD_CHANNEL_ID", "").strip(),
         "guild_id": merged.get("DISCORD_GUILD_ID", "").strip(),
+        "owner_user_id": merged.get("DISCORD_OWNER_USER_ID", "").strip(),
         "allowed_user_ids": allowed_ids,
         "webhook_url": webhook_url,
         "webhook_file": w_path,
@@ -1336,8 +1340,87 @@ class TypingKeepalive:
                 self._fire(fire_cfg)
 
 
-def build_send_extra_payload(reply_to=None, embeds=None):
-    """Build Discord extra_payload for outbound message_reference (reply threading) and/or embeds."""
+BUTTON_STYLE_MAP = {
+    "primary": 1,
+    "secondary": 2,
+    "success": 3,
+    "danger": 4,
+    "link": 5,
+}
+LEAD_MARK_ACTIONS = ("sent", "replied", "won", "skip", "vendor")
+
+
+def parse_button_spec(spec):
+    """Parse --button 'label|style|custom_id' (or 'label|link||url' / 'label|link|url') into a Discord button dict."""
+    raw = str(spec or "").strip()
+    if not raw or "|" not in raw:
+        raise ValueError(f"invalid --button spec '{spec}' (expected 'label|style|custom_id')")
+    parts = [p.strip() for p in raw.split("|")]
+    if len(parts) < 3 or len(parts) > 4:
+        raise ValueError(f"invalid --button spec '{spec}' (expected 3 or 4 pipe-separated fields)")
+    label = parts[0]
+    style_name = parts[1].lower()
+    if not label or len(label) > 80:
+        raise ValueError(f"button label must be 1..80 chars in '{spec}'")
+    if style_name not in BUTTON_STYLE_MAP:
+        raise ValueError(f"invalid button style '{parts[1]}' (allowed: primary, secondary, success, danger, link)")
+    style_int = BUTTON_STYLE_MAP[style_name]
+    if style_name == "link":
+        url = parts[3] if len(parts) == 4 else parts[2]
+        if not url or not url.startswith(("https://", "http://")):
+            raise ValueError(f"link button requires http(s) URL in '{spec}'")
+        return {"type": 2, "style": style_int, "label": label, "url": url}
+    if len(parts) != 3:
+        raise ValueError(f"non-link button expects exactly 3 fields 'label|style|custom_id' in '{spec}'")
+    custom_id = parts[2]
+    if not custom_id or len(custom_id) > 100:
+        raise ValueError(f"button custom_id must be 1..100 chars in '{spec}'")
+    return {"type": 2, "style": style_int, "label": label, "custom_id": custom_id}
+
+
+def build_button_components(button_specs):
+    """Wrap parsed button dicts into Discord Action Rows (type=1, max 5 buttons/row, max 5 rows)."""
+    buttons = [parse_button_spec(s) if isinstance(s, str) else dict(s) for s in (button_specs or [])]
+    if not buttons:
+        return []
+    if len(buttons) > 25:
+        raise ValueError(f"Discord allows at most 25 buttons (5 rows x 5), got {len(buttons)}")
+    rows = []
+    for i in range(0, len(buttons), 5):
+        rows.append({"type": 1, "components": buttons[i : i + 5]})
+    return rows
+
+
+def validate_components_payload(components):
+    if not isinstance(components, list) or not components or len(components) > 5:
+        raise ValueError("components must be a non-empty JSON list of 1..5 Action Rows")
+    for idx, row in enumerate(components):
+        if not isinstance(row, dict) or row.get("type") != 1:
+            raise ValueError(f"components[{idx}] must be an Action Row object with type=1")
+        inner = row.get("components")
+        if not isinstance(inner, list) or not inner or len(inner) > 5:
+            raise ValueError(f"components[{idx}].components must contain 1..5 components")
+    return components
+
+
+def build_panel_payload():
+    """Build cold Catppuccin Mocha quick-action panel embed + 3 native modal buttons (ZERO orange)."""
+    embed = {
+        "title": "✦ Chief 快捷操作面板",
+        "description": "點下面按鈕直接開原生表單，填完就自動送進後台處理",
+        "color": EMBED_COLOR_SKY,
+        "footer": {"text": "LivePilot · native Discord modal panel"},
+    }
+    components = build_button_components([
+        "🚀 開通新客戶|primary|modal:onboard_client",
+        "📝 記客戶報價|secondary|modal:lead_note:manual",
+        "⚡ 派發後台任務|secondary|modal:quick_task",
+    ])
+    return embed, components
+
+
+def build_send_extra_payload(reply_to=None, embeds=None, components=None):
+    """Build Discord extra_payload for outbound message_reference (reply threading), embeds, and/or components."""
     extra = {}
     rid = str(reply_to or "").strip()
     if rid:
@@ -1348,6 +1431,8 @@ def build_send_extra_payload(reply_to=None, embeds=None):
         extra["allowed_mentions"] = {"replied_user": False}
     if embeds:
         extra["embeds"] = list(embeds)
+    if components:
+        extra["components"] = list(components)
     return extra
 
 
@@ -2043,8 +2128,11 @@ def append_inbox_message(record, inbox_file):
     }
     if record.get("reply_to"):
         compact["reply_to"] = record["reply_to"]
-    for extra_k in ("kind", "emoji", "target_message_id", "target_preview"):
-        if record.get(extra_k) not in (None, ""):
+    for extra_k in (
+        "kind", "emoji", "target_message_id", "target_preview",
+        "event_type", "custom_id", "label", "message_id", "fields",
+    ):
+        if record.get(extra_k) not in (None, "", {}):
             compact[extra_k] = record[extra_k]
     line = (json.dumps(compact, ensure_ascii=False) + "\n").encode("utf-8")
     fd = os.open(inbox_file, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
@@ -2155,6 +2243,511 @@ def process_gateway_reaction(data, cfg, bot_user_id=None, notify_fn=None):
         "ok": True,
         "inbox_record": inbox_rec,
     }
+
+
+# -----------------------------------------------------------------------------
+# Native Discord Interactive Buttons & Modals (Gateway INTERACTION_CREATE)
+# -----------------------------------------------------------------------------
+def _text_input_row(custom_id, label, style=1, required=True, placeholder="", value=""):
+    comp = {
+        "type": 4,
+        "custom_id": custom_id,
+        "style": int(style),  # 1=Short, 2=Paragraph
+        "label": label[:45],
+        "required": bool(required),
+    }
+    if placeholder:
+        comp["placeholder"] = placeholder[:100]
+    if value:
+        comp["value"] = str(value)[:4000]
+    return {"type": 1, "components": [comp]}
+
+
+def build_modal_callback(custom_id):
+    """Build Discord interaction callback type 9 (MODAL) for known modal:* custom_ids."""
+    cid = str(custom_id or "").strip()
+    if cid == "modal:onboard_client":
+        return {
+            "type": 9,
+            "data": {
+                "custom_id": cid,
+                "title": "開通新客戶（LivePilot）",
+                "components": [
+                    _text_input_row("sid", "客戶代號", style=1, required=True, placeholder="s03（禁止 s01）"),
+                    _text_input_row("label", "客戶稱呼／暱稱", style=1, required=True, placeholder="例如 西野"),
+                    _text_input_row("trial_hours", "試用時數", style=1, required=False, value="48"),
+                    _text_input_row("price_note", "報價／節點備註", style=1, required=False, placeholder="例如 ¥380 種子價 / LightNode 台北二"),
+                ],
+            },
+        }
+    if cid.startswith("modal:lead_note"):
+        parts = cid.split(":", 2)
+        target = parts[2].strip() if len(parts) >= 3 else "manual"
+        prefill_target = "" if (not target or target.lower() == "manual") else target
+        return {
+            "type": 9,
+            "data": {
+                "custom_id": cid,
+                "title": "記錄客戶報價／跟進",
+                "components": [
+                    _text_input_row(
+                        "target", "客戶 ID 或暱稱", style=1, required=True,
+                        placeholder="例如 西野 或 user_id", value=prefill_target,
+                    ),
+                    _text_input_row(
+                        "status", "狀態", style=1, required=False,
+                        value="replied", placeholder="replied / sent / won / skip",
+                    ),
+                    _text_input_row(
+                        "note", "報價／跟進備註", style=2, required=True,
+                        placeholder="例如 問獨享多少，已報 ¥380",
+                    ),
+                ],
+            },
+        }
+    if cid == "modal:quick_task":
+        return {
+            "type": 9,
+            "data": {
+                "custom_id": cid,
+                "title": "派發後台任務",
+                "components": [
+                    _text_input_row("target", "目標專案／Worker", style=1, required=False, placeholder="hermes / livepilot / janenut / system"),
+                    _text_input_row("brief", "任務說明", style=2, required=True, placeholder="想做什麼直接寫"),
+                ],
+            },
+        }
+    # Generic modal fallback for custom modal:* ids
+    return {
+        "type": 9,
+        "data": {
+            "custom_id": cid,
+            "title": "表單輸入",
+            "components": [
+                _text_input_row("note", "內容", style=2, required=True, placeholder="請輸入內容"),
+            ],
+        },
+    }
+
+
+def extract_modal_fields(interaction_data):
+    """Parse submitted field values cleanly from Discord MODAL_SUBMIT data.components[*].components[*]."""
+    fields = {}
+    rows = (interaction_data or {}).get("components") or []
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        for comp in row.get("components") or []:
+            if not isinstance(comp, dict):
+                continue
+            fid = str(comp.get("custom_id") or "").strip()
+            if fid:
+                fields[fid] = str(comp.get("value") or "").strip()
+    return fields
+
+
+def _find_button_label(components, custom_id):
+    for row in (components or []):
+        if not isinstance(row, dict):
+            continue
+        for comp in row.get("components") or []:
+            if isinstance(comp, dict) and str(comp.get("custom_id") or "") == custom_id:
+                return str(comp.get("label") or "").strip()
+    return ""
+
+
+def _clone_components(components):
+    return json.loads(json.dumps(components)) if components else []
+
+
+def _update_generic_components(orig_components, clicked_id):
+    """Mark clicked button '✓ <label>' (success) and disable non-link buttons to prevent double-clicks."""
+    rows = _clone_components(orig_components)
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        for comp in row.get("components") or []:
+            if not isinstance(comp, dict) or comp.get("type") != 2:
+                continue
+            if comp.get("style") == 5:  # Link buttons stay clickable
+                continue
+            cid = str(comp.get("custom_id") or "")
+            if cid == clicked_id:
+                lbl = str(comp.get("label") or "").lstrip("✓ ").strip()
+                comp["label"] = f"✓ {lbl}"[:80] if lbl else "✓ Done"
+                comp["style"] = 3  # success
+            comp["disabled"] = True
+    return rows
+
+
+def _update_lead_components(orig_components, clicked_id, action, ok=True):
+    """Update lead action buttons on MESSAGE_COMPONENT click while preserving follow-up buttons on 'sent'."""
+    rows = _clone_components(orig_components)
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        for comp in row.get("components") or []:
+            if not isinstance(comp, dict) or comp.get("type") != 2:
+                continue
+            if comp.get("style") == 5:
+                continue
+            cid = str(comp.get("custom_id") or "")
+            if cid == clicked_id:
+                lbl = str(comp.get("label") or "").lstrip("✓⏳ ").strip()
+                if action == "rewrite":
+                    comp["label"] = "⏳ 正在重寫..."
+                    comp["style"] = 2
+                elif ok:
+                    comp["label"] = f"✓ {lbl}"[:80] if lbl else f"✓ {action}"
+                    comp["style"] = 3
+                else:
+                    comp["label"] = f"! {lbl}"[:80] if lbl else f"! {action}"
+                    comp["style"] = 4
+                comp["disabled"] = True
+            elif action in ("won", "skip", "vendor"):
+                # Terminal lead statuses lock the other status buttons on that message
+                if cid.startswith("lead:"):
+                    comp["disabled"] = True
+            elif action == "sent":
+                # Keep replied & modal:lead_note buttons clickable after marking sent!
+                if cid.startswith("lead:sent:"):
+                    comp["disabled"] = True
+    return rows
+
+
+def send_interaction_callback(interaction_id, interaction_token, payload, timeout=5.0, callback_fn=None):
+    """ACK a Discord Gateway interaction via POST /interactions/{id}/{token}/callback (<3s target)."""
+    if callback_fn is not None:
+        return callback_fn(interaction_id, interaction_token, payload)
+    iid = str(interaction_id or "").strip()
+    itok = str(interaction_token or "").strip()
+    if not iid or not itok:
+        return False, "missing interaction id/token"
+    register_secret(itok)
+    url = f"{DISCORD_API}/interactions/{iid}/{itok}/callback"
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(
+        url,
+        data=body,
+        headers={
+            "User-Agent": DISCORD_USER_AGENT,
+            "Content-Type": "application/json",
+        },
+        method="POST",
+    )
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            return (200 <= resp.status < 300), f"HTTP {resp.status}"
+    except urllib.error.HTTPError as exc:
+        err_body = ""
+        try:
+            err_body = exc.read().decode("utf-8", errors="replace")[:180]
+        except Exception:
+            pass
+        return False, f"HTTP {exc.code}: {redact_secrets(err_body)}"
+    except Exception as exc:
+        return False, redact_secrets(exc)
+
+
+def _run_lead_radar_mark(target, status, note="", timeout=2.2):
+    """Safely invoke lead-radar.py mark via argv list (zero shell=True, strict timeout)."""
+    if not os.path.isfile(DEFAULT_LEAD_RADAR):
+        return False, "lead-radar.py not found"
+    cmd = [sys.executable, DEFAULT_LEAD_RADAR, "mark", str(target), str(status)]
+    if note:
+        cmd.extend(["--note", str(note)[:300]])
+    try:
+        r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+        out = (r.stdout or r.stderr or "").strip()
+        return (r.returncode == 0), redact_secrets(out[:200])
+    except Exception as exc:
+        return False, redact_secrets(exc)
+
+
+def process_gateway_interaction(
+    data,
+    cfg,
+    *,
+    bot_user_id=None,
+    callback_fn=None,
+    lead_mark_fn=None,
+    typing_keepalive=None,
+    notify_fn=None,
+):
+    """Process Discord Gateway INTERACTION_CREATE (type 3 button click & type 5 modal submit)."""
+    expected_ch = str(cfg.get("channel_id") or "").strip()
+    ev_ch = str(data.get("channel_id") or "").strip()
+    if not expected_ch or ev_ch != expected_ch:
+        return {"action": "ignored_channel", "channel_id": ev_ch}
+
+    member = data.get("member") if isinstance(data.get("member"), dict) else {}
+    user = member.get("user") if isinstance(member.get("user"), dict) else (
+        data.get("user") if isinstance(data.get("user"), dict) else {}
+    )
+    user_id = str(user.get("id") or "").strip()
+    if not user_id or bool(user.get("bot")) or (bot_user_id and user_id == str(bot_user_id).strip()):
+        return {"action": "ignored_bot", "user_id": user_id}
+
+    owner_id = str(cfg.get("owner_user_id") or "").strip()
+    if owner_id and user_id != owner_id:
+        return {"action": "ignored_unallowed_user", "user_id": user_id}
+    allowed = cfg.get("allowed_user_ids") or set()
+    if allowed and user_id not in allowed:
+        return {"action": "ignored_unallowed_user", "user_id": user_id}
+
+    author = str(
+        member.get("nick")
+        or user.get("global_name")
+        or user.get("username")
+        or "syuan"
+    ).strip() or "syuan"
+
+    ix_id = str(data.get("id") or "").strip()
+    ix_token = str(data.get("token") or "").strip()
+    ix_type = int(data.get("type") or 0)
+    ix_data = data.get("data") if isinstance(data.get("data"), dict) else {}
+    custom_id = str(ix_data.get("custom_id") or "").strip()
+    msg_obj = data.get("message") if isinstance(data.get("message"), dict) else {}
+    msg_id = str(msg_obj.get("id") or "").strip()
+    orig_components = msg_obj.get("components") if isinstance(msg_obj.get("components"), list) else []
+    now_iso = datetime.now().astimezone().isoformat(timespec="seconds")
+
+    ensure_data_dirs(cfg)
+    mark_fn = lead_mark_fn or _run_lead_radar_mark
+
+    # Interaction Type 3: MESSAGE_COMPONENT (Button click)
+    if ix_type == 3:
+        label = _find_button_label(orig_components, custom_id) or custom_id
+
+        # Route A: modal:* -> ACK immediately with type 9 (MODAL popup)
+        if custom_id.startswith("modal:"):
+            modal_payload = build_modal_callback(custom_id)
+            ok_cb, info_cb = send_interaction_callback(ix_id, ix_token, modal_payload, callback_fn=callback_fn)
+            return {
+                "action": "opened_modal",
+                "ok": ok_cb,
+                "custom_id": custom_id,
+                "callback_payload": modal_payload,
+                "callback_info": info_cb,
+            }
+
+        # Route B: lead:<action>:<user_id>
+        if custom_id.startswith("lead:"):
+            parts = custom_id.split(":", 2)
+            action = parts[1].strip().lower() if len(parts) >= 2 else ""
+            target_uid = parts[2].strip() if len(parts) >= 3 else ""
+
+            if action in LEAD_MARK_ACTIONS and target_uid:
+                ok_mark, mark_info = mark_fn(target_uid, action, "")
+                updated_rows = _update_lead_components(orig_components, custom_id, action, ok=ok_mark)
+                cb_payload = {"type": 7, "data": {"components": updated_rows}}
+                ok_cb, info_cb = send_interaction_callback(ix_id, ix_token, cb_payload, callback_fn=callback_fn)
+
+                hist_rec = {
+                    "id": f"ix-{ix_id}",
+                    "ts": now_iso,
+                    "author": author,
+                    "author_id": user_id,
+                    "is_bot": False,
+                    "is_webhook": False,
+                    "channel_id": ev_ch,
+                    "content": f"[Lead {action}: {target_uid}] ({'ok' if ok_mark else mark_info})",
+                    "images": [],
+                    "audio": [],
+                    "files": [],
+                    "source": "interaction",
+                }
+                merge_history_records([hist_rec], cfg["history_file"])
+
+                # ONLY wake Chief (enqueue to inbox.jsonl) on replied or won; silent bookkeeping on sent/skip/vendor
+                if action in ("replied", "won"):
+                    if typing_keepalive is not None:
+                        typing_keepalive.start_or_reset(cfg)
+                    ev_rec = {
+                        "id": f"ix-{ix_id}",
+                        "ts": now_iso,
+                        "author": author,
+                        "content": f"[Button: {label}] ({custom_id})",
+                        "images": [],
+                        "audio": [],
+                        "files": [],
+                        "event_type": "button",
+                        "custom_id": custom_id,
+                        "label": label,
+                        "message_id": msg_id,
+                    }
+                    if notify_fn is not None:
+                        notify_fn("in", ev_rec["content"], 0, 0)
+                    else:
+                        _island_toast("in", ev_rec["content"], 0, 0, 0)
+                    inbox_rec = append_inbox_message(ev_rec, cfg["inbox_file"])
+                    return {
+                        "action": "lead_marked_and_enqueued",
+                        "ok": ok_cb,
+                        "mark_ok": ok_mark,
+                        "mark_info": mark_info,
+                        "custom_id": custom_id,
+                        "callback_payload": cb_payload,
+                        "inbox_record": inbox_rec,
+                    }
+                return {
+                    "action": "lead_marked_silent",
+                    "ok": ok_cb,
+                    "mark_ok": ok_mark,
+                    "mark_info": mark_info,
+                    "custom_id": custom_id,
+                    "callback_payload": cb_payload,
+                }
+
+            if action == "rewrite":
+                updated_rows = _update_lead_components(orig_components, custom_id, "rewrite", ok=True)
+                cb_payload = {"type": 7, "data": {"components": updated_rows}}
+                ok_cb, _ = send_interaction_callback(ix_id, ix_token, cb_payload, callback_fn=callback_fn)
+                if typing_keepalive is not None:
+                    typing_keepalive.start_or_reset(cfg)
+                ev_rec = {
+                    "id": f"ix-{ix_id}",
+                    "ts": now_iso,
+                    "author": author,
+                    "content": f"[Button: {label}] ({custom_id})",
+                    "images": [],
+                    "audio": [],
+                    "files": [],
+                    "event_type": "button",
+                    "custom_id": custom_id,
+                    "label": label,
+                    "message_id": msg_id,
+                }
+                if notify_fn is not None:
+                    notify_fn("in", ev_rec["content"], 0, 0)
+                else:
+                    _island_toast("in", ev_rec["content"], 0, 0, 0)
+                inbox_rec = append_inbox_message(ev_rec, cfg["inbox_file"])
+                return {
+                    "action": "enqueued_button",
+                    "ok": ok_cb,
+                    "custom_id": custom_id,
+                    "callback_payload": cb_payload,
+                    "inbox_record": inbox_rec,
+                }
+
+        # Route C: generic button click -> type 7 UPDATE_MESSAGE + typing keepalive + enqueue inbox
+        updated_rows = _update_generic_components(orig_components, custom_id)
+        cb_payload = {"type": 7, "data": {"components": updated_rows}}
+        ok_cb, _ = send_interaction_callback(ix_id, ix_token, cb_payload, callback_fn=callback_fn)
+        if typing_keepalive is not None:
+            typing_keepalive.start_or_reset(cfg)
+        ev_rec = {
+            "id": f"ix-{ix_id}",
+            "ts": now_iso,
+            "author": author,
+            "content": f"[Button: {label}] ({custom_id})",
+            "images": [],
+            "audio": [],
+            "files": [],
+            "event_type": "button",
+            "custom_id": custom_id,
+            "label": label,
+            "message_id": msg_id,
+        }
+        if notify_fn is not None:
+            notify_fn("in", ev_rec["content"], 0, 0)
+        else:
+            _island_toast("in", ev_rec["content"], 0, 0, 0)
+        inbox_rec = append_inbox_message(ev_rec, cfg["inbox_file"])
+        return {
+            "action": "enqueued_button",
+            "ok": ok_cb,
+            "custom_id": custom_id,
+            "callback_payload": cb_payload,
+            "inbox_record": inbox_rec,
+        }
+
+    # Interaction Type 5: MODAL_SUBMIT (Form submission)
+    if ix_type == 5:
+        raw_fields = extract_modal_fields(ix_data)
+        safe_fields = {k: redact_secrets(v) for k, v in raw_fields.items()}
+        embed_fields = [
+            {"name": k, "value": (v[:900] if v else "(empty)"), "inline": len(v) <= 40}
+            for k, v in safe_fields.items()
+        ]
+        summary_parts = [f"{k}={v[:80]}" for k, v in safe_fields.items() if v]
+        summary_str = " | ".join(summary_parts) if summary_parts else "(empty)"
+
+        if custom_id.startswith("modal:lead_note"):
+            target = raw_fields.get("target", "").strip()
+            st_val = (raw_fields.get("status") or "replied").strip().lower()
+            if st_val not in LEAD_MARK_ACTIONS:
+                st_val = "replied"
+            note_val = raw_fields.get("note", "").strip()
+            mark_ok = None
+            mark_info = ""
+            if target and target.lower() != "manual":
+                mark_ok, mark_info = mark_fn(target, st_val, note_val)
+            status_line = (
+                f"已寫入名單雷達（`{redact_secrets(target)}` → `{st_val}`）"
+                if mark_ok is True
+                else (
+                    f"已記錄並轉交大總管（名單庫未直接命中：`{redact_secrets(mark_info)[:100]}`）"
+                    if mark_ok is False
+                    else "已記錄並轉交大總管處理"
+                )
+            )
+            embed = {
+                "title": "✦ 客戶報價／跟進已記錄",
+                "description": status_line,
+                "color": EMBED_COLOR_TEAL,
+                "fields": embed_fields[:10],
+                "footer": {"text": f"by {author} · {custom_id}"},
+            }
+            cb_payload = {"type": 4, "data": {"embeds": [embed]}}
+            ok_cb, _ = send_interaction_callback(ix_id, ix_token, cb_payload, callback_fn=callback_fn)
+            content = f"[Modal {custom_id}] {summary_str}"
+        else:
+            title_map = {
+                "modal:onboard_client": "✦ 已收到開通新客戶表單",
+                "modal:quick_task": "✦ 已收到派發任務表單",
+            }
+            embed = {
+                "title": title_map.get(custom_id, f"✦ 已收到表單 ({custom_id})"),
+                "description": "已交給大總管處理中",
+                "color": EMBED_COLOR_SKY,
+                "fields": embed_fields[:10],
+                "footer": {"text": f"by {author} · {custom_id}"},
+            }
+            cb_payload = {"type": 4, "data": {"embeds": [embed]}}
+            ok_cb, _ = send_interaction_callback(ix_id, ix_token, cb_payload, callback_fn=callback_fn)
+            if typing_keepalive is not None:
+                typing_keepalive.start_or_reset(cfg)
+            content = f"[Modal {custom_id}] {summary_str}"
+
+        ev_rec = {
+            "id": f"ix-{ix_id}",
+            "ts": now_iso,
+            "author": author,
+            "content": content,
+            "images": [],
+            "audio": [],
+            "files": [],
+            "event_type": "modal_submit",
+            "custom_id": custom_id,
+            "fields": safe_fields,
+        }
+        if notify_fn is not None:
+            notify_fn("in", content, 0, 0)
+        else:
+            _island_toast("in", content, 0, 0, 0)
+        inbox_rec = append_inbox_message(ev_rec, cfg["inbox_file"])
+        return {
+            "action": "enqueued_modal_submit",
+            "ok": ok_cb,
+            "custom_id": custom_id,
+            "fields": safe_fields,
+            "callback_payload": cb_payload,
+            "inbox_record": inbox_rec,
+        }
+
+    return {"action": "ignored_interaction_type", "type": ix_type}
 
 
 def process_gateway_message(
@@ -2428,6 +3021,9 @@ class SimpleTLSWebSocket:
 # -----------------------------------------------------------------------------
 def cmd_send(args, cfg):
     files = []
+    buttons = []
+    components_json_raw = None
+    components_file = None
     use_stdin = False
     reply_to = None
     pos = []
@@ -2439,6 +3035,24 @@ def cmd_send(args, cfg):
             i += 2
         elif tok.startswith("--file="):
             files.append(os.path.abspath(os.path.expanduser(tok.split("=", 1)[1])))
+            i += 1
+        elif tok == "--button" and i + 1 < len(args):
+            buttons.append(args[i + 1])
+            i += 2
+        elif tok.startswith("--button="):
+            buttons.append(tok.split("=", 1)[1])
+            i += 1
+        elif tok == "--components-json" and i + 1 < len(args):
+            components_json_raw = args[i + 1]
+            i += 2
+        elif tok.startswith("--components-json="):
+            components_json_raw = tok.split("=", 1)[1]
+            i += 1
+        elif tok == "--components-file" and i + 1 < len(args):
+            components_file = os.path.abspath(os.path.expanduser(args[i + 1]))
+            i += 2
+        elif tok.startswith("--components-file="):
+            components_file = os.path.abspath(os.path.expanduser(tok.split("=", 1)[1]))
             i += 1
         elif tok == "--reply-to" and i + 1 < len(args):
             reply_to = args[i + 1].strip()
@@ -2458,6 +3072,20 @@ def cmd_send(args, cfg):
 
     if reply_to is not None and not reply_to.isdigit():
         print(f"Error: --reply-to requires a numeric Discord message ID, got '{reply_to}'", file=sys.stderr)
+        return 1
+
+    components = None
+    try:
+        if components_file is not None:
+            if not os.path.isfile(components_file):
+                raise ValueError(f"components file not found: {components_file}")
+            components = validate_components_payload(json.loads(open(components_file, "r", encoding="utf-8").read()))
+        elif components_json_raw is not None:
+            components = validate_components_payload(json.loads(components_json_raw))
+        elif buttons:
+            components = build_button_components(buttons)
+    except Exception as exc:
+        print(f"Error: invalid button/components spec: {exc}", file=sys.stderr)
         return 1
 
     text = sys.stdin.read() if use_stdin else " ".join(pos)
@@ -2498,8 +3126,12 @@ def cmd_send(args, cfg):
     ]
     sent_records = []
     for idx, chunk in enumerate(chunks):
-        chunk_files = files if idx == len(chunks) - 1 else []
-        extra = build_send_extra_payload(reply_to=reply_to) if (idx == 0 and reply_to and use_bot) else None
+        is_last = idx == len(chunks) - 1
+        chunk_files = files if is_last else []
+        extra = build_send_extra_payload(
+            reply_to=(reply_to if (idx == 0 and reply_to and use_bot) else None),
+            components=(components if (is_last and components and use_bot) else None),
+        ) or None
         _, resp = discord_send_request(url, token, chunk, file_paths=chunk_files, extra_payload=extra)
         if isinstance(resp, dict) and resp.get("id"):
             rec, _ = normalize_discord_message(
@@ -2872,6 +3504,27 @@ def cmd_sync(args, cfg):
     return 0
 
 
+def cmd_panel(args, cfg):
+    """Post the cold-Catppuccin native quick-action button panel to #chief."""
+    if not (cfg.get("token") and cfg.get("channel_id")):
+        print("Error: DISCORD_BOT_TOKEN + DISCORD_CHANNEL_ID required for interactive panel", file=sys.stderr)
+        return 1
+    embed, components = build_panel_payload()
+    extra = build_send_extra_payload(embeds=[embed], components=components)
+    url = f"{DISCORD_API}/channels/{cfg['channel_id']}/messages"
+    _, resp = discord_send_request(url, cfg["token"], "", extra_payload=extra)
+    mid = str((resp or {}).get("id") or "")
+    ensure_data_dirs(cfg)
+    if mid:
+        rec, _ = normalize_discord_message(
+            resp, cfg["media_dir"], source="panel", download_media=False, history_file=cfg["history_file"]
+        )
+        merge_history_records([rec], cfg["history_file"])
+    signal_reply_cleanup(cfg)
+    print(json.dumps({"ok": True, "panel": True, "message_id": mid}, ensure_ascii=False))
+    return 0
+
+
 def cmd_typing_stop(args, cfg):
     """Stop active typing keepalive and clear any pending 👀 read receipt (e.g. intentional silence)."""
     ensure_data_dirs(cfg)
@@ -3189,6 +3842,27 @@ def cmd_daemon(cfg):
                                 f"MESSAGE_REACTION_ADD msg={d.get('message_id')} "
                                 f"emoji={(d.get('emoji') or {}).get('name')} action={act}"
                             )
+                    elif ev == "INTERACTION_CREATE" and isinstance(d, dict):
+                        def _handle_ix(ix_payload=d):
+                            try:
+                                res = process_gateway_interaction(
+                                    ix_payload,
+                                    cfg,
+                                    bot_user_id=runtime_state.get("bot_user_id"),
+                                    typing_keepalive=keepalive,
+                                )
+                                act = res.get("action")
+                                if act != "ignored_channel":
+                                    if act in ("enqueued_button", "enqueued_modal_submit", "lead_marked_and_enqueued"):
+                                        runtime_state["messages_in"] += 1
+                                    _flush_health()
+                                    log_info(
+                                        f"INTERACTION_CREATE type={ix_payload.get('type')} "
+                                        f"custom_id={(ix_payload.get('data') or {}).get('custom_id')} action={act}"
+                                    )
+                            except Exception as ix_exc:
+                                log_info(f"INTERACTION_CREATE error: {redact_secrets(ix_exc)}")
+                        threading.Thread(target=_handle_ix, name="discord-interaction", daemon=True).start()
 
         except Exception as exc:
             err_s = redact_secrets(exc)
@@ -3844,6 +4518,147 @@ def cmd_selftest():
         assert r_bot_neg["action"] == "recorded_only_bot"
         assert len(neg_seen) == 0 and len(neg_ka_ticks) == 0 and not neg_ka.active
 
+        # 16. Native Interactive Buttons + Modals + Gateway INTERACTION_CREATE (positive + negative)
+        # Positive 16a: --button builder produces valid Discord Action Rows (auto-wrapping >5 into 2 rows + link button)
+        rows_btn = build_button_components([
+            "Approve|primary|act:ok",
+            "Cancel|danger|act:no",
+            "Done|success|act:done",
+            "Info|secondary|act:info",
+            "Docs|link||https://example.com/docs",
+            "Row2|primary|act:row2",
+        ])
+        assert len(rows_btn) == 2 and rows_btn[0]["type"] == 1 and len(rows_btn[0]["components"]) == 5
+        assert len(rows_btn[1]["components"]) == 1 and rows_btn[0]["components"][4]["url"] == "https://example.com/docs"
+        panel_emb, panel_comp = build_panel_payload()
+        assert panel_emb["color"] == EMBED_COLOR_SKY and len(panel_comp[0]["components"]) == 3
+        assert [b["custom_id"] for b in panel_comp[0]["components"]] == [
+            "modal:onboard_client", "modal:lead_note:manual", "modal:quick_task",
+        ]
+
+        # Negative 16b: malformed --button spec rejected with non-zero exit
+        assert cmd_send(["--button", "broken-no-pipes", "hi"], cfg) == 1
+        assert cmd_send(["--button", "bad|invalidstyle|id1", "hi"], cfg) == 1
+        assert cmd_send(["--button", "badlink|link||ftp://nope", "hi"], cfg) == 1
+
+        # Positive 16c: INTERACTION_CREATE type 3 modal:onboard_client -> type 9 MODAL callback with 4 inputs
+        cb_log = []
+        def mock_cb(iid, itok, payload):
+            cb_log.append((iid, itok, payload))
+            return True, "HTTP 204"
+        r_modal_open = process_gateway_interaction({
+            "id": "9001", "token": "ix_secret_tok_1", "type": 3,
+            "channel_id": cfg["channel_id"],
+            "member": {"user": {"id": "333", "global_name": "syuan", "bot": False}},
+            "data": {"custom_id": "modal:onboard_client", "component_type": 2},
+            "message": {"id": "8001", "components": panel_comp},
+        }, cfg, bot_user_id="222", callback_fn=mock_cb, notify_fn=mock_notify)
+        assert r_modal_open["action"] == "opened_modal" and r_modal_open["ok"] is True
+        assert cb_log[-1][2]["type"] == 9 and len(cb_log[-1][2]["data"]["components"]) == 4
+
+        # Positive 16d: lead:sent:<uid> invokes lead-mark handler + emits type 7 UPDATE_MESSAGE WITHOUT waking Chief
+        lead_row_orig = build_button_components([
+            "✅ 已私訊|success|lead:sent:uid_abc",
+            "💬 對方已回|primary|lead:replied:uid_abc",
+            "📝 記備註|secondary|modal:lead_note:uid_abc",
+            "🔄 重寫|secondary|lead:rewrite:uid_abc",
+        ])
+        mark_calls = []
+        inbox_before_ix = len([ln for ln in open(cfg["inbox_file"], encoding="utf-8") if ln.strip()])
+        r_lead_sent = process_gateway_interaction({
+            "id": "9002", "token": "ix_secret_tok_2", "type": 3,
+            "channel_id": cfg["channel_id"],
+            "member": {"user": {"id": "333", "global_name": "syuan", "bot": False}},
+            "data": {"custom_id": "lead:sent:uid_abc", "component_type": 2},
+            "message": {"id": "8002", "components": lead_row_orig},
+        }, cfg, bot_user_id="222", callback_fn=mock_cb,
+            lead_mark_fn=lambda t, s, n="": (mark_calls.append((t, s, n)), (True, "ok"))[1],
+            notify_fn=mock_notify)
+        assert r_lead_sent["action"] == "lead_marked_silent" and mark_calls == [("uid_abc", "sent", "")]
+        cb7_sent = cb_log[-1][2]
+        assert cb7_sent["type"] == 7
+        sent_btns = cb7_sent["data"]["components"][0]["components"]
+        assert sent_btns[0]["disabled"] is True and sent_btns[0]["label"].startswith("✓")
+        assert not sent_btns[1].get("disabled") and not sent_btns[2].get("disabled"), "replied & note stay clickable!"
+        inbox_after_sent = len([ln for ln in open(cfg["inbox_file"], encoding="utf-8") if ln.strip()])
+        assert inbox_after_sent == inbox_before_ix, "lead:sent must NOT wake Chief in inbox.jsonl"
+
+        # Positive 16e: lead:rewrite:<uid> & generic button emit type 7 AND enqueue to inbox.jsonl
+        r_rewrite = process_gateway_interaction({
+            "id": "9003", "token": "ix_secret_tok_3", "type": 3,
+            "channel_id": cfg["channel_id"],
+            "member": {"user": {"id": "333", "global_name": "syuan", "bot": False}},
+            "data": {"custom_id": "lead:rewrite:uid_abc", "component_type": 2},
+            "message": {"id": "8002", "components": lead_row_orig},
+        }, cfg, bot_user_id="222", callback_fn=mock_cb, notify_fn=mock_notify)
+        assert r_rewrite["action"] == "enqueued_button" and cb_log[-1][2]["type"] == 7
+        assert r_rewrite["inbox_record"]["id"] == "ix-9003" and r_rewrite["inbox_record"]["event_type"] == "button"
+        assert cb_log[-1][2]["data"]["components"][0]["components"][3]["label"] == "⏳ 正在重寫..."
+
+        gen_rows = build_button_components(["Deploy Now|primary|ops:deploy", "Abort|danger|ops:abort"])
+        r_gen = process_gateway_interaction({
+            "id": "9004", "token": "ix_secret_tok_4", "type": 3,
+            "channel_id": cfg["channel_id"],
+            "member": {"user": {"id": "333", "global_name": "syuan", "bot": False}},
+            "data": {"custom_id": "ops:deploy", "component_type": 2},
+            "message": {"id": "8003", "components": gen_rows},
+        }, cfg, bot_user_id="222", callback_fn=mock_cb, notify_fn=mock_notify)
+        assert r_gen["action"] == "enqueued_button" and cb_log[-1][2]["type"] == 7
+        assert all(b.get("disabled") for b in cb_log[-1][2]["data"]["components"][0]["components"])
+        assert r_gen["inbox_record"]["content"] == "[Button: Deploy Now] (ops:deploy)"
+
+        # Positive 16f: MODAL_SUBMIT (type 5) parses fields, redacts secrets, emits cold-Catppuccin type 4 embed & enqueues
+        fake_modal_sec = "AIzaSyFAKE_MODAL_SECRET_KEY_1234567890"
+        register_secret(fake_modal_sec)
+        r_msub = process_gateway_interaction({
+            "id": "9005", "token": "ix_secret_tok_5", "type": 5,
+            "channel_id": cfg["channel_id"],
+            "member": {"user": {"id": "333", "global_name": "syuan", "bot": False}},
+            "data": {
+                "custom_id": "modal:onboard_client",
+                "components": [
+                    {"type": 1, "components": [{"type": 4, "custom_id": "sid", "value": "s03"}]},
+                    {"type": 1, "components": [{"type": 4, "custom_id": "label", "value": "西野"}]},
+                    {"type": 1, "components": [{"type": 4, "custom_id": "price_note", "value": f"¥380 key={fake_modal_sec}"}]},
+                ],
+            },
+        }, cfg, bot_user_id="222", callback_fn=mock_cb, notify_fn=mock_notify)
+        assert r_msub["action"] == "enqueued_modal_submit"
+        cb4 = cb_log[-1][2]
+        assert cb4["type"] == 4 and cb4["data"]["embeds"][0]["color"] in cold_colors
+        cb4_dump = json.dumps(cb4, ensure_ascii=False)
+        assert fake_modal_sec not in cb4_dump and "[REDACTED" in cb4_dump and ("fab" + "387") not in cb4_dump.lower()
+        assert r_msub["inbox_record"]["event_type"] == "modal_submit" and r_msub["inbox_record"]["fields"]["sid"] == "s03"
+
+        # Negative 16g: failing lead-mark subprocess degrades gracefully without crashing
+        r_lead_fail = process_gateway_interaction({
+            "id": "9006", "token": "ix_secret_tok_6", "type": 3,
+            "channel_id": cfg["channel_id"],
+            "member": {"user": {"id": "333", "global_name": "syuan", "bot": False}},
+            "data": {"custom_id": "lead:skip:uid_missing", "component_type": 2},
+            "message": {"id": "8004", "components": lead_row_orig},
+        }, cfg, bot_user_id="222", callback_fn=mock_cb,
+            lead_mark_fn=lambda t, s, n="": (False, "lead not found"),
+            notify_fn=mock_notify)
+        assert r_lead_fail["action"] == "lead_marked_silent" and r_lead_fail["mark_ok"] is False
+
+        # Negative 16h: wrong channel_id & bot user interactions strictly rejected
+        r_ix_wrong_ch = process_gateway_interaction({
+            "id": "9007", "token": "ix_tok_7", "type": 3,
+            "channel_id": "999999999999999999",
+            "member": {"user": {"id": "333", "bot": False}},
+            "data": {"custom_id": "ops:deploy"},
+        }, cfg, bot_user_id="222", callback_fn=mock_cb)
+        assert r_ix_wrong_ch["action"] == "ignored_channel"
+
+        r_ix_bot = process_gateway_interaction({
+            "id": "9008", "token": "ix_tok_8", "type": 3,
+            "channel_id": cfg["channel_id"],
+            "member": {"user": {"id": "222", "bot": True}},
+            "data": {"custom_id": "ops:deploy"},
+        }, cfg, bot_user_id="222", callback_fn=mock_cb)
+        assert r_ix_bot["action"] == "ignored_bot"
+
     print(json.dumps({
         "ok": True,
         "selftest": "PASS",
@@ -3865,6 +4680,7 @@ def cmd_selftest():
             "heartbeat_tracker_zombie_2_missed_acks",
             "deep_health_check_pass_stale_ack_and_inbox_lag_fail",
             "live_presence_seen_receipt_auto_clear_and_typing_keepalive_ceiling",
+            "native_buttons_modals_interaction_create_and_security_guards",
         ],
     }, ensure_ascii=False))
     return 0
@@ -3874,8 +4690,8 @@ def main():
     args = sys.argv[1:]
     if not args or args[0] in ("-h", "--help", "help"):
         print(
-            "Usage: chief-discord.py <send [--file PATH ...] [--reply-to MSG_ID] [--stdin | TEXT] | "
-            "speak [--engine auto|gemini|edge] [--gemini-voice V] [--style S] [--voice V] [--rate R] [--pitch P] [--also-text] [--stdin | TEXT] | "
+            "Usage: chief-discord.py <send [--button 'label|style|custom_id' ...] [--components-json JSON | --components-file PATH] [--file PATH ...] [--reply-to MSG_ID] [--stdin | TEXT] | "
+            "panel | speak [--engine auto|gemini|edge] [--gemini-voice V] [--style S] [--voice V] [--rate R] [--pitch P] [--also-text] [--stdin | TEXT] | "
             "typing-stop | health [--json] | history [N] [--json] | sync [N] | install-token --stdin | install-gemini-key --stdin [--voice V] | daemon | --selftest>",
             file=sys.stderr,
         )
@@ -3888,6 +4704,8 @@ def main():
     cfg = load_config()
     if sub == "send":
         return cmd_send(args[1:], cfg)
+    if sub == "panel":
+        return cmd_panel(args[1:], cfg)
     if sub == "speak":
         return cmd_speak(args[1:], cfg)
     if sub == "typing-stop":
