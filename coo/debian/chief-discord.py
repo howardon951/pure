@@ -1725,36 +1725,31 @@ def build_progress_embed(title, state, detail="", steps=None, step_done=0, elaps
     elif total:
         done_n = min(done_n, total)
 
-    pct = int(round((done_n * 100) / total)) if total else 0
     if total:
-        author_name = f"{meta['icon']} {meta['label']} · {done_n}/{total}（{pct}%）"
+        author_name = f"{meta['icon']} {meta['label']} · {done_n}/{total}"
     else:
         author_name = f"{meta['icon']} {meta['label']}"
 
-    desc_lines = []
+    sections = []
     if step_list:
-        filled = max(0, min(10, int(round((done_n * 10) / total))))
-        bar = "█" * filled + "░" * (10 - filled)
-        desc_lines.append(f"`{bar}` **{pct}%**")
-        desc_lines.append("")
+        step_lines = []
         for idx, st_txt in enumerate(step_list):
             if st == "done" or idx < done_n:
-                desc_lines.append(f"✅ ~~{st_txt}~~")
+                step_lines.append(f"✅  {st_txt}")
             elif idx == done_n:
                 if st == "failed":
-                    desc_lines.append(f"❌ **{st_txt}**")
+                    step_lines.append(f"❌  **{st_txt}**")
                 elif st == "verifying":
-                    desc_lines.append(f"🔎 **{st_txt}**")
+                    step_lines.append(f"🔎  **{st_txt}**")
                 else:
-                    desc_lines.append(f"⚡ **{st_txt}**")
+                    step_lines.append(f"⚡  **{st_txt}**")
             else:
-                desc_lines.append(f"▫️ {st_txt}")
+                step_lines.append(f"▫️  {st_txt}")
+        sections.append("\n\n".join(step_lines))
 
     detail_lines = [f"> {ln.strip()}" for ln in str(detail or "").splitlines() if ln.strip()]
     if detail_lines:
-        if desc_lines:
-            desc_lines.append("")
-        desc_lines.extend(detail_lines)
+        sections.append("\n".join(detail_lines))
 
     now_hms = datetime.now().astimezone().strftime("%H:%M:%S")
     if elapsed_s is not None and float(elapsed_s) >= 0:
@@ -1767,7 +1762,7 @@ def build_progress_embed(title, state, detail="", steps=None, step_done=0, elaps
     return {
         "author": {"name": author_name[:256]},
         "title": clean_title[:256],
-        "description": ("\n".join(desc_lines) or f"{meta['icon']} {meta['label']}")[:4000],
+        "description": ("\n\n".join(sections) or f"{meta['icon']} {meta['label']}")[:4000],
         "color": meta["color"],
         "footer": {"text": footer_text},
     }
@@ -5924,29 +5919,31 @@ def cmd_selftest():
         start_emb = prog_sent[0][1]["embeds"][0]
         assert start_emb["color"] == EMBED_COLOR_BLUE and start_emb["color"] != FORBIDDEN_ORANGE_COLOR
         assert start_emb["title"] == "升級 Discord UI 引擎" and not _has_button_emoji(start_emb["title"])
-        assert start_emb["author"]["name"] == "⚡ 進行中 · 0/3（0%）"
-        assert "`░░░░░░░░░░` **0%**" in start_emb["description"]
-        assert "⚡ **寫入程式碼**" in start_emb["description"]
-        assert "▫️ 跑自測" in start_emb["description"] and "▫️ 重啟驗證" in start_emb["description"]
+        assert start_emb["author"]["name"] == "⚡ 進行中 · 0/3"
+        assert "█" not in start_emb["description"] and "░" not in start_emb["description"]
+        assert "~~" not in start_emb["description"]
+        assert "%" not in start_emb["author"]["name"] and "%" not in start_emb["description"]
+        exp_start_steps = ("⚡  **寫入程式碼**", "▫️  跑自測", "▫️  重啟驗證")
+        assert "\n\n".join(exp_start_steps) in start_emb["description"]
         assert "\n\n> 正在實作動態表單與選單" in start_emb["description"]
         assert start_emb["footer"]["text"].startswith("耗時 0s · ") and start_emb["footer"]["text"].endswith(" 更新")
         assert "state=" not in start_emb["footer"]["text"]
 
-        for st_name, expected_color, step_n, exp_author, exp_bar, exp_step_lines in (
+        for st_name, expected_color, step_n, exp_author, exp_step_lines in (
             (
                 "verifying", EMBED_COLOR_LAV, 1,
-                "🔎 獨立驗收中 · 1/3（33%）", "`███░░░░░░░` **33%**",
-                ("✅ ~~寫入程式碼~~", "🔎 **跑自測**", "▫️ 重啟驗證"),
+                "🔎 獨立驗收中 · 1/3",
+                ("✅  寫入程式碼", "🔎  **跑自測**", "▫️  重啟驗證"),
             ),
             (
                 "done", EMBED_COLOR_TEAL, 3,
-                "✅ 已完成 · 3/3（100%）", "`██████████` **100%**",
-                ("✅ ~~寫入程式碼~~", "✅ ~~跑自測~~", "✅ ~~重啟驗證~~"),
+                "✅ 已完成 · 3/3",
+                ("✅  寫入程式碼", "✅  跑自測", "✅  重啟驗證"),
             ),
             (
                 "failed", EMBED_COLOR_PINK, 1,
-                "❌ 執行失敗 · 1/3（33%）", "`███░░░░░░░` **33%**",
-                ("✅ ~~寫入程式碼~~", "❌ **跑自測**", "▫️ 重啟驗證"),
+                "❌ 執行失敗 · 1/3",
+                ("✅  寫入程式碼", "❌  **跑自測**", "▫️  重啟驗證"),
             ),
         ):
             assert cmd_progress([
@@ -5959,9 +5956,10 @@ def cmd_selftest():
             assert emb_u["color"] == expected_color and emb_u["color"] != FORBIDDEN_ORANGE_COLOR
             assert emb_u["title"] == "升級 Discord UI 引擎" and "[" not in emb_u["title"]
             assert emb_u["author"]["name"] == exp_author
-            assert exp_bar in emb_u["description"]
-            for s_ln in exp_step_lines:
-                assert s_ln in emb_u["description"], f"missing '{s_ln}' in {emb_u['description']}"
+            assert "█" not in emb_u["description"] and "░" not in emb_u["description"]
+            assert "~~" not in emb_u["description"]
+            assert "%" not in emb_u["author"]["name"] and "%" not in emb_u["description"]
+            assert "\n\n".join(exp_step_lines) in emb_u["description"], f"missing airy steps in {emb_u['description']}"
             assert f"\n\n> 進度：{st_name}" in emb_u["description"]
             assert "耗時 " in emb_u["footer"]["text"] and emb_u["footer"]["text"].endswith(" 更新")
             assert "state=" not in emb_u["footer"]["text"]
