@@ -46,7 +46,7 @@ These baseline rules apply to **every** agent (Chief and workers) across **every
 
 ## 3. Operational Defaults (Overridable by syuan)
 - **Live Stream Protection**: Default to checking offline status before production deploys, service restarts, or LivePilot update publishing (especially Taipei 20:00–05:00). If syuan explicitly orders a live deploy/override after seeing live state, execute immediately.
-- **Terminal / UI Taste**: Cold Catppuccin Mocha palette (`#cba6f7` / `#b4befe` / `#89dceb` / `#89b4fa` / `#94e2d5`) — **zero orange (`#fab387`)**, and use only glyphs verified present in target fonts (no unverified Nerd Font PUA `U+E000..U+F8FF`).
+- **Terminal / UI Taste**: Cold Catppuccin Mocha palette (`#cba6f7` / `#b4befe` / `#89dceb` / `#89b4fa` / `#94e2d5`) — **zero orange (`#fab387`)**, and use only glyphs verified present in target fonts (no unverified Nerd Font PUA `U+E000..U+F8FF`). Discord interactive buttons use plain clean text with zero emojis (and skip rarely used modal forms).
 
 ## 4. Multi-Agent Coordination & Lean Delegation (v4)
 - **Active Turn-In (Mandatory for tmux workers)**: Upon finishing, blocking, or needing input:

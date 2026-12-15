@@ -1403,8 +1403,22 @@ def validate_components_payload(components):
     return components
 
 
+BUTTON_EMOJI_RE = re.compile(
+    r"[\u2300-\u23ff\u2600-\u27bf\U0001f000-\U0001faff\ufe0f\u200d✓✔✗✘]"
+)
+
+
+def _strip_button_emojis(label):
+    """Strip emojis/dingbats/checkmarks from a button label to guarantee clean plain text."""
+    return " ".join(BUTTON_EMOJI_RE.sub("", str(label or "")).split()).strip()
+
+
+def _has_button_emoji(label):
+    return bool(BUTTON_EMOJI_RE.search(str(label or "")))
+
+
 def build_panel_payload():
-    """Build cold Catppuccin Mocha quick-action panel embed + 3 native modal buttons (ZERO orange)."""
+    """Build cold Catppuccin Mocha quick-action panel embed + 2 lean plain-text modal buttons (ZERO emojis, ZERO orange)."""
     embed = {
         "title": "✦ Chief 快捷操作面板",
         "description": "點下面按鈕直接開原生表單，填完就自動送進後台處理",
@@ -1412,9 +1426,8 @@ def build_panel_payload():
         "footer": {"text": "LivePilot · native Discord modal panel"},
     }
     components = build_button_components([
-        "🚀 開通新客戶|primary|modal:onboard_client",
-        "📝 記客戶報價|secondary|modal:lead_note:manual",
-        "⚡ 派發後台任務|secondary|modal:quick_task",
+        "記客戶報價|primary|modal:lead_note:manual",
+        "派發任務|secondary|modal:quick_task",
     ])
     return embed, components
 
@@ -2361,7 +2374,7 @@ def _clone_components(components):
 
 
 def _update_generic_components(orig_components, clicked_id):
-    """Mark clicked button '✓ <label>' (success) and disable non-link buttons to prevent double-clicks."""
+    """Mark clicked button '已選：<label>' (success, zero emojis) and disable non-link buttons to prevent double-clicks."""
     rows = _clone_components(orig_components)
     for row in rows:
         if not isinstance(row, dict):
@@ -2373,15 +2386,17 @@ def _update_generic_components(orig_components, clicked_id):
                 continue
             cid = str(comp.get("custom_id") or "")
             if cid == clicked_id:
-                lbl = str(comp.get("label") or "").lstrip("✓ ").strip()
-                comp["label"] = f"✓ {lbl}"[:80] if lbl else "✓ Done"
+                lbl = _strip_button_emojis(comp.get("label") or "")
+                if lbl.startswith("已選："):
+                    lbl = lbl[len("已選："):].strip()
+                comp["label"] = f"已選：{lbl}"[:80] if lbl else "已選"
                 comp["style"] = 3  # success
             comp["disabled"] = True
     return rows
 
 
 def _update_lead_components(orig_components, clicked_id, action, ok=True):
-    """Update lead action buttons on MESSAGE_COMPONENT click while preserving follow-up buttons on 'sent'."""
+    """Update lead action buttons on MESSAGE_COMPONENT click with plain text (zero emojis) while preserving follow-up buttons on 'sent'."""
     rows = _clone_components(orig_components)
     for row in rows:
         if not isinstance(row, dict):
@@ -2393,15 +2408,18 @@ def _update_lead_components(orig_components, clicked_id, action, ok=True):
                 continue
             cid = str(comp.get("custom_id") or "")
             if cid == clicked_id:
-                lbl = str(comp.get("label") or "").lstrip("✓⏳ ").strip()
+                lbl = _strip_button_emojis(comp.get("label") or "")
+                for pref in ("已標記：", "失敗："):
+                    if lbl.startswith(pref):
+                        lbl = lbl[len(pref):].strip()
                 if action == "rewrite":
-                    comp["label"] = "⏳ 正在重寫..."
+                    comp["label"] = "重寫中..."
                     comp["style"] = 2
                 elif ok:
-                    comp["label"] = f"✓ {lbl}"[:80] if lbl else f"✓ {action}"
+                    comp["label"] = f"已標記：{lbl}"[:80] if lbl else f"已標記：{action}"
                     comp["style"] = 3
                 else:
-                    comp["label"] = f"! {lbl}"[:80] if lbl else f"! {action}"
+                    comp["label"] = f"失敗：{lbl}"[:80] if lbl else f"失敗：{action}"
                     comp["style"] = 4
                 comp["disabled"] = True
             elif action in ("won", "skip", "vendor"):
@@ -4531,17 +4549,26 @@ def cmd_selftest():
         assert len(rows_btn) == 2 and rows_btn[0]["type"] == 1 and len(rows_btn[0]["components"]) == 5
         assert len(rows_btn[1]["components"]) == 1 and rows_btn[0]["components"][4]["url"] == "https://example.com/docs"
         panel_emb, panel_comp = build_panel_payload()
-        assert panel_emb["color"] == EMBED_COLOR_SKY and len(panel_comp[0]["components"]) == 3
-        assert [b["custom_id"] for b in panel_comp[0]["components"]] == [
-            "modal:onboard_client", "modal:lead_note:manual", "modal:quick_task",
+        panel_btns = panel_comp[0]["components"]
+        assert panel_emb["color"] == EMBED_COLOR_SKY and len(panel_btns) == 2
+        assert [b["custom_id"] for b in panel_btns] == [
+            "modal:lead_note:manual", "modal:quick_task",
         ]
+        assert [b["label"] for b in panel_btns] == ["記客戶報價", "派發任務"]
+        # Must-not-exist regression: zero onboard_client in panel, zero emojis on any panel button
+        assert "modal:onboard_client" not in [b["custom_id"] for b in panel_btns]
+        assert all("開通新客戶" not in b["label"] for b in panel_btns)
+        assert all(not _has_button_emoji(b["label"]) for b in panel_btns), f"emoji in panel: {panel_btns}"
+        # Negative check on emoji detector itself
+        for bad_lbl in ("🚀 開通新客戶", "✓ 已私訊", "⏳ 正在重寫...", "✅ 已私訊", "📝 記客戶報價", "⚡ 派發任務"):
+            assert _has_button_emoji(bad_lbl), f"emoji detector missed {bad_lbl}"
 
         # Negative 16b: malformed --button spec rejected with non-zero exit
         assert cmd_send(["--button", "broken-no-pipes", "hi"], cfg) == 1
         assert cmd_send(["--button", "bad|invalidstyle|id1", "hi"], cfg) == 1
         assert cmd_send(["--button", "badlink|link||ftp://nope", "hi"], cfg) == 1
 
-        # Positive 16c: INTERACTION_CREATE type 3 modal:onboard_client -> type 9 MODAL callback with 4 inputs
+        # Positive 16c: INTERACTION_CREATE type 3 modal:onboard_client -> type 9 MODAL callback still supported if explicitly invoked
         cb_log = []
         def mock_cb(iid, itok, payload):
             cb_log.append((iid, itok, payload))
@@ -4556,12 +4583,12 @@ def cmd_selftest():
         assert r_modal_open["action"] == "opened_modal" and r_modal_open["ok"] is True
         assert cb_log[-1][2]["type"] == 9 and len(cb_log[-1][2]["data"]["components"]) == 4
 
-        # Positive 16d: lead:sent:<uid> invokes lead-mark handler + emits type 7 UPDATE_MESSAGE WITHOUT waking Chief
+        # Positive 16d: lead:sent:<uid> invokes lead-mark handler + emits type 7 UPDATE_MESSAGE (zero emojis) WITHOUT waking Chief
         lead_row_orig = build_button_components([
-            "✅ 已私訊|success|lead:sent:uid_abc",
-            "💬 對方已回|primary|lead:replied:uid_abc",
-            "📝 記備註|secondary|modal:lead_note:uid_abc",
-            "🔄 重寫|secondary|lead:rewrite:uid_abc",
+            "已私訊|success|lead:sent:uid_abc",
+            "對方已回|primary|lead:replied:uid_abc",
+            "記備註|secondary|modal:lead_note:uid_abc",
+            "重寫|secondary|lead:rewrite:uid_abc",
         ])
         mark_calls = []
         inbox_before_ix = len([ln for ln in open(cfg["inbox_file"], encoding="utf-8") if ln.strip()])
@@ -4578,12 +4605,19 @@ def cmd_selftest():
         cb7_sent = cb_log[-1][2]
         assert cb7_sent["type"] == 7
         sent_btns = cb7_sent["data"]["components"][0]["components"]
-        assert sent_btns[0]["disabled"] is True and sent_btns[0]["label"].startswith("✓")
+        assert sent_btns[0]["disabled"] is True and sent_btns[0]["label"] == "已標記：已私訊"
+        assert all(not _has_button_emoji(b["label"]) for b in sent_btns), f"emoji in sent_btns: {sent_btns}"
         assert not sent_btns[1].get("disabled") and not sent_btns[2].get("disabled"), "replied & note stay clickable!"
         inbox_after_sent = len([ln for ln in open(cfg["inbox_file"], encoding="utf-8") if ln.strip()])
         assert inbox_after_sent == inbox_before_ix, "lead:sent must NOT wake Chief in inbox.jsonl"
 
-        # Positive 16e: lead:rewrite:<uid> & generic button emit type 7 AND enqueue to inbox.jsonl
+        # Legacy emoji button click also normalizes to plain emoji-free label
+        legacy_lead_row = build_button_components(["✅ 已私訊|success|lead:sent:uid_legacy"])
+        legacy_updated = _update_lead_components(legacy_lead_row, "lead:sent:uid_legacy", "sent", ok=True)
+        assert legacy_updated[0]["components"][0]["label"] == "已標記：已私訊"
+        assert not _has_button_emoji(legacy_updated[0]["components"][0]["label"])
+
+        # Positive 16e: lead:rewrite:<uid> & generic button emit type 7 (zero emojis) AND enqueue to inbox.jsonl
         r_rewrite = process_gateway_interaction({
             "id": "9003", "token": "ix_secret_tok_3", "type": 3,
             "channel_id": cfg["channel_id"],
@@ -4593,7 +4627,9 @@ def cmd_selftest():
         }, cfg, bot_user_id="222", callback_fn=mock_cb, notify_fn=mock_notify)
         assert r_rewrite["action"] == "enqueued_button" and cb_log[-1][2]["type"] == 7
         assert r_rewrite["inbox_record"]["id"] == "ix-9003" and r_rewrite["inbox_record"]["event_type"] == "button"
-        assert cb_log[-1][2]["data"]["components"][0]["components"][3]["label"] == "⏳ 正在重寫..."
+        rewrite_btns = cb_log[-1][2]["data"]["components"][0]["components"]
+        assert rewrite_btns[3]["label"] == "重寫中..."
+        assert all(not _has_button_emoji(b["label"]) for b in rewrite_btns)
 
         gen_rows = build_button_components(["Deploy Now|primary|ops:deploy", "Abort|danger|ops:abort"])
         r_gen = process_gateway_interaction({
@@ -4604,7 +4640,10 @@ def cmd_selftest():
             "message": {"id": "8003", "components": gen_rows},
         }, cfg, bot_user_id="222", callback_fn=mock_cb, notify_fn=mock_notify)
         assert r_gen["action"] == "enqueued_button" and cb_log[-1][2]["type"] == 7
-        assert all(b.get("disabled") for b in cb_log[-1][2]["data"]["components"][0]["components"])
+        gen_updated = cb_log[-1][2]["data"]["components"][0]["components"]
+        assert all(b.get("disabled") for b in gen_updated)
+        assert gen_updated[0]["label"] == "已選：Deploy Now"
+        assert all(not _has_button_emoji(b["label"]) for b in gen_updated)
         assert r_gen["inbox_record"]["content"] == "[Button: Deploy Now] (ops:deploy)"
 
         # Positive 16f: MODAL_SUBMIT (type 5) parses fields, redacts secrets, emits cold-Catppuccin type 4 embed & enqueues
