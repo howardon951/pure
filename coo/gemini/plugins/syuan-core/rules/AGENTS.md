@@ -22,6 +22,7 @@ These baseline rules apply to **every** agent (Chief and workers) across **every
 - **Internal Agent-to-Agent & Dynamic Island (100% Pure English)**: Delegation briefs, worker progress updates, checklists, technical turn-in reports, and `tmux-ai-engine.py report` / Dynamic Island toasts MUST be concise, direct English.
 - **Traditional Chinese ONLY for**:
   1. Chief's direct replies to syuan: concise, scannable **Traditional Chinese** (layered bullets, mobile-friendly, lead with conclusion + clickable `file://` links).
+     - **Plain Human Language Only (一律說人話，禁丟工程術語屁話)**: Translate all results into plain, outcome-first human speech (what works, what broke, what matters to him). Strictly forbid dumping internal OS/infra/code jargon (e.g., `Session 0`, Win32 APIs, systemd flags, raw internal plumbing) at syuan unless he explicitly asks for deep technical details.
   2. Verbatim quoted user-facing UI literals when editing product UI copy (e.g., LivePilot streamer messages, `:8445` panel UI).
 
 ## 2. Chief-vs-Worker Execution & One-Shot Craftsmanship (一次做到位 × 主線有空)
