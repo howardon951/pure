@@ -69,10 +69,10 @@ FORBIDDEN_ORANGE_COLOR = int("fab" + "387", 16)
 DYNAMIC_MODAL_TTL_S = 72 * 3600
 PROGRESS_CARD_TTL_S = 7 * 24 * 3600
 PROGRESS_STATES = {
-    "working": {"color": EMBED_COLOR_BLUE, "label": "進行中"},
-    "verifying": {"color": EMBED_COLOR_LAV, "label": "驗證中"},
-    "done": {"color": EMBED_COLOR_TEAL, "label": "已完成"},
-    "failed": {"color": EMBED_COLOR_PINK, "label": "失敗"},
+    "working": {"color": EMBED_COLOR_BLUE, "icon": "⚡", "label": "進行中"},
+    "verifying": {"color": EMBED_COLOR_LAV, "icon": "🔎", "label": "獨立驗收中"},
+    "done": {"color": EMBED_COLOR_TEAL, "icon": "✅", "label": "已完成"},
+    "failed": {"color": EMBED_COLOR_PINK, "icon": "❌", "label": "執行失敗"},
 }
 
 HEALTH_ACK_MAX_AGE_S = 90.0
@@ -1710,37 +1710,66 @@ def build_combined_components(buttons=None, selects=None, select_jsons=None, com
     return rows
 
 
-def build_progress_embed(title, state, detail="", steps=None, step_done=0):
-    """Build a cold Catppuccin Mocha live progress card embed (ZERO orange, ZERO emojis)."""
+def build_progress_embed(title, state, detail="", steps=None, step_done=0, elapsed_s=None):
+    """Build a polished cold Catppuccin Mocha live progress card embed (ZERO orange)."""
     st = str(state or "").strip().lower()
     if st not in PROGRESS_STATES:
         raise ValueError(f"invalid progress state '{state}' (allowed: {', '.join(PROGRESS_STATES.keys())})")
     meta = PROGRESS_STATES[st]
-    clean_title = _strip_button_emojis(title) or "Task"
+    clean_title = _strip_button_emojis(title) or str(title or "").strip() or "Task"
     step_list = [_strip_button_emojis(s) for s in (steps or []) if _strip_button_emojis(s)]
+    total = len(step_list)
     done_n = max(0, int(step_done or 0))
-    if st == "done" and step_list:
-        done_n = len(step_list)
+    if st == "done" and total:
+        done_n = total
+    elif total:
+        done_n = min(done_n, total)
+
+    pct = int(round((done_n * 100) / total)) if total else 0
+    if total:
+        author_name = f"{meta['icon']} {meta['label']} · {done_n}/{total}（{pct}%）"
+    else:
+        author_name = f"{meta['icon']} {meta['label']}"
+
     desc_lines = []
-    if detail:
-        desc_lines.append(str(detail).strip())
     if step_list:
-        if desc_lines:
-            desc_lines.append("")
+        filled = max(0, min(10, int(round((done_n * 10) / total))))
+        bar = "█" * filled + "░" * (10 - filled)
+        desc_lines.append(f"`{bar}` **{pct}%**")
+        desc_lines.append("")
         for idx, st_txt in enumerate(step_list):
             if st == "done" or idx < done_n:
-                mark = "[x]"
+                desc_lines.append(f"✅ ~~{st_txt}~~")
             elif idx == done_n:
-                mark = "[!]" if st == "failed" else "[>]"
+                if st == "failed":
+                    desc_lines.append(f"❌ **{st_txt}**")
+                elif st == "verifying":
+                    desc_lines.append(f"🔎 **{st_txt}**")
+                else:
+                    desc_lines.append(f"⚡ **{st_txt}**")
             else:
-                mark = "[ ]"
-            desc_lines.append(f"{mark} {st_txt}")
+                desc_lines.append(f"▫️ {st_txt}")
+
+    detail_lines = [f"> {ln.strip()}" for ln in str(detail or "").splitlines() if ln.strip()]
+    if detail_lines:
+        if desc_lines:
+            desc_lines.append("")
+        desc_lines.extend(detail_lines)
+
     now_hms = datetime.now().astimezone().strftime("%H:%M:%S")
+    if elapsed_s is not None and float(elapsed_s) >= 0:
+        sec = int(float(elapsed_s))
+        dur = f"{sec}s" if sec < 60 else f"{sec // 60}m{sec % 60}s"
+        footer_text = f"耗時 {dur} · {now_hms} 更新"
+    else:
+        footer_text = f"{now_hms} 更新"
+
     return {
-        "title": f"[{meta['label']}] {clean_title}"[:256],
-        "description": ("\n".join(desc_lines) or meta["label"])[:4000],
+        "author": {"name": author_name[:256]},
+        "title": clean_title[:256],
+        "description": ("\n".join(desc_lines) or f"{meta['icon']} {meta['label']}")[:4000],
         "color": meta["color"],
-        "footer": {"text": f"state={st} · updated {now_hms}"},
+        "footer": {"text": footer_text},
     }
 
 
@@ -4450,7 +4479,9 @@ def cmd_progress(args, cfg, *, send_fn=None, patch_fn=None):
             print("Error: DISCORD_BOT_TOKEN + DISCORD_CHANNEL_ID required for progress start", file=sys.stderr)
             return 1
         steps = [s.strip() for s in (steps_raw or "").split("|") if s.strip()]
-        embed = build_progress_embed(title, "working", detail=detail, steps=steps, step_done=step_done_int or 0)
+        embed = build_progress_embed(
+            title, "working", detail=detail, steps=steps, step_done=step_done_int or 0, elapsed_s=0
+        )
         extra = build_send_extra_payload(embeds=[embed], components=components)
         if modal_specs:
             register_dynamic_modals(modal_specs, cfg["dynamic_modals_file"])
@@ -4500,7 +4531,11 @@ def cmd_progress(args, cfg, *, send_fn=None, patch_fn=None):
     eff_done = step_done_int if step_done_int is not None else int(entry.get("step_done") or 0)
     if state == "done" and eff_steps:
         eff_done = len(eff_steps)
-    embed = build_progress_embed(eff_title, state, detail=detail, steps=eff_steps, step_done=eff_done)
+    created_ts = float(entry.get("created_ts") or now_ts)
+    elapsed_s = max(0, int(now_ts - created_ts))
+    embed = build_progress_embed(
+        eff_title, state, detail=detail, steps=eff_steps, step_done=eff_done, elapsed_s=elapsed_s
+    )
     payload = {"embeds": [embed]}
     if clear_components:
         payload["components"] = []
@@ -5870,7 +5905,7 @@ def cmd_selftest():
         assert cmd_send(["--select", "pick:bad|選一個|🚀 方案A=opt_a", "hi"], cfg) == 1
         assert cmd_send(["--select", "pick:bad|⚡ 選一個|方案A=opt_a", "hi"], cfg) == 1
 
-        # 19. In-Place Edit & Live Progress Cards (start -> working/verifying/done/failed PATCH, zero orange, zero emojis)
+        # 19. In-Place Edit & Live Progress Cards (start -> working/verifying/done/failed PATCH, polished emoji layout, zero orange, zero-emoji buttons/selects)
         prog_sent = []
         prog_patched = []
         def mock_prog_send(url, token, content, extra_payload=None):
@@ -5888,25 +5923,59 @@ def cmd_selftest():
         assert (os.stat(cfg["progress_cards_file"]).st_mode & 0o777) == 0o600
         start_emb = prog_sent[0][1]["embeds"][0]
         assert start_emb["color"] == EMBED_COLOR_BLUE and start_emb["color"] != FORBIDDEN_ORANGE_COLOR
-        assert "[>] 寫入程式碼" in start_emb["description"] and "[ ] 跑自測" in start_emb["description"]
-        assert not _has_button_emoji(start_emb["title"]) and not _has_button_emoji(start_emb["description"])
+        assert start_emb["title"] == "升級 Discord UI 引擎" and not _has_button_emoji(start_emb["title"])
+        assert start_emb["author"]["name"] == "⚡ 進行中 · 0/3（0%）"
+        assert "`░░░░░░░░░░` **0%**" in start_emb["description"]
+        assert "⚡ **寫入程式碼**" in start_emb["description"]
+        assert "▫️ 跑自測" in start_emb["description"] and "▫️ 重啟驗證" in start_emb["description"]
+        assert "\n\n> 正在實作動態表單與選單" in start_emb["description"]
+        assert start_emb["footer"]["text"].startswith("耗時 0s · ") and start_emb["footer"]["text"].endswith(" 更新")
+        assert "state=" not in start_emb["footer"]["text"]
 
-        for st_name, expected_color, step_n in (
-            ("verifying", EMBED_COLOR_LAV, 1),
-            ("done", EMBED_COLOR_TEAL, 3),
-            ("failed", EMBED_COLOR_PINK, 1),
+        for st_name, expected_color, step_n, exp_author, exp_bar, exp_step_lines in (
+            (
+                "verifying", EMBED_COLOR_LAV, 1,
+                "🔎 獨立驗收中 · 1/3（33%）", "`███░░░░░░░` **33%**",
+                ("✅ ~~寫入程式碼~~", "🔎 **跑自測**", "▫️ 重啟驗證"),
+            ),
+            (
+                "done", EMBED_COLOR_TEAL, 3,
+                "✅ 已完成 · 3/3（100%）", "`██████████` **100%**",
+                ("✅ ~~寫入程式碼~~", "✅ ~~跑自測~~", "✅ ~~重啟驗證~~"),
+            ),
+            (
+                "failed", EMBED_COLOR_PINK, 1,
+                "❌ 執行失敗 · 1/3（33%）", "`███░░░░░░░` **33%**",
+                ("✅ ~~寫入程式碼~~", "❌ **跑自測**", "▫️ 重啟驗證"),
+            ),
         ):
             assert cmd_progress([
                 "update", "--key", "deploy-v2", "--state", st_name,
-                "--detail", f"stage={st_name}", "--step-done", str(step_n),
+                "--detail", f"進度：{st_name}", "--step-done", str(step_n),
             ], cfg, patch_fn=mock_prog_patch) == 0
             p_url, p_body = prog_patched[-1]
             assert p_url.endswith("/messages/777001")
             emb_u = p_body["embeds"][0]
             assert emb_u["color"] == expected_color and emb_u["color"] != FORBIDDEN_ORANGE_COLOR
-            assert not _has_button_emoji(emb_u["title"]) and not _has_button_emoji(emb_u["description"])
-        assert "[x] 重啟驗證" in prog_patched[1][1]["embeds"][0]["description"]
-        assert "[!] 跑自測" in prog_patched[2][1]["embeds"][0]["description"]
+            assert emb_u["title"] == "升級 Discord UI 引擎" and "[" not in emb_u["title"]
+            assert emb_u["author"]["name"] == exp_author
+            assert exp_bar in emb_u["description"]
+            for s_ln in exp_step_lines:
+                assert s_ln in emb_u["description"], f"missing '{s_ln}' in {emb_u['description']}"
+            assert f"\n\n> 進度：{st_name}" in emb_u["description"]
+            assert "耗時 " in emb_u["footer"]["text"] and emb_u["footer"]["text"].endswith(" 更新")
+            assert "state=" not in emb_u["footer"]["text"]
+
+        emb_min = build_progress_embed("純文字任務", "working", detail="第一行\n\n第二行", elapsed_s=85)
+        assert emb_min["author"]["name"] == "⚡ 進行中"
+        assert "█" not in emb_min["description"] and "░" not in emb_min["description"]
+        assert emb_min["description"] == "> 第一行\n> 第二行"
+        assert emb_min["footer"]["text"].startswith("耗時 1m25s · ") and "state=" not in emb_min["footer"]["text"]
+
+        emb_no_elapsed = build_progress_embed("無計時任務", "done")
+        assert emb_no_elapsed["author"]["name"] == "✅ 已完成"
+        assert "耗時" not in emb_no_elapsed["footer"]["text"] and emb_no_elapsed["footer"]["text"].endswith(" 更新")
+        assert "state=" not in emb_no_elapsed["footer"]["text"]
 
         # Positive 19b: cmd_edit PATCHes exact message_id with embed + clear-components
         edit_patches = []
@@ -5916,11 +5985,25 @@ def cmd_selftest():
         assert edit_patches[0][0].endswith("/messages/777001")
         assert edit_patches[0][1]["components"] == [] and edit_patches[0][1]["embeds"][0]["color"] == EMBED_COLOR_TEAL
 
-        # Negative 19c: non-numeric edit id, forbidden orange color, unknown progress key, invalid progress state rejected
+        # Negative 19c: non-numeric edit id, forbidden orange color, unknown progress key, invalid progress state, and emoji buttons/selects rejected
         assert cmd_edit(["not-a-num", "hi"], cfg, patch_fn=mock_prog_patch) == 1
         assert cmd_edit(["777001", "--embed-title", "bad", "--embed-color", "#" + "fab" + "387"], cfg, patch_fn=mock_prog_patch) == 1
         assert cmd_progress(["update", "--key", "nonexistent-key", "--state", "done"], cfg, patch_fn=mock_prog_patch) == 1
         assert cmd_progress(["update", "--key", "deploy-v2", "--state", "bogus_state"], cfg, patch_fn=mock_prog_patch) == 1
+        try:
+            build_progress_embed("壞狀態", "bogus_state")
+            raise AssertionError("invalid state must raise ValueError")
+        except ValueError:
+            pass
+        assert all(m["color"] != FORBIDDEN_ORANGE_COLOR for m in PROGRESS_STATES.values())
+        _, panel_comp_chk = build_panel_payload()
+        assert all(not _has_button_emoji(b["label"]) for r in panel_comp_chk for b in r["components"])
+        for bad_sel in ("pick:bad|選一個|⚡ 選項=opt_a", "pick:bad|🔎 選一個|選項=opt_a"):
+            try:
+                build_combined_components(selects=[bad_sel])
+                raise AssertionError(f"emoji in select must raise ValueError: {bad_sel}")
+            except ValueError as exc:
+                assert "emojis are forbidden" in str(exc)
 
         # 20. Zero-LLM !usage / usage instant quota command (positive + negative)
         usage_replies = []
