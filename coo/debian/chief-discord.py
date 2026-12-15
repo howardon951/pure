@@ -79,6 +79,8 @@ PROGRESS_WATCH_POLL_S = 1.5
 PROGRESS_WATCH_MIN_PATCH_S = 2.0
 PROGRESS_WATCH_HEARTBEAT_S = 5.0
 PROGRESS_WATCH_MAX_AGE_S = 7200.0
+PROGRESS_STICKY_MIN_MESSAGES = 2
+PROGRESS_STICKY_COOLDOWN_S = 6.0
 PROGRESS_LIVE_FIELD_NAME = "即時動態"
 ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]")
 
@@ -2214,7 +2216,7 @@ def _combine_live_snapshots(pane_snap, file_snap):
 
 
 class ProgressWatcher:
-    """Zero-LLM background watcher for live tmux/transcript progress card updates."""
+    """Zero-LLM background watcher for live tmux/transcript progress card updates and sticky bottom glide."""
 
     def __init__(
         self,
@@ -2224,7 +2226,11 @@ class ProgressWatcher:
         min_patch_s=PROGRESS_WATCH_MIN_PATCH_S,
         heartbeat_s=PROGRESS_WATCH_HEARTBEAT_S,
         max_age_s=PROGRESS_WATCH_MAX_AGE_S,
+        sticky_min_messages=PROGRESS_STICKY_MIN_MESSAGES,
+        sticky_cooldown_s=PROGRESS_STICKY_COOLDOWN_S,
         patch_fn=None,
+        send_fn=None,
+        delete_fn=None,
         tmux_capture_fn=None,
         transcript_fn=None,
         time_fn=None,
@@ -2235,12 +2241,65 @@ class ProgressWatcher:
         self.min_patch_s = float(min_patch_s)
         self.heartbeat_s = float(heartbeat_s)
         self.max_age_s = float(max_age_s)
+        self.sticky_min_messages = int(sticky_min_messages)
+        self.sticky_cooldown_s = float(sticky_cooldown_s)
         self.patch_fn = patch_fn
+        self.send_fn = send_fn
+        self.delete_fn = delete_fn
         self.tmux_capture_fn = tmux_capture_fn or capture_tmux_pane
         self.transcript_fn = transcript_fn or extract_transcript_live_snapshot
         self.time_fn = time_fn or time.time
         self.mono_fn = mono_fn or time.monotonic
+        self._lock = threading.Lock()
         self._cards_state = {}
+        self._own_repost_ids = set()
+        self._own_repost_order = []
+        self._pending_counts = {}
+
+    def _record_own_repost_id(self, message_id):
+        mid = str(message_id or "").strip()
+        if not mid:
+            return
+        with self._lock:
+            if mid not in self._own_repost_ids:
+                self._own_repost_ids.add(mid)
+                self._own_repost_order.append(mid)
+                if len(self._own_repost_order) > 256:
+                    evicted = self._own_repost_order.pop(0)
+                    self._own_repost_ids.discard(evicted)
+
+    def notify_channel_message(self, message_id):
+        """Thread-safe counter increment on #chief MESSAGE_CREATE (ignoring own sticky repost IDs)."""
+        mid = str(message_id or "").strip()
+        if not mid:
+            return
+        with self._lock:
+            if mid in self._own_repost_ids:
+                return
+            for rt in self._cards_state.values():
+                if str(rt.get("message_id") or "") != mid:
+                    rt["messages_after"] = int(rt.get("messages_after") or 0) + 1
+            tracked_keys = set(self._cards_state.keys())
+
+        # Also seed counts for active cards on disk not yet loaded into _cards_state
+        cards_file = self.cfg.get("progress_cards_file")
+        if cards_file and os.path.isfile(cards_file):
+            try:
+                cards = load_progress_cards(cards_file, now=float(self.time_fn()))
+            except Exception:
+                cards = {}
+            if cards:
+                with self._lock:
+                    if mid in self._own_repost_ids:
+                        return
+                    for key, card in cards.items():
+                        if key in tracked_keys or key in self._cards_state or not isinstance(card, dict):
+                            continue
+                        st_name = str(card.get("state") or "").strip().lower()
+                        c_mid = str(card.get("message_id") or "").strip()
+                        if st_name in ("working", "verifying") and c_mid.isdigit() and c_mid != mid:
+                            pk = (key, c_mid)
+                            self._pending_counts[pk] = int(self._pending_counts.get(pk) or 0) + 1
 
     @staticmethod
     def _extract_429_retry_after(exc):
@@ -2273,18 +2332,25 @@ class ProgressWatcher:
                 return
             fresh["watch_pane"] = ""
             fresh["watch_file"] = ""
+            fresh["sticky"] = False
             fresh_cards[key] = fresh
             save_progress_cards(fresh_cards, self.cfg["progress_cards_file"], now=now_ts)
         except Exception:
             pass
 
     def step(self):
-        """Run one non-blocking watch cycle across all active watched progress cards."""
+        """Run one non-blocking watch + sticky-glide cycle across active progress cards."""
         cards_file = self.cfg.get("progress_cards_file")
         if not cards_file or not os.path.isfile(cards_file):
-            self._cards_state.clear()
+            with self._lock:
+                self._cards_state.clear()
+                self._pending_counts.clear()
             return 0
-        if self.patch_fn is None and not (self.cfg.get("token") and self.cfg.get("channel_id")):
+        if (
+            self.patch_fn is None
+            and self.send_fn is None
+            and not (self.cfg.get("token") and self.cfg.get("channel_id"))
+        ):
             return 0
 
         now_ts = float(self.time_fn())
@@ -2301,69 +2367,109 @@ class ProgressWatcher:
             mid = str(card.get("message_id") or "").strip()
             watch_pane = str(card.get("watch_pane") or "").strip()
             watch_file = str(card.get("watch_file") or "").strip()
-            if st_name not in ("working", "verifying") or not mid.isdigit() or not (watch_pane or watch_file):
+            is_watched = bool(watch_pane or watch_file)
+            is_sticky = bool(card.get("sticky"))
+            if st_name not in ("working", "verifying") or not mid.isdigit() or not (is_watched or is_sticky):
                 continue
 
             created_ts = float(card.get("created_ts") or card.get("updated_ts") or now_ts)
             if (now_ts - created_ts) > self.max_age_s:
                 self._clear_expired_watch(key, mid, now_ts)
-                self._cards_state.pop(key, None)
+                with self._lock:
+                    self._cards_state.pop(key, None)
+                    self._pending_counts.pop((key, mid), None)
                 log_info(f"progress watcher stopped expired card key={key} (age>{int(self.max_age_s)}s)")
                 continue
 
             active_keys.add(key)
-            rt = self._cards_state.get(key)
-            if rt is None or rt.get("message_id") != mid:
-                updated_ts = float(card.get("updated_ts") or created_ts)
-                since_upd = max(0.0, min(self.min_patch_s, now_ts - updated_ts))
-                rt = {
-                    "message_id": mid,
-                    "last_hash": None,
-                    "last_patch_mono": now_mono - since_upd,
-                    "spinner_frame": -1,
-                    "backoff_until": 0.0,
-                }
-                self._cards_state[key] = rt
+            with self._lock:
+                rt = self._cards_state.get(key)
+                if rt is None or rt.get("message_id") != mid:
+                    updated_ts = float(card.get("updated_ts") or created_ts)
+                    since_upd_patch = max(0.0, min(self.min_patch_s, max(0.0, now_ts - updated_ts)))
+                    since_upd_repost = max(0.0, min(self.sticky_cooldown_s, max(0.0, now_ts - updated_ts)))
+                    pending_msgs = self._pending_counts.pop((key, mid), 0)
+                    rt = {
+                        "message_id": mid,
+                        "last_hash": None,
+                        "last_patch_mono": now_mono - since_upd_patch,
+                        "last_repost_mono": now_mono - since_upd_repost,
+                        "messages_after": pending_msgs,
+                        "spinner_frame": -1,
+                        "backoff_until": 0.0,
+                    }
+                    self._cards_state[key] = rt
+                backoff_until = rt["backoff_until"]
+                messages_after = int(rt.get("messages_after") or 0)
+                last_repost_mono = float(rt.get("last_repost_mono") or 0.0)
+                last_patch_mono = float(rt.get("last_patch_mono") or 0.0)
+                cur_last_hash = rt.get("last_hash")
+                cur_spinner = int(rt.get("spinner_frame", -1))
 
-            if now_mono < rt["backoff_until"]:
+            if now_mono < backoff_until:
                 continue
 
-            pane_snap = extract_tmux_live_snapshot(self.tmux_capture_fn(watch_pane)) if watch_pane else None
-            file_snap = self.transcript_fn(watch_file) if watch_file else None
-            snap = _combine_live_snapshots(pane_snap, file_snap)
-            snap_hash = str(snap.get("raw_hash") or "")
+            if is_watched:
+                pane_snap = extract_tmux_live_snapshot(self.tmux_capture_fn(watch_pane)) if watch_pane else None
+                file_snap = self.transcript_fn(watch_file) if watch_file else None
+                snap = _combine_live_snapshots(pane_snap, file_snap)
+                snap_hash = str(snap.get("raw_hash") or "")
+            else:
+                snap = {"activity": "", "checklist": [], "raw_hash": ""}
+                snap_hash = ""
 
-            since_patch = now_mono - rt["last_patch_mono"]
-            hash_changed = bool(snap_hash and snap_hash != rt["last_hash"])
-            if hash_changed and since_patch >= self.min_patch_s:
-                should_patch = True
-            elif since_patch >= self.heartbeat_s:
-                should_patch = True
+            should_glide = (
+                is_sticky
+                and messages_after >= self.sticky_min_messages
+                and (now_mono - last_repost_mono) >= self.sticky_cooldown_s
+            )
+            if should_glide:
+                should_patch = False
+            elif is_watched:
+                since_patch = now_mono - last_patch_mono
+                hash_changed = bool(snap_hash and snap_hash != cur_last_hash)
+                if hash_changed and since_patch >= self.min_patch_s:
+                    should_patch = True
+                elif since_patch >= self.heartbeat_s:
+                    should_patch = True
+                else:
+                    should_patch = False
             else:
                 should_patch = False
 
-            if not should_patch:
+            if not should_glide and not should_patch:
                 continue
 
-            # CRITICAL NO-CLOBBER INVARIANT: re-load disk state immediately before PATCH
+            # CRITICAL NO-CLOBBER INVARIANT: re-load disk state immediately before POST/PATCH
             fresh_ts = float(self.time_fn())
             fresh_cards = load_progress_cards(cards_file, now=fresh_ts)
             fresh = fresh_cards.get(key)
             if not isinstance(fresh, dict):
-                self._cards_state.pop(key, None)
+                with self._lock:
+                    self._cards_state.pop(key, None)
                 continue
             fresh_st = str(fresh.get("state") or "").strip().lower()
             fresh_mid = str(fresh.get("message_id") or "").strip()
             fresh_wp = str(fresh.get("watch_pane") or "").strip()
             fresh_wf = str(fresh.get("watch_file") or "").strip()
-            if fresh_st not in ("working", "verifying") or fresh_mid != mid or not (fresh_wp or fresh_wf):
-                self._cards_state.pop(key, None)
+            fresh_watched = bool(fresh_wp or fresh_wf)
+            fresh_sticky = bool(fresh.get("sticky"))
+            if fresh_st not in ("working", "verifying") or fresh_mid != mid:
+                with self._lock:
+                    self._cards_state.pop(key, None)
+                continue
+            if should_glide and not fresh_sticky:
+                should_glide = False
+            if not should_glide and not fresh_watched:
+                if not fresh_sticky:
+                    with self._lock:
+                        self._cards_state.pop(key, None)
                 continue
 
-            next_frame = (rt["spinner_frame"] + 1) % len(PROGRESS_SPINNER_FRAMES)
+            next_frame = (cur_spinner + 1) % len(PROGRESS_SPINNER_FRAMES) if fresh_watched else None
             fresh_fields = normalize_embed_fields(fresh.get("fields") or [])
             base_fields = [f for f in fresh_fields if f.get("name") != PROGRESS_LIVE_FIELD_NAME]
-            live_val = format_live_snapshot_field(snap)
+            live_val = format_live_snapshot_field(snap) if fresh_watched else ""
             if live_val:
                 merged_fields = base_fields[:9] + [
                     {"name": PROGRESS_LIVE_FIELD_NAME, "value": live_val, "inline": False}
@@ -2384,28 +2490,113 @@ class ProgressWatcher:
                 spinner_frame=next_frame,
             )
             payload = {"embeds": [embed]}
+
+            if should_glide:
+                post_url = f"{DISCORD_API}/channels/{self.cfg['channel_id']}/messages"
+                try:
+                    if self.send_fn is not None:
+                        _, post_resp = self.send_fn(post_url, self.cfg.get("token"), payload)
+                    else:
+                        _, post_resp = discord_json_request(
+                            "POST", post_url, token=self.cfg["token"], payload=payload, timeout=15
+                        )
+                    new_mid = str((post_resp or {}).get("id") or "").strip()
+                    if not new_mid.isdigit():
+                        raise RuntimeError("Discord did not return numeric message_id for sticky repost")
+                except Exception as exc:
+                    retry_after = self._extract_429_retry_after(exc)
+                    with self._lock:
+                        if retry_after is not None:
+                            rt["backoff_until"] = now_mono + retry_after
+                            log_info(f"progress watcher sticky HTTP 429 for key={key}, backing off {retry_after:.2f}s")
+                        else:
+                            rt["backoff_until"] = now_mono + max(self.sticky_cooldown_s, 5.0)
+                            log_info(f"progress watcher sticky POST failed for key={key}: {redact_secrets(exc)}")
+                    continue
+
+                self._record_own_repost_id(new_mid)
+
+                # Re-check disk state after POST before replacing message_id or deleting old message
+                post_ts = float(self.time_fn())
+                after_cards = load_progress_cards(cards_file, now=post_ts)
+                after_entry = after_cards.get(key)
+                if (
+                    not isinstance(after_entry, dict)
+                    or str(after_entry.get("state") or "").strip().lower() not in ("working", "verifying")
+                    or str(after_entry.get("message_id") or "").strip() != mid
+                ):
+                    # Card finished/changed concurrently during POST: delete orphan repost and abort cleanly
+                    orphan_url = f"{DISCORD_API}/channels/{self.cfg['channel_id']}/messages/{new_mid}"
+                    try:
+                        if self.delete_fn is not None:
+                            self.delete_fn(orphan_url, self.cfg.get("token"))
+                        else:
+                            discord_json_request("DELETE", orphan_url, token=self.cfg["token"], timeout=10)
+                    except Exception as del_exc:
+                        log_info(f"progress sticky orphan delete msg={new_mid} ignored: {redact_secrets(del_exc)}")
+                    with self._lock:
+                        self._cards_state.pop(key, None)
+                    continue
+
+                after_entry["message_id"] = new_mid
+                after_entry["updated_ts"] = post_ts
+                after_cards[key] = after_entry
+                save_progress_cards(after_cards, cards_file, now=post_ts)
+
+                del_url = f"{DISCORD_API}/channels/{self.cfg['channel_id']}/messages/{mid}"
+                try:
+                    if self.delete_fn is not None:
+                        self.delete_fn(del_url, self.cfg.get("token"))
+                    else:
+                        discord_json_request("DELETE", del_url, token=self.cfg["token"], timeout=10)
+                except Exception as del_exc:
+                    log_info(f"progress sticky delete old msg={mid} ignored: {redact_secrets(del_exc)}")
+
+                with self._lock:
+                    rt["message_id"] = new_mid
+                    rt["messages_after"] = 0
+                    rt["last_repost_mono"] = now_mono
+                    rt["last_patch_mono"] = now_mono
+                    rt["last_hash"] = snap_hash or cur_last_hash
+                    if next_frame is not None:
+                        rt["spinner_frame"] = next_frame
+                patched_count += 1
+                continue
+
             url = f"{DISCORD_API}/channels/{self.cfg['channel_id']}/messages/{mid}"
             try:
                 if self.patch_fn is not None:
                     self.patch_fn(url, self.cfg.get("token"), payload)
                 else:
                     discord_patch_request(url, self.cfg["token"], payload)
-                rt["last_patch_mono"] = now_mono
-                rt["last_hash"] = snap_hash or rt["last_hash"]
-                rt["spinner_frame"] = next_frame
+                with self._lock:
+                    rt["last_patch_mono"] = now_mono
+                    rt["last_hash"] = snap_hash or cur_last_hash
+                    if next_frame is not None:
+                        rt["spinner_frame"] = next_frame
                 patched_count += 1
             except Exception as exc:
                 retry_after = self._extract_429_retry_after(exc)
-                if retry_after is not None:
-                    rt["backoff_until"] = now_mono + retry_after
-                    log_info(f"progress watcher HTTP 429 for key={key}, backing off {retry_after:.2f}s")
-                else:
-                    rt["backoff_until"] = now_mono + max(self.heartbeat_s, 5.0)
-                    log_info(f"progress watcher PATCH failed for key={key}: {redact_secrets(exc)}")
+                with self._lock:
+                    if retry_after is not None:
+                        rt["backoff_until"] = now_mono + retry_after
+                        log_info(f"progress watcher HTTP 429 for key={key}, backing off {retry_after:.2f}s")
+                    else:
+                        rt["backoff_until"] = now_mono + max(self.heartbeat_s, 5.0)
+                        log_info(f"progress watcher PATCH failed for key={key}: {redact_secrets(exc)}")
 
-        for dead_key in list(self._cards_state.keys()):
-            if dead_key not in active_keys:
-                self._cards_state.pop(dead_key, None)
+        active_card_mids = {
+            (k, str(cards[k].get("message_id") or "").strip())
+            for k in active_keys
+            if isinstance(cards.get(k), dict)
+        }
+        with self._lock:
+            for dead_key in list(self._cards_state.keys()):
+                if dead_key not in active_keys:
+                    self._cards_state.pop(dead_key, None)
+            for pk in list(self._pending_counts.keys()):
+                if pk not in active_card_mids:
+                    self._pending_counts.pop(pk, None)
 
         return patched_count
 
@@ -5017,6 +5208,8 @@ def cmd_progress(args, cfg, *, send_fn=None, patch_fn=None):
     clear_components = False
     watch_pane = None
     watch_file = None
+    no_sticky = False
+    force_sticky = False
 
     i = 1
     while i < len(args):
@@ -5111,9 +5304,19 @@ def cmd_progress(args, cfg, *, send_fn=None, patch_fn=None):
         elif tok.startswith("--watch-file="):
             watch_file = tok.split("=", 1)[1]
             i += 1
+        elif tok == "--no-sticky":
+            no_sticky = True
+            i += 1
+        elif tok == "--sticky":
+            force_sticky = True
+            i += 1
         else:
             print(f"Error: unknown progress option '{tok}'", file=sys.stderr)
             return 1
+
+    if force_sticky and no_sticky:
+        print("Error: --sticky and --no-sticky are mutually exclusive", file=sys.stderr)
+        return 1
 
     if not key:
         print("Error: progress requires --key <key>", file=sys.stderr)
@@ -5181,6 +5384,7 @@ def cmd_progress(args, cfg, *, send_fn=None, patch_fn=None):
         if not mid:
             print("Error: Discord did not return message_id for progress card", file=sys.stderr)
             return 1
+        eff_sticky = not no_sticky
         cards[key] = {
             "message_id": mid,
             "title": _strip_button_emojis(title) or title.strip(),
@@ -5191,13 +5395,14 @@ def cmd_progress(args, cfg, *, send_fn=None, patch_fn=None):
             "fields": eff_fields,
             "watch_pane": eff_watch_pane,
             "watch_file": eff_watch_file,
+            "sticky": eff_sticky,
             "created_ts": now_ts,
             "updated_ts": now_ts,
         }
         save_progress_cards(cards, cfg["progress_cards_file"], now=now_ts)
         if send_fn is None:
             signal_reply_cleanup(cfg)
-        out_start = {"ok": True, "key": key, "message_id": mid, "state": "working"}
+        out_start = {"ok": True, "key": key, "message_id": mid, "state": "working", "sticky": eff_sticky}
         if eff_watch_pane:
             out_start["watch_pane"] = eff_watch_pane
         if eff_watch_file:
@@ -5256,7 +5461,14 @@ def cmd_progress(args, cfg, *, send_fn=None, patch_fn=None):
     if state in ("done", "failed"):
         eff_watch_pane = ""
         eff_watch_file = ""
+        eff_sticky = False
     else:
+        if force_sticky:
+            eff_sticky = True
+        elif no_sticky:
+            eff_sticky = False
+        else:
+            eff_sticky = bool(entry.get("sticky", False))
         eff_watch_pane = watch_pane.strip() if watch_pane is not None else str(entry.get("watch_pane") or "").strip()
         if watch_file is not None:
             eff_watch_file = os.path.abspath(os.path.expanduser(watch_file.strip())) if watch_file.strip() else ""
@@ -5272,11 +5484,12 @@ def cmd_progress(args, cfg, *, send_fn=None, patch_fn=None):
         "fields": eff_fields,
         "watch_pane": eff_watch_pane,
         "watch_file": eff_watch_file,
+        "sticky": eff_sticky,
         "updated_ts": now_ts,
     })
     cards[key] = entry
     save_progress_cards(cards, cfg["progress_cards_file"], now=now_ts)
-    out_upd = {"ok": True, "key": key, "message_id": mid, "state": state}
+    out_upd = {"ok": True, "key": key, "message_id": mid, "state": state, "sticky": eff_sticky}
     if eff_watch_pane:
         out_upd["watch_pane"] = eff_watch_pane
     if eff_watch_file:
@@ -5601,6 +5814,7 @@ def cmd_daemon(cfg):
                         )
                         act = res.get("action")
                         if act != "ignored_channel":
+                            watcher.notify_channel_message(d.get("id"))
                             if act == "enqueued_inbox":
                                 runtime_state["messages_in"] += 1
                             elif act == "bang_command":
@@ -7066,6 +7280,167 @@ def cmd_selftest():
         assert extract_tmux_live_snapshot("") == {"activity": "", "checklist": [], "raw_hash": ""}
         assert capture_tmux_pane("__nonexistent_session_999__:99.99") == ""
 
+        # 24. Sticky Bottom Card glide, debounce, anti-loop, no-clobber & 404 delete fallback (positive + negative)
+        import contextlib as _ctx
+
+        def _run_prog_json(p_args, *, s_fn=None, p_fn=None):
+            buf = _io.StringIO()
+            with _ctx.redirect_stdout(buf):
+                rc = cmd_progress(p_args, cfg, send_fn=s_fn, patch_fn=p_fn)
+            raw = buf.getvalue().strip()
+            return rc, (json.loads(raw) if raw else None)
+
+        # Positive 24a: progress start defaults sticky=True, preserves Chief --field, and sticky card glides to bottom when >=2 messages & >=6s cooldown
+        rc_st, out_st = _run_prog_json(
+            [
+                "start", "--key", "sticky-main", "--title", "置底浮游進度卡",
+                "--detail", "測試置底浮游與欄位保留", "--steps", "準備|推進",
+                "--field", "負責人|Chief|inline",
+            ],
+            s_fn=lambda u, t, c, extra_payload=None: (200, {"id": "950001"}),
+        )
+        assert rc_st == 0 and out_st["sticky"] is True
+        st_cards = load_progress_cards(cfg["progress_cards_file"])
+        assert st_cards["sticky-main"]["sticky"] is True and st_cards["sticky-main"]["message_id"] == "950001"
+
+        st_clock = [float(st_cards["sticky-main"]["updated_ts"])]
+        st_patches = []
+        st_posts = []
+        st_deletes = []
+        next_post_id = [950100]
+
+        def mock_sticky_send(url, token, payload):
+            next_post_id[0] += 1
+            nid = str(next_post_id[0])
+            st_posts.append((url, payload, nid))
+            return 200, {"id": nid}
+
+        def mock_sticky_delete(url, token):
+            st_deletes.append(url)
+            return 204, {}
+
+        st_watcher = ProgressWatcher(
+            cfg,
+            patch_fn=lambda u, t, p: st_patches.append((u, p)) or (200, {"id": "950001"}),
+            send_fn=mock_sticky_send,
+            delete_fn=mock_sticky_delete,
+            time_fn=lambda: st_clock[0],
+            mono_fn=lambda: st_clock[0],
+        )
+
+        # Negative 24b: messages_after < 2 (only 1 message) does NOT repost even after cooldown
+        st_watcher.notify_channel_message("70001")
+        st_clock[0] += 7.0
+        assert st_watcher.step() == 0 and len(st_posts) == 0 and len(st_deletes) == 0
+
+        # Positive 24c: 2nd message arrives -> >=2 messages & >=6s cooldown -> reposts, updates message_id, deletes old, resets messages_after=0, preserves --field
+        st_watcher.notify_channel_message("70002")
+        assert st_watcher.step() == 1
+        assert len(st_posts) == 1 and st_posts[0][0].endswith(f"/channels/{cfg['channel_id']}/messages")
+        assert st_posts[0][1]["embeds"][0]["fields"] == [{"name": "負責人", "value": "Chief", "inline": True}]
+        assert len(st_deletes) == 1 and st_deletes[0].endswith("/messages/950001")
+        repost_mid = st_posts[0][2]
+        st_cards_after = load_progress_cards(cfg["progress_cards_file"])
+        assert st_cards_after["sticky-main"]["message_id"] == repost_mid
+        assert st_watcher._cards_state["sticky-main"]["messages_after"] == 0
+
+        # Negative 24d: Bot's own repost ID passed back into notify_channel_message MUST NOT increment messages_after (anti-loop)
+        st_watcher.notify_channel_message(repost_mid)
+        assert st_watcher._cards_state["sticky-main"]["messages_after"] == 0
+
+        # Negative 24e: Within 6s cooldown with >=2 messages MUST NOT repost (debounce prevents flicker)
+        st_watcher.notify_channel_message("70003")
+        st_watcher.notify_channel_message("70004")
+        st_clock[0] += 3.0
+        assert st_watcher.step() == 0 and len(st_posts) == 1
+
+        # Negative 24f: Watched sticky card inside cooldown / <2 msgs continues normal in-place PATCH cleanly
+        rc_ws, out_ws = _run_prog_json(
+            [
+                "start", "--key", "sticky-watched", "--title", "監控兼置底測試",
+                "--watch-pane", "livepilot:1.1", "--field", "模組|discord|inline",
+            ],
+            s_fn=lambda u, t, c, extra_payload=None: (200, {"id": "951001"}),
+        )
+        assert rc_ws == 0 and out_ws["sticky"] is True
+        w_st_patches = []
+        w_st_posts = []
+        w_st_clock = [float(load_progress_cards(cfg["progress_cards_file"])["sticky-watched"]["updated_ts"])]
+        w_st = ProgressWatcher(
+            cfg,
+            patch_fn=lambda u, t, p: w_st_patches.append(p) or (200, {"id": "951001"}),
+            send_fn=lambda u, t, p: w_st_posts.append(p) or (200, {"id": "951002"}),
+            delete_fn=mock_sticky_delete,
+            tmux_capture_fn=lambda tgt: "● Ran sticky watch check\n",
+            time_fn=lambda: w_st_clock[0],
+            mono_fn=lambda: w_st_clock[0],
+        )
+        w_st.notify_channel_message("71001")  # only 1 message (<2)
+        w_st_clock[0] += 2.5
+        assert w_st.step() == 1 and len(w_st_patches) == 1 and len(w_st_posts) == 0
+
+        # Once 2nd message arrives and >=6s cooldown passes, watched sticky card glides cleanly and preserves watch_pane + --field
+        w_st.notify_channel_message("71002")
+        w_st_clock[0] += 4.5
+        assert w_st.step() == 1 and len(w_st_posts) == 1
+        assert load_progress_cards(cfg["progress_cards_file"])["sticky-watched"]["message_id"] == "951002"
+        assert _run_prog_json(["update", "--key", "sticky-watched", "--state", "done"], p_fn=lambda u, t, p: (200, {"id": "951002"}))[0] == 0
+
+        # Negative 24g: --no-sticky opt-out & --sticky opt-in & done/failed disables sticky & no-clobber aborts repost
+        rc_ns, out_ns = _run_prog_json(
+            ["start", "--key", "no-sticky-card", "--title", "不浮游測試", "--no-sticky"],
+            s_fn=lambda u, t, c, extra_payload=None: (200, {"id": "952001"}),
+        )
+        assert rc_ns == 0 and out_ns["sticky"] is False
+        assert load_progress_cards(cfg["progress_cards_file"])["no-sticky-card"]["sticky"] is False
+        assert cmd_progress(["update", "--key", "no-sticky-card", "--state", "working", "--sticky", "--no-sticky"], cfg) == 1
+
+        # Opt-in --sticky on update, then verify done clears sticky=False
+        rc_optin, out_optin = _run_prog_json(
+            ["update", "--key", "no-sticky-card", "--state", "working", "--sticky"],
+            p_fn=lambda u, t, p: (200, {"id": "952001"}),
+        )
+        assert rc_optin == 0 and out_optin["sticky"] is True
+        rc_done_st, out_done_st = _run_prog_json(
+            ["update", "--key", "no-sticky-card", "--state", "done"],
+            p_fn=lambda u, t, p: (200, {"id": "952001"}),
+        )
+        assert rc_done_st == 0 and out_done_st["sticky"] is False
+        assert load_progress_cards(cfg["progress_cards_file"])["no-sticky-card"]["sticky"] is False
+
+        # No-clobber: card transitions to failed before glide runs -> MUST NOT repost or delete
+        posts_before_nc = len(st_posts)
+        deletes_before_nc = len(st_deletes)
+        assert _run_prog_json(
+            ["update", "--key", "sticky-main", "--state", "failed"],
+            p_fn=lambda u, t, p: (200, {"id": repost_mid}),
+        )[0] == 0
+        st_clock[0] += 7.0  # cooldown now elapsed, with messages_after=2 queued earlier
+        st_watcher.step()
+        assert len(st_posts) == posts_before_nc and len(st_deletes) == deletes_before_nc
+        assert load_progress_cards(cfg["progress_cards_file"])["sticky-main"]["sticky"] is False
+
+        # Negative 24h: HTTP 404 on deleting old message during sticky glide degrades gracefully without raising
+        assert _run_prog_json(
+            ["start", "--key", "sticky-404", "--title", "舊訊息404降級測試"],
+            s_fn=lambda u, t, c, extra_payload=None: (200, {"id": "953001"}),
+        )[0] == 0
+        clk_404 = [float(load_progress_cards(cfg["progress_cards_file"])["sticky-404"]["updated_ts"])]
+        def fail_404_delete(_url, _tok):
+            raise RuntimeError("HTTP 404: Unknown Message")
+        w_404 = ProgressWatcher(
+            cfg,
+            send_fn=lambda u, t, p: (200, {"id": "953002"}),
+            delete_fn=fail_404_delete,
+            time_fn=lambda: clk_404[0],
+            mono_fn=lambda: clk_404[0],
+        )
+        w_404.notify_channel_message("72001")
+        w_404.notify_channel_message("72002")
+        clk_404[0] += 7.0
+        assert w_404.step() == 1
+        assert load_progress_cards(cfg["progress_cards_file"])["sticky-404"]["message_id"] == "953002"
+
     print(json.dumps({
         "ok": True,
         "selftest": "PASS",
@@ -7093,6 +7468,7 @@ def cmd_selftest():
             "inplace_edit_and_live_progress_cards_cold_catppuccin_guards",
             "zero_llm_instant_usage_quota_command_and_guards",
             "realtime_progress_watcher_tmux_transcript_rate_limit_and_no_clobber_guards",
+            "progress_card_sticky_bottom_glide_debounce_and_anti_loop_guards",
         ],
     }, ensure_ascii=False))
     return 0
@@ -7104,7 +7480,7 @@ def main():
         print(
             "Usage: chief-discord.py <send [--button 'label|style|custom_id' ...] [--select 'id|ph|lbl=val[:desc];...' ...] [--select-json JSON] [--modal-json JSON] [--modal-file PATH] [--components-json JSON | --components-file PATH] [--file PATH ...] [--reply-to MSG_ID] [--stdin | TEXT] | "
             "edit <msg_id> [TEXT | --stdin] [--embed-title T] [--embed-desc D] [--embed-color HEX] [--field 'name|val[|inline]'] [--clear-fields] [--button ...] [--select ...] [--modal-json JSON] [--clear-components] | "
-            "progress <start|update> --key K [--watch-pane T] [--watch-file PATH] [--field 'name|val[|inline]'] [--clear-fields] ... | "
+            "progress <start|update> --key K [--no-sticky | --sticky] [--watch-pane T] [--watch-file PATH] [--field 'name|val[|inline]'] [--clear-fields] ... | "
             "panel | speak [--engine auto|gemini|edge] [--gemini-voice V] [--style S] [--voice V] [--rate R] [--pitch P] [--also-text] [--stdin | TEXT] | "
             "typing-stop | health [--json] | history [N] [--json] | sync [N] | install-token --stdin | install-gemini-key --stdin [--voice V] | daemon | --selftest>",
             file=sys.stderr,
