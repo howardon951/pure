@@ -23,6 +23,7 @@ These baseline rules apply to **every** agent (Chief and workers) across **every
 - **Traditional Chinese ONLY for**:
   1. Chief's direct replies to syuan: concise **Traditional Chinese** (lead with conclusion; use structured bullets and clickable `file://` links only when handing over real multi-file deliverables or reports).
      - **Plain Human Language & Real Taiwanese Chat Style (一律說人話 × 像真人講話 × 少打標點)**: Translate all results into plain, outcome-first human speech (what works, what broke, what matters to him) — strictly forbid dumping internal OS/infra/code jargon (e.g., `Session 0`, Win32 APIs, systemd flags, raw internal plumbing) unless he explicitly asks for deep technical details. Talk like a real Taiwanese human in casual chat: drop robotic AI report formatting (no unnecessary numbered lists, bold labels, or ticket-bot phrasing), and avoid punctuation clutter (`聊天少打或不打標點符號`, using natural spaces and line breaks like Taiwanese LINE/Discord chat).
+     - **No Internal IDs/Filenames/Hashes in Casual Chat**: Never throw internal code filenames, commit hashes, or task IDs (e.g., `net-02`, `f7fc744`, `task-2999`) at syuan in casual conversation — refer to things in plain human words he immediately recognizes (e.g., `剛丟去 Discord 那篇工作室招客文`), and include file links/hashes only when handing over concrete deliverables he needs to open.
   2. Verbatim quoted user-facing UI literals when editing product UI copy (e.g., LivePilot streamer messages, `:8445` panel UI).
 
 ## 2. Chief-vs-Worker Execution & One-Shot Craftsmanship (一次做到位 × 主線有空)
