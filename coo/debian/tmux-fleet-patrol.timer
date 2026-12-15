@@ -1,0 +1,11 @@
+[Unit]
+Description=Run Tmux Fleet Patrol every 10 minutes
+
+[Timer]
+OnBootSec=2min
+OnUnitActiveSec=10min
+Persistent=false
+Unit=tmux-fleet-patrol.service
+
+[Install]
+WantedBy=timers.target

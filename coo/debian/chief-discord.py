@@ -1,7 +1,9 @@
 #!/usr/bin/env python3
-"""Suckless, zero-dependency two-way Discord bridge for #chief <-> tmux assistant:1.1.
+"""Suckless, zero-dependency two-way Discord bridge for #chief <-> Chief inbox.
 
 Pure Python stdlib (RFC 6455 TLS WebSocket + Discord REST API v10).
+Writes incoming human #chief messages silently to ~/.local/share/chief-discord/inbox.jsonl
+(consumed by tmux-ai-engine.py wait-event) without ever touching syuan's tmux input box.
 Never prints or logs bot tokens or webhook URLs.
 """
 
@@ -152,6 +154,7 @@ def load_config(data_dir=None, meta_file=None, env_file=None, webhook_file=None)
     allowed_raw = merged.get("DISCORD_ALLOWED_USER_IDS", "").strip()
     allowed_ids = {x.strip() for x in re.split(r"[,\s]+", allowed_raw) if x.strip()}
 
+    inbox_file = os.environ.get("CHIEF_DISCORD_INBOX", os.path.join(d_dir, "inbox.jsonl")).strip() or os.path.join(d_dir, "inbox.jsonl")
     return {
         "token": token,
         "channel_id": merged.get("DISCORD_CHANNEL_ID", "").strip(),
@@ -164,6 +167,7 @@ def load_config(data_dir=None, meta_file=None, env_file=None, webhook_file=None)
         "data_dir": d_dir,
         "media_dir": os.path.join(d_dir, "media"),
         "history_file": os.path.join(d_dir, "history.jsonl"),
+        "inbox_file": inbox_file,
         "target": merged.get("CHIEF_DISCORD_TARGET", DEFAULT_TARGET).strip() or DEFAULT_TARGET,
     }
 
@@ -556,58 +560,37 @@ def _island_toast(direction, text, image_count=0, engine_path=DEFAULT_TMUX_ENGIN
 
 
 # -----------------------------------------------------------------------------
-# Inbound Forwarding & Anti-Loop Guard
+# Silent Inbox Writer & Anti-Loop Guard (ZERO tmux send-keys into assistant:1.1)
 # -----------------------------------------------------------------------------
-def format_tmux_forward_message(record):
-    author = record.get("author") or "syuan"
-    text = (record.get("content") or "").replace("\r\n", "\n").strip()
-    images = list(record.get("images") or [])
-    reply_hint = "(reply in #chief via ~/.config/debian/chief-discord.py send)"
-
-    # Prefer single-line compact format when user text is single-line so tmux send-keys -l
-    # avoids unnecessary bracketed-paste multiline mode in agy while preserving full context.
-    if "\n" not in text:
-        parts = [f"[Discord #chief | {author}] {text}" if text else f"[Discord #chief | {author}] (image attachment)"]
-        for p in images:
-            parts.append(f"[Attached image: {p}]")
-        parts.append(reply_hint)
-        return " ".join(parts)
-
-    lines = [f"[Discord #chief | {author}] {text}"]
-    for p in images:
-        lines.append(f"[Attached image: {p}]")
-    lines.append(reply_hint)
-    return "\n".join(lines)
-
-
-def send_to_tmux_pane(target, text, engine_path=DEFAULT_TMUX_ENGINE):
-    if os.path.isfile(engine_path):
-        r = subprocess.run(
-            [sys.executable, engine_path, "send", target, "--stdin"],
-            input=text,
-            text=True,
-            capture_output=True,
-            timeout=15,
-        )
-        return r.returncode == 0, (r.stderr or r.stdout or "").strip()
-
-    # Fallback direct paste/send + C-m submit if engine is unavailable
-    if "\n" in text:
-        buf_name = f"__chief_discord_{os.getpid()}"
-        p1 = subprocess.run(["tmux", "load-buffer", "-b", buf_name, "-"], input=text, text=True, capture_output=True, timeout=5)
-        if p1.returncode != 0:
-            return False, p1.stderr.strip()
-        p2 = subprocess.run(["tmux", "paste-buffer", "-p", "-d", "-b", buf_name, "-t", target], capture_output=True, text=True, timeout=5)
-        time.sleep(0.35)
-    else:
-        p2 = subprocess.run(["tmux", "send-keys", "-t", target, "-l", "--", text], capture_output=True, text=True, timeout=5)
-        time.sleep(0.15)
-    p3 = subprocess.run(["tmux", "send-keys", "-t", target, "C-m"], capture_output=True, text=True, timeout=5)
-    return (p2.returncode == 0 and p3.returncode == 0), (p2.stderr or p3.stderr).strip()
+def append_inbox_message(record, inbox_file):
+    """Atomically append + fsync a single-line JSON record to ~/.local/share/chief-discord/inbox.jsonl."""
+    parent = os.path.dirname(os.path.abspath(inbox_file))
+    os.makedirs(parent, mode=0o700, exist_ok=True)
+    compact = {
+        "id": str(record.get("id") or ""),
+        "ts": str(record.get("ts") or ""),
+        "author": str(record.get("author") or "syuan"),
+        "content": str(record.get("content") or ""),
+        "images": list(record.get("images") or []),
+    }
+    line = (json.dumps(compact, ensure_ascii=False) + "\n").encode("utf-8")
+    fd = os.open(inbox_file, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+    try:
+        os.fchmod(fd, 0o600)
+        os.write(fd, line)
+        os.fsync(fd)
+    finally:
+        os.close(fd)
+    return compact
 
 
-def process_gateway_message(msg, cfg, forward_fn=None, download_media=True, notify_fn=None):
-    """Process a Discord MESSAGE_CREATE payload with strict channel filter + anti-loop guard."""
+def process_gateway_message(msg, cfg, download_media=True, notify_fn=None):
+    """Process a Discord MESSAGE_CREATE payload with strict channel filter + anti-loop guard.
+
+    Records ALL #chief messages (human + bot + webhook) to history.jsonl.
+    For human messages only: flashes Dynamic Island preview and enqueues silently into inbox.jsonl
+    (never injects tmux send-keys into assistant:1.1).
+    """
     expected_ch = str(cfg.get("channel_id") or "").strip()
     msg_ch = str(msg.get("channel_id") or "").strip()
     if not expected_ch or msg_ch != expected_ch:
@@ -622,7 +605,7 @@ def process_gateway_message(msg, cfg, forward_fn=None, download_media=True, noti
     )
     merge_history_records([record], cfg["history_file"])
 
-    # Anti-loop guard: record bot/webhook messages to history, NEVER forward to tmux
+    # Anti-loop guard: record bot/webhook messages to history, NEVER enqueue to inbox.jsonl
     if record["is_bot"] or record["is_webhook"]:
         return {"action": "recorded_only_bot", "record": record, "rejected_attachments": rejected}
 
@@ -633,19 +616,16 @@ def process_gateway_message(msg, cfg, forward_fn=None, download_media=True, noti
     if not record["content"].strip() and not record["images"]:
         return {"action": "recorded_only_empty", "record": record, "rejected_attachments": rejected}
 
-    formatted = format_tmux_forward_message(record)
-    fn = forward_fn or send_to_tmux_pane
-    ok, detail = fn(cfg["target"], formatted)
-    if ok:
-        if notify_fn is not None:
-            notify_fn("in", record["content"], len(record["images"]))
-        elif forward_fn is None:
-            _island_toast("in", record["content"], len(record["images"]))
+    if notify_fn is not None:
+        notify_fn("in", record["content"], len(record["images"]))
+    else:
+        _island_toast("in", record["content"], len(record["images"]))
+
+    inbox_rec = append_inbox_message(record, cfg["inbox_file"])
     return {
-        "action": "forwarded" if ok else "forward_failed",
-        "ok": ok,
-        "detail": detail,
-        "formatted": formatted,
+        "action": "enqueued_inbox",
+        "ok": True,
+        "inbox_record": inbox_rec,
         "record": record,
         "rejected_attachments": rejected,
     }
@@ -1208,6 +1188,7 @@ def cmd_selftest():
             "data_dir": td,
             "media_dir": os.path.join(td, "media"),
             "history_file": os.path.join(td, "history.jsonl"),
+            "inbox_file": os.path.join(td, "inbox.jsonl"),
             "target": "assistant:1.1",
         }
         ensure_data_dirs(cfg)
@@ -1251,28 +1232,26 @@ def cmd_selftest():
         assert not ok_exe
 
         # 3. Mock Gateway MESSAGE_CREATE: wrong channel rejected
-        forwarded = []
-        def mock_fwd(target, text):
-            forwarded.append((target, text))
-            return True, "ok"
+        toasts_seen = []
+        mock_notify = lambda d, t, n: toasts_seen.append((d, t, n))
 
         res_wrong = process_gateway_message({
             "id": "2000",
             "channel_id": "999999999999999999",
             "author": {"id": "111", "username": "syuan", "bot": False},
             "content": "wrong channel",
-        }, cfg, forward_fn=mock_fwd, download_media=False)
-        assert res_wrong["action"] == "ignored_channel" and len(forwarded) == 0
+        }, cfg, download_media=False, notify_fn=mock_notify)
+        assert res_wrong["action"] == "ignored_channel" and not os.path.exists(cfg["inbox_file"])
 
-        # 4. Anti-loop guard: bot & webhook messages recorded to history, NOT forwarded
+        # 4. Anti-loop guard: bot & webhook messages recorded to history, NEVER written to inbox.jsonl
         res_bot = process_gateway_message({
             "id": "2001",
             "channel_id": cfg["channel_id"],
             "author": {"id": "222", "username": "ChiefBot", "bot": True},
             "content": "Chief reply from bot",
             "timestamp": "2026-12-15T12:40:00+08:00",
-        }, cfg, forward_fn=mock_fwd, download_media=False)
-        assert res_bot["action"] == "recorded_only_bot" and len(forwarded) == 0
+        }, cfg, download_media=False, notify_fn=mock_notify)
+        assert res_bot["action"] == "recorded_only_bot" and not os.path.exists(cfg["inbox_file"])
 
         res_wh = process_gateway_message({
             "id": "2002",
@@ -1281,10 +1260,10 @@ def cmd_selftest():
             "author": {"id": "88888", "username": "ChiefWebhook", "bot": True},
             "content": "Chief reply from webhook",
             "timestamp": "2026-12-15T12:41:00+08:00",
-        }, cfg, forward_fn=mock_fwd, download_media=False)
-        assert res_wh["action"] == "recorded_only_bot" and len(forwarded) == 0
+        }, cfg, download_media=False, notify_fn=mock_notify)
+        assert res_wh["action"] == "recorded_only_bot" and not os.path.exists(cfg["inbox_file"])
 
-        # 5. Human message with valid image + traversal attachment -> forwarded with clean image only
+        # 5. Human message with valid image + traversal attachment -> enqueued silently to inbox.jsonl (zero tmux send-keys)
         res_human = process_gateway_message({
             "id": "2003",
             "channel_id": cfg["channel_id"],
@@ -1295,26 +1274,36 @@ def cmd_selftest():
                 {"filename": "shot.png", "content_type": "image/png", "size": 2048},
                 {"filename": "../../etc/passwd", "content_type": "image/png", "size": 64},
             ],
-        }, cfg, forward_fn=mock_fwd, download_media=False)
-        assert res_human["action"] == "forwarded" and len(forwarded) == 1
-        tgt, fwd_txt = forwarded[0]
-        assert tgt == "assistant:1.1"
-        assert "\n" not in fwd_txt, f"Single-line user msg should stay single-line: {fwd_txt!r}"
-        assert "[Discord #chief | syuan] check this screenshot" in fwd_txt
-        assert "[Attached image: " in fwd_txt and "2003_0_shot.png]" in fwd_txt
-        assert "passwd" not in fwd_txt
-        assert "(reply in #chief via ~/.config/debian/chief-discord.py send)" in fwd_txt
+        }, cfg, download_media=False, notify_fn=mock_notify)
+        assert res_human["action"] == "enqueued_inbox"
+        assert toasts_seen[-1] == ("in", "check this screenshot", 1)
 
-        # 5b. Multiline user message keeps clean multiline format
+        # 5b. Multiline human message enqueued cleanly to inbox.jsonl
         res_ml = process_gateway_message({
             "id": "2004",
             "channel_id": cfg["channel_id"],
             "author": {"id": "333", "global_name": "syuan", "username": "syuan", "bot": False},
             "content": "line one\nline two",
             "timestamp": "2026-12-15T12:43:00+08:00",
-        }, cfg, forward_fn=mock_fwd, download_media=False)
-        assert res_ml["action"] == "forwarded" and len(forwarded) == 2
-        assert "\nline two\n" in forwarded[1][1]
+        }, cfg, download_media=False, notify_fn=mock_notify)
+        assert res_ml["action"] == "enqueued_inbox"
+
+        inbox_lines = [json.loads(ln) for ln in open(cfg["inbox_file"], encoding="utf-8") if ln.strip()]
+        assert len(inbox_lines) == 2, inbox_lines
+        assert [x["id"] for x in inbox_lines] == ["2003", "2004"]
+        assert inbox_lines[0]["author"] == "syuan" and inbox_lines[0]["content"] == "check this screenshot"
+        assert len(inbox_lines[0]["images"]) == 1 and inbox_lines[0]["images"][0].endswith("2003_0_shot.png")
+        assert "passwd" not in json.dumps(inbox_lines[0])
+        assert inbox_lines[1]["content"] == "line one\nline two"
+
+        # Verify zero tmux input-injection calls remain anywhere in chief-discord.py executable code
+        code_lines = [
+            ln for ln in open(os.path.abspath(__file__), encoding="utf-8").read().splitlines()
+            if not ln.lstrip().startswith("#")
+        ]
+        code_body = "\n".join(code_lines)
+        assert ("paste-" + "buffer") not in code_body and ("send_to_" + "tmux_pane") not in code_body
+        assert ('"' + "send-" + "keys" + '"') not in code_body and ("'" + "send-" + "keys" + "'") not in code_body
 
         # 6. History merge/dedup of BOTH human and bot/webhook messages
         dup_count = merge_history_records([res_human["record"], res_bot["record"]], cfg["history_file"])
@@ -1341,15 +1330,6 @@ def cmd_selftest():
         assert format_island_preview("out", "", 3) == "Discord -> [img x3]"
         p_txt_img = format_island_preview("in", "看截圖", 1)
         assert p_txt_img == "Discord <- 看截圖 +img", p_txt_img
-        toasts_seen = []
-        process_gateway_message({
-            "id": "2005",
-            "channel_id": cfg["channel_id"],
-            "author": {"id": "333", "global_name": "syuan", "username": "syuan", "bot": False},
-            "content": "測試靈動島",
-            "timestamp": "2026-12-15T12:44:00+08:00",
-        }, cfg, forward_fn=mock_fwd, download_media=False, notify_fn=lambda d, t, n: toasts_seen.append((d, t, n)))
-        assert toasts_seen == [("in", "測試靈動島", 0)], toasts_seen
 
     print(json.dumps({
         "ok": True,
@@ -1358,8 +1338,8 @@ def cmd_selftest():
             "chunking_1900",
             "attachment_sanitization_and_20mb_cap",
             "wrong_channel_rejected",
-            "anti_loop_bot_and_webhook_recorded_not_forwarded",
-            "human_dispatch_and_image_format",
+            "anti_loop_bot_and_webhook_excluded_from_inbox",
+            "silent_inbox_jsonl_enqueue_zero_tmux_send_keys",
             "history_merge_dedup_both_sides",
             "secret_redaction",
             "island_preview_sanitization_cjk_and_images",
