@@ -33,11 +33,19 @@ HOME = os.path.expanduser("~")
 DEFAULT_WEBHOOK_FILE = os.path.join(HOME, ".config", "hermes", "chief-discord-webhook")
 DEFAULT_META_FILE = os.path.join(HOME, ".config", "hermes", "chief-discord.meta")
 DEFAULT_ENV_FILE = os.path.join(HOME, ".config", "hermes", "chief-discord.env")
+DEFAULT_GEMINI_ENV_FILE = os.path.join(HOME, ".config", "hermes", "gemini-tts.env")
 DEFAULT_DATA_DIR = os.path.join(HOME, ".local", "share", "chief-discord")
 DEFAULT_TTS_BIN = os.path.join(DEFAULT_DATA_DIR, "tts-venv", "bin", "edge-tts")
 DEFAULT_TTS_VOICE = "zh-TW-HsiaoYuNeural"
 DEFAULT_TTS_RATE = "-3%"
 DEFAULT_TTS_PITCH = "-16Hz"
+GEMINI_TTS_MODEL = "gemini-2.5-flash-preview-tts"
+GEMINI_API_BASE = "https://generativelanguage.googleapis.com/v1beta"
+DEFAULT_GEMINI_VOICE = "Kore"
+DEFAULT_GEMINI_STYLE = (
+    "用成熟幹練、略帶不耐煩又自然口語的台灣女主管語氣唸出以下內容，"
+    "不要像機器人播報，帶真實呼吸與語氣起伏：\n"
+)
 DISCORD_FLAG_VOICE_MESSAGE = 1 << 13  # 8192
 DEFAULT_TMUX_ENGINE = os.path.join(HOME, ".config", "debian", "tmux-ai-engine.py")
 DEFAULT_TARGET = "assistant:1.1"
@@ -98,6 +106,8 @@ def redact_secrets(text):
             out = out.replace(sec, "[REDACTED]")
     out = re.sub(r"https://(?:ptb\.|canary\.)?discord(?:app)?\.com/api/webhooks/\S+", "[REDACTED_WEBHOOK]", out)
     out = re.sub(r"Bot\s+[A-Za-z0-9._-]{20,}", "Bot [REDACTED]", out)
+    out = re.sub(r"AIza[0-9A-Za-z_-]{20,}", "[REDACTED_GEMINI_KEY]", out)
+    out = re.sub(r"([?&]key=)[^&\s]+", r"\1[REDACTED]", out)
     return out
 
 
@@ -142,21 +152,26 @@ def atomic_write_private(path, content_bytes, mode=0o600):
     os.replace(tmp, path)
 
 
-def load_config(data_dir=None, meta_file=None, env_file=None, webhook_file=None):
+def load_config(data_dir=None, meta_file=None, env_file=None, webhook_file=None, gemini_env_file=None):
     m_path = meta_file or os.environ.get("CHIEF_DISCORD_META", DEFAULT_META_FILE)
     e_path = env_file or os.environ.get("CHIEF_DISCORD_ENV", DEFAULT_ENV_FILE)
+    g_path = gemini_env_file or os.environ.get("CHIEF_DISCORD_GEMINI_ENV", DEFAULT_GEMINI_ENV_FILE)
     w_path = webhook_file or os.environ.get("CHIEF_DISCORD_WEBHOOK_FILE", DEFAULT_WEBHOOK_FILE)
     d_dir = data_dir or os.environ.get("CHIEF_DISCORD_DATA_DIR", DEFAULT_DATA_DIR)
 
     merged = {}
     merged.update(parse_kv_file(m_path))
     merged.update(parse_kv_file(e_path))
+    merged.update(parse_kv_file(g_path))
     for k in (
         "DISCORD_BOT_TOKEN",
         "DISCORD_CHANNEL_ID",
         "DISCORD_GUILD_ID",
         "DISCORD_ALLOWED_USER_IDS",
         "CHIEF_DISCORD_TARGET",
+        "GEMINI_API_KEY",
+        "GEMINI_TTS_VOICE",
+        "GEMINI_TTS_STYLE",
     ):
         if os.environ.get(k):
             merged[k] = os.environ[k].strip()
@@ -164,6 +179,10 @@ def load_config(data_dir=None, meta_file=None, env_file=None, webhook_file=None)
     token = merged.get("DISCORD_BOT_TOKEN", "").strip()
     if token:
         register_secret(token)
+
+    gemini_key = merged.get("GEMINI_API_KEY", "").strip()
+    if gemini_key:
+        register_secret(gemini_key)
 
     webhook_url = ""
     if os.path.isfile(w_path):
@@ -180,6 +199,10 @@ def load_config(data_dir=None, meta_file=None, env_file=None, webhook_file=None)
     inbox_file = os.environ.get("CHIEF_DISCORD_INBOX", os.path.join(d_dir, "inbox.jsonl")).strip() or os.path.join(d_dir, "inbox.jsonl")
     return {
         "token": token,
+        "gemini_api_key": gemini_key,
+        "gemini_voice": merged.get("GEMINI_TTS_VOICE", DEFAULT_GEMINI_VOICE).strip() or DEFAULT_GEMINI_VOICE,
+        "gemini_style": merged.get("GEMINI_TTS_STYLE", DEFAULT_GEMINI_STYLE) or DEFAULT_GEMINI_STYLE,
+        "gemini_env_file": g_path,
         "channel_id": merged.get("DISCORD_CHANNEL_ID", "").strip(),
         "guild_id": merged.get("DISCORD_GUILD_ID", "").strip(),
         "allowed_user_ids": allowed_ids,
@@ -609,6 +632,170 @@ def build_voice_message_payload(duration_secs, waveform_b64, filename="voice-mes
                 "waveform": str(waveform_b64),
             }
         ],
+    }
+
+
+def build_gemini_tts_request_body(text, voice=DEFAULT_GEMINI_VOICE, style=DEFAULT_GEMINI_STYLE):
+    prompt = f"{style}{text}" if style else text
+    return {
+        "contents": [{"parts": [{"text": prompt}]}],
+        "generationConfig": {
+            "responseModalities": ["AUDIO"],
+            "speechConfig": {
+                "voiceConfig": {
+                    "prebuiltVoiceConfig": {
+                        "voiceName": voice or DEFAULT_GEMINI_VOICE,
+                    }
+                }
+            },
+        },
+    }
+
+
+def parse_gemini_tts_response(resp_obj):
+    """Extract (pcm_bytes, sample_rate, mime_type) from a Gemini generateContent AUDIO response."""
+    if not isinstance(resp_obj, dict):
+        raise RuntimeError("invalid Gemini response JSON")
+    cands = resp_obj.get("candidates") or []
+    for cand in cands:
+        parts = ((cand or {}).get("content") or {}).get("parts") or []
+        for part in parts:
+            inline = (part or {}).get("inlineData") or (part or {}).get("inline_data")
+            if not isinstance(inline, dict):
+                continue
+            b64_data = inline.get("data")
+            if not b64_data:
+                continue
+            mime = str(inline.get("mimeType") or inline.get("mime_type") or "audio/L16;codec=pcm;rate=24000")
+            m_rate = re.search(r"rate=(\d+)", mime, re.IGNORECASE)
+            sample_rate = int(m_rate.group(1)) if m_rate else 24000
+            pcm_bytes = base64.b64decode(b64_data)
+            if not pcm_bytes:
+                raise RuntimeError("empty audio payload in Gemini response")
+            return pcm_bytes, sample_rate, mime
+    raise RuntimeError("no inlineData audio part returned by Gemini")
+
+
+def encode_pcm_to_discord_ogg(pcm_bytes, sample_rate, ogg_path):
+    """Encode raw s16le mono PCM to 48kHz mono Opus OGG and compute (duration_secs, waveform_b64)."""
+    ffmpeg = shutil.which("ffmpeg")
+    if not ffmpeg:
+        raise RuntimeError("ffmpeg not found in PATH")
+    r_enc = subprocess.run(
+        [
+            ffmpeg, "-y", "-loglevel", "error",
+            "-f", "s16le", "-ar", str(int(sample_rate)), "-ac", "1", "-i", "pipe:0",
+            "-c:a", "libopus", "-b:a", "32k", "-ar", "48000", "-ac", "1", "-vbr", "on",
+            ogg_path,
+        ],
+        input=pcm_bytes,
+        capture_output=True,
+        timeout=30,
+    )
+    if r_enc.returncode != 0 or not os.path.isfile(ogg_path) or os.path.getsize(ogg_path) == 0:
+        err_s = (r_enc.stderr or b"").decode("utf-8", errors="replace").strip()[:200]
+        raise RuntimeError(f"ffmpeg PCM->Opus encode failed: {err_s}")
+    return compute_pcm_waveform_and_duration(pcm_bytes, sample_rate=int(sample_rate), max_bins=256)
+
+
+def gemini_api_request(method, path, api_key, payload=None, timeout=45):
+    register_secret(api_key)
+    url = f"{GEMINI_API_BASE}/{path.lstrip('/')}"
+    headers = {
+        "x-goog-api-key": api_key,
+        "User-Agent": DISCORD_USER_AGENT,
+    }
+    data = None
+    if payload is not None:
+        headers["Content-Type"] = "application/json"
+        data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read()
+            return resp.status, (json.loads(raw.decode("utf-8")) if raw else {})
+    except urllib.error.HTTPError as e:
+        err_body = ""
+        try:
+            err_body = e.read().decode("utf-8", errors="replace")
+        except Exception:
+            pass
+        raise RuntimeError(f"Gemini HTTP {e.code}: {redact_secrets(err_body[:240])}") from None
+    except Exception as e:
+        raise RuntimeError(f"Gemini request failed: {redact_secrets(e)}") from None
+
+
+def synthesize_gemini_voice_ogg(text, ogg_path, api_key, voice=DEFAULT_GEMINI_VOICE, style=DEFAULT_GEMINI_STYLE, request_fn=None):
+    """Synthesize expressive emotional speech via gemini-2.5-flash-preview-tts -> Opus OGG."""
+    body = build_gemini_tts_request_body(text, voice=voice, style=style)
+    fn = request_fn or gemini_api_request
+    _, resp_obj = fn("POST", f"models/{GEMINI_TTS_MODEL}:generateContent", api_key, payload=body, timeout=45)
+    pcm_bytes, sample_rate, _ = parse_gemini_tts_response(resp_obj)
+    return encode_pcm_to_discord_ogg(pcm_bytes, sample_rate, ogg_path)
+
+
+def synthesize_voice_with_fallback(
+    text,
+    ogg_path,
+    cfg,
+    engine="auto",
+    edge_voice=DEFAULT_TTS_VOICE,
+    edge_rate=DEFAULT_TTS_RATE,
+    edge_pitch=DEFAULT_TTS_PITCH,
+    gemini_voice=None,
+    gemini_style=None,
+    gemini_synth_fn=None,
+    edge_synth_fn=None,
+):
+    """Select Gemini Emotional TTS when configured (auto/gemini) and seamlessly fall back to edge-tts on error."""
+    eng = (engine or "auto").strip().lower()
+    if eng not in ("auto", "gemini", "edge"):
+        raise ValueError(f"invalid engine '{engine}' (allowed: auto, gemini, edge)")
+
+    g_key = (cfg.get("gemini_api_key") or "").strip()
+    g_voice = (gemini_voice or cfg.get("gemini_voice") or DEFAULT_GEMINI_VOICE).strip()
+    g_style = cfg.get("gemini_style", DEFAULT_GEMINI_STYLE) if gemini_style is None else gemini_style
+
+    g_fn = gemini_synth_fn or synthesize_gemini_voice_ogg
+    e_fn = edge_synth_fn or synthesize_discord_voice_ogg
+
+    if eng == "gemini" and not g_key:
+        raise RuntimeError("GEMINI_API_KEY not configured (run install-gemini-key --stdin)")
+
+    if eng in ("auto", "gemini") and g_key:
+        try:
+            dur_s, wave_b64 = g_fn(text, ogg_path, g_key, voice=g_voice, style=g_style)
+            return {
+                "provider": "gemini",
+                "voice": g_voice,
+                "duration_secs": dur_s,
+                "waveform_b64": wave_b64,
+                "fallback_used": False,
+                "fallback_reason": "",
+            }
+        except Exception as exc:
+            reason = redact_secrets(exc)
+            if eng == "gemini":
+                raise RuntimeError(reason) from None
+            log_info(f"Gemini TTS failed ({reason}); falling back to edge-tts")
+            dur_s, wave_b64 = e_fn(text, ogg_path, voice=edge_voice, rate=edge_rate, pitch=edge_pitch)
+            return {
+                "provider": "edge",
+                "voice": edge_voice,
+                "duration_secs": dur_s,
+                "waveform_b64": wave_b64,
+                "fallback_used": True,
+                "fallback_reason": reason,
+            }
+
+    dur_s, wave_b64 = e_fn(text, ogg_path, voice=edge_voice, rate=edge_rate, pitch=edge_pitch)
+    return {
+        "provider": "edge",
+        "voice": edge_voice,
+        "duration_secs": dur_s,
+        "waveform_b64": wave_b64,
+        "fallback_used": False,
+        "fallback_reason": "",
     }
 
 
@@ -1072,6 +1259,9 @@ def _parse_speak_args(args):
     voice = DEFAULT_TTS_VOICE
     rate = DEFAULT_TTS_RATE
     pitch = DEFAULT_TTS_PITCH
+    engine = "auto"
+    gemini_voice = None
+    style = None
     also_text = False
     use_stdin = False
     pos = []
@@ -1096,6 +1286,24 @@ def _parse_speak_args(args):
         elif tok.startswith("--pitch="):
             pitch = tok.split("=", 1)[1].strip()
             i += 1
+        elif tok == "--engine" and i + 1 < len(args):
+            engine = args[i + 1].strip().lower()
+            i += 2
+        elif tok.startswith("--engine="):
+            engine = tok.split("=", 1)[1].strip().lower()
+            i += 1
+        elif tok == "--gemini-voice" and i + 1 < len(args):
+            gemini_voice = args[i + 1].strip()
+            i += 2
+        elif tok.startswith("--gemini-voice="):
+            gemini_voice = tok.split("=", 1)[1].strip()
+            i += 1
+        elif tok == "--style" and i + 1 < len(args):
+            style = args[i + 1]
+            i += 2
+        elif tok.startswith("--style="):
+            style = tok.split("=", 1)[1]
+            i += 1
         elif tok == "--also-text":
             also_text = True
             i += 1
@@ -1107,18 +1315,30 @@ def _parse_speak_args(args):
         else:
             pos.append(tok)
             i += 1
-    return voice, rate, pitch, also_text, use_stdin, pos
+    if engine not in ("auto", "gemini", "edge"):
+        raise ValueError(f"invalid --engine '{engine}' (allowed: auto, gemini, edge)")
+    return {
+        "voice": voice,
+        "rate": rate,
+        "pitch": pitch,
+        "engine": engine,
+        "gemini_voice": gemini_voice,
+        "style": style,
+        "also_text": also_text,
+        "use_stdin": use_stdin,
+        "pos": pos,
+    }
 
 
 def cmd_speak(args, cfg):
-    """Synthesize Taiwanese Mandarin speech and post a native Discord voice message (flags=8192) to #chief."""
+    """Synthesize speech (Gemini Emotional TTS with seamless edge-tts fallback) and post native Discord voice."""
     try:
-        voice, rate, pitch, also_text, use_stdin, pos = _parse_speak_args(args)
+        opts = _parse_speak_args(args)
     except ValueError as exc:
         print(f"Error: {exc}", file=sys.stderr)
         return 1
 
-    text = sys.stdin.read() if use_stdin else " ".join(pos)
+    text = sys.stdin.read() if opts["use_stdin"] else " ".join(opts["pos"])
     text = re.sub(r"\s+", " ", (text or "").strip())
     if not text:
         print("Error: spoken text required (pass TEXT or --stdin)", file=sys.stderr)
@@ -1133,11 +1353,23 @@ def cmd_speak(args, cfg):
     with tempfile.TemporaryDirectory(prefix="chief-tts-") as td:
         ogg_path = os.path.join(td, "voice-message.ogg")
         try:
-            duration_secs, waveform_b64 = synthesize_discord_voice_ogg(text, ogg_path, voice=voice, rate=rate, pitch=pitch)
+            synth = synthesize_voice_with_fallback(
+                text,
+                ogg_path,
+                cfg,
+                engine=opts["engine"],
+                edge_voice=opts["voice"],
+                edge_rate=opts["rate"],
+                edge_pitch=opts["pitch"],
+                gemini_voice=opts["gemini_voice"],
+                gemini_style=opts["style"],
+            )
         except Exception as exc:
             print(f"Error: TTS synthesis failed: {redact_secrets(exc)}", file=sys.stderr)
             return 1
 
+        duration_secs = synth["duration_secs"]
+        waveform_b64 = synth["waveform_b64"]
         native_voice = False
         via = "bot" if use_bot else "webhook"
         resp = {}
@@ -1189,18 +1421,72 @@ def cmd_speak(args, cfg):
         merge_history_records([rec], cfg["history_file"])
         _island_toast("out", f"[voice] {text}", 0, 0)
 
-    if also_text:
+    if opts["also_text"]:
         cmd_send([text], cfg)
+
+    out_info = {
+        "ok": True,
+        "via": via,
+        "provider": synth["provider"],
+        "fallback_used": synth["fallback_used"],
+        "native_voice": native_voice,
+        "voice": synth["voice"],
+        "duration_secs": duration_secs,
+        "message_id": mid,
+    }
+    if synth["provider"] == "edge":
+        out_info["rate"] = opts["rate"]
+        out_info["pitch"] = opts["pitch"]
+    print(json.dumps(out_info, ensure_ascii=False))
+    return 0
+
+
+def cmd_install_gemini_key(args, cfg):
+    """Read GEMINI_API_KEY from stdin, validate live against gemini-2.5-flash-preview-tts, save chmod 600."""
+    if "--stdin" not in args:
+        print("Error: pass --stdin and pipe API key via stdin (never pass keys on CLI args)", file=sys.stderr)
+        return 1
+
+    voice_override = None
+    i = 0
+    while i < len(args):
+        if args[i] == "--voice" and i + 1 < len(args):
+            voice_override = args[i + 1].strip()
+            i += 2
+        elif args[i].startswith("--voice="):
+            voice_override = args[i].split("=", 1)[1].strip()
+            i += 1
+        else:
+            i += 1
+
+    api_key = sys.stdin.read().strip()
+    if not api_key or len(api_key) < 20 or any(c.isspace() for c in api_key):
+        print("Error: invalid Gemini API key format (empty, too short, or contains whitespace)", file=sys.stderr)
+        return 1
+    register_secret(api_key)
+
+    try:
+        _, model_info = gemini_api_request("GET", f"models/{GEMINI_TTS_MODEL}", api_key, timeout=15)
+    except Exception as exc:
+        print(f"Error: Gemini API key rejected ({redact_secrets(exc)})", file=sys.stderr)
+        return 1
+
+    existing = parse_kv_file(cfg["gemini_env_file"])
+    voice = voice_override or existing.get("GEMINI_TTS_VOICE") or DEFAULT_GEMINI_VOICE
+    lines = [
+        f"GEMINI_API_KEY={api_key}",
+        f"GEMINI_TTS_VOICE={voice}",
+    ]
+    if existing.get("GEMINI_TTS_STYLE"):
+        lines.append(f"GEMINI_TTS_STYLE={existing['GEMINI_TTS_STYLE']}")
+    atomic_write_private(cfg["gemini_env_file"], ("\n".join(lines) + "\n").encode("utf-8"), mode=0o600)
 
     print(json.dumps({
         "ok": True,
-        "via": via,
-        "native_voice": native_voice,
+        "provider": "gemini",
+        "model": model_info.get("name") or f"models/{GEMINI_TTS_MODEL}",
         "voice": voice,
-        "rate": rate,
-        "pitch": pitch,
-        "duration_secs": duration_secs,
-        "message_id": mid,
+        "env_file": cfg["gemini_env_file"],
     }, ensure_ascii=False))
     return 0
 
@@ -1731,10 +2017,56 @@ def cmd_selftest():
         cmd_def = build_tts_command("edge-tts", "hi", "/tmp/x.mp3")
         assert "--voice" in cmd_def and "zh-TW-HsiaoYuNeural" in cmd_def
         assert "--rate=-3%" in cmd_def and "--pitch=-16Hz" in cmd_def, cmd_def
-        v_p, r_p, pi_p, at_p, si_p, pos_p = _parse_speak_args(["--pitch", "-10Hz", "--rate=-5%", "hello"])
-        assert (v_p, r_p, pi_p, at_p, si_p, pos_p) == ("zh-TW-HsiaoYuNeural", "-5%", "-10Hz", False, False, ["hello"])
-        cmd_custom = build_tts_command("edge-tts", "hi", "/tmp/x.mp3", voice=v_p, rate=r_p, pitch=pi_p)
+        opts_p = _parse_speak_args(["--pitch", "-10Hz", "--rate=-5%", "--engine", "gemini", "--gemini-voice=Sulafat", "hello"])
+        assert opts_p["voice"] == "zh-TW-HsiaoYuNeural" and opts_p["rate"] == "-5%" and opts_p["pitch"] == "-10Hz"
+        assert opts_p["engine"] == "gemini" and opts_p["gemini_voice"] == "Sulafat" and opts_p["pos"] == ["hello"]
+        cmd_custom = build_tts_command("edge-tts", "hi", "/tmp/x.mp3", voice=opts_p["voice"], rate=opts_p["rate"], pitch=opts_p["pitch"])
         assert "--pitch=-10Hz" in cmd_custom and "--rate=-5%" in cmd_custom, cmd_custom
+
+        # 11. Gemini Emotional TTS inlineData PCM -> Opus OGG + HTTP 429 auto-fallback + key redaction
+        pcm24 = struct.pack("<24000h", *[int(18000 * math.sin(2.0 * math.pi * 330.0 * i / 24000.0)) for i in range(24000)])
+        mock_gem_resp = {
+            "candidates": [{
+                "content": {
+                    "parts": [{
+                        "inlineData": {
+                            "mimeType": "audio/L16;codec=pcm;rate=24000",
+                            "data": base64.b64encode(pcm24).decode("ascii"),
+                        }
+                    }]
+                }
+            }]
+        }
+        g_ogg = os.path.join(td, "gemini-test.ogg")
+        g_dur, g_wave = synthesize_gemini_voice_ogg(
+            "開車專心",
+            g_ogg,
+            "AIzaSyFAKE_KEY_FOR_SELFTEST_1234567890",
+            voice="Kore",
+            request_fn=lambda m, p, k, payload=None, timeout=45: (200, mock_gem_resp),
+        )
+        assert abs(g_dur - 1.0) < 0.02 and os.path.getsize(g_ogg) > 500 and len(base64.b64decode(g_wave)) == 256
+
+        # Auto-fallback to edge-tts when Gemini throws HTTP 429 quota error
+        cfg_gem = dict(cfg, gemini_api_key="AIzaSyFAKE_KEY_FOR_SELFTEST_1234567890", gemini_voice="Kore", gemini_style=DEFAULT_GEMINI_STYLE)
+        def fail_429(*_a, **_kw):
+            raise RuntimeError("Gemini HTTP 429: RESOURCE_EXHAUSTED")
+        fb_res = synthesize_voice_with_fallback(
+            "fallback test",
+            os.path.join(td, "fb.ogg"),
+            cfg_gem,
+            engine="auto",
+            gemini_synth_fn=fail_429,
+            edge_synth_fn=lambda t, p, voice=None, rate=None, pitch=None: (1.23, wave_b64),
+        )
+        assert fb_res["provider"] == "edge" and fb_res["fallback_used"] is True and "429" in fb_res["fallback_reason"], fb_res
+
+        # Negative: GEMINI_API_KEY redacted everywhere & install-gemini-key rejects missing --stdin
+        fake_gkey = "AIzaSyFAKE_SECRET_GEMINI_KEY_99999999999"
+        register_secret(fake_gkey)
+        red_g = redact_secrets(f"err key={fake_gkey} token {fake_gkey}")
+        assert fake_gkey not in red_g and "AIzaSy" not in red_g, red_g
+        assert cmd_install_gemini_key([], cfg) == 1
 
     print(json.dumps({
         "ok": True,
@@ -1749,6 +2081,7 @@ def cmd_selftest():
             "secret_redaction",
             "island_preview_sanitization_cjk_images_and_voice",
             "voice_waveform_payload_and_empty_text_guard",
+            "gemini_tts_pcm_to_opus_and_429_edge_fallback",
         ],
     }, ensure_ascii=False))
     return 0
@@ -1759,8 +2092,8 @@ def main():
     if not args or args[0] in ("-h", "--help", "help"):
         print(
             "Usage: chief-discord.py <send [--file PATH ...] [--stdin | TEXT] | "
-            "speak [--voice VOICE] [--rate RATE] [--pitch PITCH] [--also-text] [--stdin | TEXT] | "
-            "history [N] [--json] | sync [N] | install-token --stdin | daemon | --selftest>",
+            "speak [--engine auto|gemini|edge] [--gemini-voice V] [--style S] [--voice V] [--rate R] [--pitch P] [--also-text] [--stdin | TEXT] | "
+            "history [N] [--json] | sync [N] | install-token --stdin | install-gemini-key --stdin [--voice V] | daemon | --selftest>",
             file=sys.stderr,
         )
         return 1
@@ -1780,6 +2113,8 @@ def main():
         return cmd_sync(args[1:], cfg)
     if sub == "install-token":
         return cmd_install_token(args[1:], cfg)
+    if sub == "install-gemini-key":
+        return cmd_install_gemini_key(args[1:], cfg)
     if sub == "daemon":
         return cmd_daemon(cfg)
 
