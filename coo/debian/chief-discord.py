@@ -1710,7 +1710,57 @@ def build_combined_components(buttons=None, selects=None, select_jsons=None, com
     return rows
 
 
-def build_progress_embed(title, state, detail="", steps=None, step_done=0, elapsed_s=None):
+def parse_embed_field_spec(spec):
+    """Parse --field 'name|value' or 'name|value|inline' into a redacted Discord embed field dict."""
+    if not isinstance(spec, str) or "|" not in spec:
+        raise ValueError(f"invalid --field spec '{spec}' (expected 'name|value' or 'name|value|inline')")
+    parts = spec.split("|")
+    name = parts[0].strip()
+    inline = False
+    if len(parts) >= 3:
+        flag = parts[-1].strip().lower()
+        if flag in ("inline", "true", "1"):
+            inline = True
+            value = "|".join(parts[1:-1]).strip()
+        elif flag in ("block", "false", "0"):
+            inline = False
+            value = "|".join(parts[1:-1]).strip()
+        else:
+            value = "|".join(parts[1:]).strip()
+    else:
+        value = parts[1].strip()
+    if not name or not value:
+        raise ValueError(f"invalid --field spec '{spec}' (name and value must be non-empty)")
+    return {
+        "name": redact_secrets(name)[:256],
+        "value": redact_secrets(value)[:1024],
+        "inline": inline,
+    }
+
+
+def normalize_embed_fields(fields):
+    """Normalize up to 10 Discord embed fields with 256/1024 char caps and secret redaction."""
+    if not fields:
+        return []
+    out = []
+    for item in fields:
+        if isinstance(item, str):
+            f = parse_embed_field_spec(item)
+        elif isinstance(item, dict):
+            name = redact_secrets(str(item.get("name") or "")).strip()[:256]
+            value = redact_secrets(str(item.get("value") or "")).strip()[:1024]
+            if not name or not value:
+                raise ValueError("embed field name and value must be non-empty")
+            f = {"name": name, "value": value, "inline": bool(item.get("inline", False))}
+        else:
+            raise ValueError("embed field must be a dict or 'name|value[|inline]' string")
+        out.append(f)
+        if len(out) >= 10:
+            break
+    return out
+
+
+def build_progress_embed(title, state, detail="", steps=None, step_done=0, elapsed_s=None, fields=None):
     """Build a polished cold Catppuccin Mocha live progress card embed (ZERO orange)."""
     st = str(state or "").strip().lower()
     if st not in PROGRESS_STATES:
@@ -1759,13 +1809,17 @@ def build_progress_embed(title, state, detail="", steps=None, step_done=0, elaps
     else:
         footer_text = f"{now_hms} 更新"
 
-    return {
+    embed = {
         "author": {"name": author_name[:256]},
         "title": clean_title[:256],
         "description": ("\n\n".join(sections) or f"{meta['icon']} {meta['label']}")[:4000],
         "color": meta["color"],
         "footer": {"text": footer_text},
     }
+    norm_fields = normalize_embed_fields(fields)
+    if norm_fields:
+        embed["fields"] = norm_fields
+    return embed
 
 
 def load_progress_cards(registry_path, now=None):
@@ -4199,6 +4253,8 @@ def cmd_edit(args, cfg, *, patch_fn=None):
     embed_title = None
     embed_desc = None
     embed_color = None
+    field_specs = []
+    clear_fields = False
     use_stdin = False
     pos = []
     i = 1
@@ -4221,6 +4277,15 @@ def cmd_edit(args, cfg, *, patch_fn=None):
             i += 2
         elif tok.startswith("--embed-color="):
             embed_color = tok.split("=", 1)[1]
+            i += 1
+        elif tok == "--field" and i + 1 < len(args):
+            field_specs.append(args[i + 1])
+            i += 2
+        elif tok.startswith("--field="):
+            field_specs.append(tok.split("=", 1)[1])
+            i += 1
+        elif tok == "--clear-fields":
+            clear_fields = True
             i += 1
         elif tok == "--button" and i + 1 < len(args):
             buttons.append(args[i + 1])
@@ -4297,6 +4362,12 @@ def cmd_edit(args, cfg, *, patch_fn=None):
         print(f"Error: invalid button/select/components spec: {exc}", file=sys.stderr)
         return 1
 
+    try:
+        parsed_fields = normalize_embed_fields([parse_embed_field_spec(s) for s in field_specs]) if field_specs else []
+    except Exception as exc:
+        print(f"Error: invalid --field spec: {exc}", file=sys.stderr)
+        return 1
+
     color_int = EMBED_COLOR_SKY
     if embed_color is not None:
         try:
@@ -4309,12 +4380,16 @@ def cmd_edit(args, cfg, *, patch_fn=None):
     text = (sys.stdin.read() if use_stdin else " ".join(pos)).strip()
     if text:
         payload["content"] = text[:2000]
-    if embed_title is not None or embed_desc is not None:
+    if embed_title is not None or embed_desc is not None or parsed_fields or clear_fields:
         emb = {"color": color_int}
         if embed_title is not None:
             emb["title"] = str(embed_title)[:256]
         if embed_desc is not None:
             emb["description"] = str(embed_desc)[:4000]
+        if parsed_fields:
+            emb["fields"] = parsed_fields
+        elif clear_fields:
+            emb["fields"] = []
         payload["embeds"] = [emb]
     if clear_components:
         payload["components"] = []
@@ -4322,7 +4397,7 @@ def cmd_edit(args, cfg, *, patch_fn=None):
         payload["components"] = components
 
     if not payload:
-        print("Error: edit requires at least one of TEXT/--stdin, --embed-*, --button/--select, or --clear-components", file=sys.stderr)
+        print("Error: edit requires at least one of TEXT/--stdin, --embed-*, --field/--clear-fields, --button/--select, or --clear-components", file=sys.stderr)
         return 1
 
     if patch_fn is None and not (cfg.get("token") and cfg.get("channel_id")):
@@ -4354,6 +4429,8 @@ def cmd_progress(args, cfg, *, send_fn=None, patch_fn=None):
     steps_raw = None
     state = "working" if action == "start" else ""
     step_done = None
+    field_specs = []
+    clear_fields = False
     buttons = []
     selects = []
     select_jsons = []
@@ -4399,6 +4476,15 @@ def cmd_progress(args, cfg, *, send_fn=None, patch_fn=None):
             i += 2
         elif tok.startswith("--step-done="):
             step_done = tok.split("=", 1)[1].strip()
+            i += 1
+        elif tok == "--field" and i + 1 < len(args):
+            field_specs.append(args[i + 1])
+            i += 2
+        elif tok.startswith("--field="):
+            field_specs.append(tok.split("=", 1)[1])
+            i += 1
+        elif tok == "--clear-fields":
+            clear_fields = True
             i += 1
         elif tok == "--button" and i + 1 < len(args):
             buttons.append(args[i + 1])
@@ -4455,6 +4541,12 @@ def cmd_progress(args, cfg, *, send_fn=None, patch_fn=None):
         print(f"Error: invalid button/select spec: {exc}", file=sys.stderr)
         return 1
 
+    try:
+        parsed_fields = normalize_embed_fields([parse_embed_field_spec(s) for s in field_specs]) if field_specs else []
+    except Exception as exc:
+        print(f"Error: invalid --field spec: {exc}", file=sys.stderr)
+        return 1
+
     step_done_int = None
     if step_done is not None:
         if not step_done.isdigit():
@@ -4474,8 +4566,10 @@ def cmd_progress(args, cfg, *, send_fn=None, patch_fn=None):
             print("Error: DISCORD_BOT_TOKEN + DISCORD_CHANNEL_ID required for progress start", file=sys.stderr)
             return 1
         steps = [s.strip() for s in (steps_raw or "").split("|") if s.strip()]
+        eff_fields = parsed_fields if parsed_fields else []
         embed = build_progress_embed(
-            title, "working", detail=detail, steps=steps, step_done=step_done_int or 0, elapsed_s=0
+            title, "working", detail=detail, steps=steps, step_done=step_done_int or 0, elapsed_s=0,
+            fields=eff_fields,
         )
         extra = build_send_extra_payload(embeds=[embed], components=components)
         if modal_specs:
@@ -4495,6 +4589,7 @@ def cmd_progress(args, cfg, *, send_fn=None, patch_fn=None):
             "steps": steps,
             "step_done": step_done_int or 0,
             "state": "working",
+            "fields": eff_fields,
             "created_ts": now_ts,
             "updated_ts": now_ts,
         }
@@ -4528,8 +4623,15 @@ def cmd_progress(args, cfg, *, send_fn=None, patch_fn=None):
         eff_done = len(eff_steps)
     created_ts = float(entry.get("created_ts") or now_ts)
     elapsed_s = max(0, int(now_ts - created_ts))
+    if parsed_fields:
+        eff_fields = parsed_fields
+    elif clear_fields:
+        eff_fields = []
+    else:
+        eff_fields = normalize_embed_fields(entry.get("fields") or [])
     embed = build_progress_embed(
-        eff_title, state, detail=detail, steps=eff_steps, step_done=eff_done, elapsed_s=elapsed_s
+        eff_title, state, detail=detail, steps=eff_steps, step_done=eff_done, elapsed_s=elapsed_s,
+        fields=eff_fields,
     )
     payload = {"embeds": [embed]}
     if clear_components:
@@ -4550,6 +4652,7 @@ def cmd_progress(args, cfg, *, send_fn=None, patch_fn=None):
         "steps": eff_steps,
         "step_done": eff_done,
         "state": state,
+        "fields": eff_fields,
         "updated_ts": now_ts,
     })
     cards[key] = entry
@@ -5975,17 +6078,71 @@ def cmd_selftest():
         assert "耗時" not in emb_no_elapsed["footer"]["text"] and emb_no_elapsed["footer"]["text"].endswith(" 更新")
         assert "state=" not in emb_no_elapsed["footer"]["text"]
 
-        # Positive 19b: cmd_edit PATCHes exact message_id with embed + clear-components
+        # Positive 19b: cmd_edit PATCHes exact message_id with embed + fields + clear-components
         edit_patches = []
         assert cmd_edit([
-            "777001", "更新後內文", "--embed-title", "狀態更新", "--embed-color", "#94e2d5", "--clear-components",
+            "777001", "更新後內文", "--embed-title", "狀態更新", "--embed-color", "#94e2d5",
+            "--field", "檔案|coo/debian/chief-discord.py|inline",
+            "--field", "指令|python3 chief-discord.py --selftest",
+            "--clear-components",
         ], cfg, patch_fn=lambda u, t, p: edit_patches.append((u, p)) or (200, {"id": "777001"})) == 0
         assert edit_patches[0][0].endswith("/messages/777001")
         assert edit_patches[0][1]["components"] == [] and edit_patches[0][1]["embeds"][0]["color"] == EMBED_COLOR_TEAL
+        assert edit_patches[0][1]["embeds"][0]["fields"] == [
+            {"name": "檔案", "value": "coo/debian/chief-discord.py", "inline": True},
+            {"name": "指令", "value": "python3 chief-discord.py --selftest", "inline": False},
+        ]
 
-        # Negative 19c: non-numeric edit id, forbidden orange color, unknown progress key, invalid progress state, and emoji buttons/selects rejected
+        # Positive 19d: progress start/update with repeatable --field (inline + block), secret redaction, persistence, replace, and --clear-fields
+        fake_field_secret = "AIzaSyFAKE_FIELD_SECRET_9999"
+        register_secret(fake_field_secret)
+        assert cmd_progress([
+            "start", "--key", "deploy-fields", "--title", "進度卡欄位測試",
+            "--detail", "完整攤開技術細節", "--steps", "修改|驗證",
+            "--field", "修改檔案|chief-discord.py|inline",
+            "--field", f"檢查命令|selftest token={fake_field_secret}|false",
+            "--button", "查看詳情|secondary|act:field_ok",
+        ], cfg, send_fn=mock_prog_send) == 0
+        f_start_payload = prog_sent[-1][1]
+        f_start_emb = f_start_payload["embeds"][0]
+        assert "█" not in f_start_emb["description"] and "░" not in f_start_emb["description"]
+        assert all(not _has_button_emoji(b["label"]) for r in f_start_payload["components"] for b in r["components"])
+        assert len(f_start_emb["fields"]) == 2
+        assert f_start_emb["fields"][0] == {"name": "修改檔案", "value": "chief-discord.py", "inline": True}
+        assert f_start_emb["fields"][1]["name"] == "檢查命令" and f_start_emb["fields"][1]["inline"] is False
+        assert fake_field_secret not in f_start_emb["fields"][1]["value"] and "[REDACTED" in f_start_emb["fields"][1]["value"]
+        raw_cards_txt = open(cfg["progress_cards_file"], encoding="utf-8").read()
+        assert fake_field_secret not in raw_cards_txt
+
+        # Update without --field preserves persisted fields
+        assert cmd_progress([
+            "update", "--key", "deploy-fields", "--state", "verifying", "--step-done", "1",
+        ], cfg, patch_fn=mock_prog_patch) == 0
+        f_keep_emb = prog_patched[-1][1]["embeds"][0]
+        assert f_keep_emb["fields"] == f_start_emb["fields"]
+
+        # Update with --field replaces persisted fields
+        assert cmd_progress([
+            "update", "--key", "deploy-fields", "--state", "done",
+            "--field", "結果|22/22 PASS|1",
+        ], cfg, patch_fn=mock_prog_patch) == 0
+        f_rep_emb = prog_patched[-1][1]["embeds"][0]
+        assert f_rep_emb["fields"] == [{"name": "結果", "value": "22/22 PASS", "inline": True}]
+
+        # Update with --clear-fields clears persisted fields
+        assert cmd_progress([
+            "update", "--key", "deploy-fields", "--state", "done", "--clear-fields",
+        ], cfg, patch_fn=mock_prog_patch) == 0
+        f_clr_emb = prog_patched[-1][1]["embeds"][0]
+        assert "fields" not in f_clr_emb
+
+        # Negative 19c: non-numeric edit id, forbidden orange color, unknown progress key, invalid progress state, malformed --field, and emoji buttons/selects rejected
         assert cmd_edit(["not-a-num", "hi"], cfg, patch_fn=mock_prog_patch) == 1
         assert cmd_edit(["777001", "--embed-title", "bad", "--embed-color", "#" + "fab" + "387"], cfg, patch_fn=mock_prog_patch) == 1
+        assert cmd_edit(["777001", "--field", "no_pipe"], cfg, patch_fn=mock_prog_patch) == 1
+        assert cmd_progress(["start", "--key", "bad-f", "--title", "壞欄位", "--field", "no_pipe"], cfg, send_fn=mock_prog_send) == 1
+        assert cmd_progress(["update", "--key", "deploy-fields", "--state", "done", "--field", "|empty_name"], cfg, patch_fn=mock_prog_patch) == 1
+        assert cmd_progress(["update", "--key", "deploy-fields", "--state", "done", "--field", "empty_val|   |inline"], cfg, patch_fn=mock_prog_patch) == 1
         assert cmd_progress(["update", "--key", "nonexistent-key", "--state", "done"], cfg, patch_fn=mock_prog_patch) == 1
         assert cmd_progress(["update", "--key", "deploy-v2", "--state", "bogus_state"], cfg, patch_fn=mock_prog_patch) == 1
         try:
@@ -6092,8 +6249,8 @@ def main():
     if not args or args[0] in ("-h", "--help", "help"):
         print(
             "Usage: chief-discord.py <send [--button 'label|style|custom_id' ...] [--select 'id|ph|lbl=val[:desc];...' ...] [--select-json JSON] [--modal-json JSON] [--modal-file PATH] [--components-json JSON | --components-file PATH] [--file PATH ...] [--reply-to MSG_ID] [--stdin | TEXT] | "
-            "edit <msg_id> [TEXT | --stdin] [--embed-title T] [--embed-desc D] [--embed-color HEX] [--button ...] [--select ...] [--modal-json JSON] [--clear-components] | "
-            "progress <start|update> --key K ... | "
+            "edit <msg_id> [TEXT | --stdin] [--embed-title T] [--embed-desc D] [--embed-color HEX] [--field 'name|val[|inline]'] [--clear-fields] [--button ...] [--select ...] [--modal-json JSON] [--clear-components] | "
+            "progress <start|update> --key K [--field 'name|val[|inline]'] [--clear-fields] ... | "
             "panel | speak [--engine auto|gemini|edge] [--gemini-voice V] [--style S] [--voice V] [--rate R] [--pitch P] [--also-text] [--stdin | TEXT] | "
             "typing-stop | health [--json] | history [N] [--json] | sync [N] | install-token --stdin | install-gemini-key --stdin [--voice V] | daemon | --selftest>",
             file=sys.stderr,
