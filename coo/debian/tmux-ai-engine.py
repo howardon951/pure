@@ -11,7 +11,7 @@ Features:
 
 import collections
 import concurrent.futures
-from datetime import datetime, timedelta
+from datetime import datetime, timedelta, timezone
 import hashlib
 import json
 import os
@@ -34,9 +34,18 @@ INBOX_LOG = os.path.join(LOG_DIR, "inbox.jsonl")
 DISCORD_SHARE_DIR = os.path.join(os.path.expanduser("~"), ".local", "share", "chief-discord")
 DISCORD_INBOX_LOG = os.path.join(DISCORD_SHARE_DIR, "inbox.jsonl")
 DISCORD_INBOX_CURSOR = os.path.join(DISCORD_SHARE_DIR, "inbox.cursor")
+DISCORD_HISTORY_LOG = os.path.join(DISCORD_SHARE_DIR, "history.jsonl")
 CHIEF_EVENTS_LOG = os.path.join(LOG_DIR, "chief-events.jsonl")
 CHIEF_EVENTS_CURSOR = os.path.join(LOG_DIR, "chief-events.cursor")
 PATROL_STATE_FILE = os.path.join(LOG_DIR, "patrol-state.json")
+PROACTIVE_STATE_FILE = os.path.join(LOG_DIR, "proactive-state.json")
+TAIPEI_TZ = timezone(timedelta(hours=8))
+PROACTIVE_PULSE_HINT = (
+    "Autonomous Dot-style check-in pulse: review recent #chief history, docs/STATE.md, "
+    "content/published.md, and current Taipei time; if genuinely helpful or following up "
+    "on an open commitment/KPI/pre-stream check, send 1 natural human message in #chief Discord; "
+    "otherwise stay silent."
+)
 PATROL_REPOS = [
     ("hermes", os.path.join(os.path.expanduser("~"), "hermes")),
     ("pure", os.path.join(os.path.expanduser("~"), "pure")),
@@ -3218,6 +3227,242 @@ def cmd_patrol_check(args):
     print(json.dumps({"ok": False, "emitted": (not no_write), "issues": issues}, ensure_ascii=False))
 
 
+def _parse_iso_epoch(ts_str):
+    s = str(ts_str or "").strip()
+    if not s:
+        return None
+    try:
+        if s.endswith("Z"):
+            s = s[:-1] + "+00:00"
+        return datetime.fromisoformat(s).timestamp()
+    except Exception:
+        return None
+
+
+def _read_discord_last_timestamps(history_path):
+    """Return (last_human_ts, last_bot_ts) epoch floats from chief-discord history.jsonl."""
+    last_human = None
+    last_bot = None
+    if not history_path or not os.path.isfile(history_path):
+        return None, None
+    try:
+        with open(history_path, "r", encoding="utf-8", errors="replace") as f:
+            for ln in f:
+                s = ln.strip()
+                if not s:
+                    continue
+                try:
+                    rec = json.loads(s)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(rec, dict):
+                    continue
+                ep = _parse_iso_epoch(rec.get("ts"))
+                if ep is None:
+                    continue
+                is_bot_side = bool(rec.get("is_bot") or rec.get("is_webhook"))
+                if is_bot_side:
+                    if last_bot is None or ep > last_bot:
+                        last_bot = ep
+                else:
+                    if last_human is None or ep > last_human:
+                        last_human = ep
+    except OSError:
+        return None, None
+    return last_human, last_bot
+
+
+def _is_taipei_waking_hour(hour_tpe):
+    """Waking hours: 10:00..23:59 and 00:00..01:59 Asia/Taipei (silent 02:00..09:59)."""
+    h = int(hour_tpe) % 24
+    return (10 <= h < 24) or (0 <= h < 2)
+
+
+def evaluate_proactive_pulse(
+    now_epoch,
+    last_human_ts,
+    last_bot_ts,
+    last_pulse_ts=None,
+    min_idle_min=30.0,
+    min_gap_min=45.0,
+    force=False,
+):
+    """Pure gatekeeper for Dot-style autonomous proactive check-in pulses."""
+    now = float(now_epoch)
+    dt_tpe = datetime.fromtimestamp(now, tz=TAIPEI_TZ)
+    hour_tpe = dt_tpe.hour
+    taipei_iso = dt_tpe.isoformat(timespec="seconds")
+
+    mins_since_human = round(max(0.0, (now - float(last_human_ts)) / 60.0), 1) if last_human_ts is not None else None
+    mins_since_bot = round(max(0.0, (now - float(last_bot_ts)) / 60.0), 1) if last_bot_ts is not None else None
+
+    bot_candidates = [float(x) for x in (last_bot_ts, last_pulse_ts) if x is not None]
+    effective_bot_ts = max(bot_candidates) if bot_candidates else None
+    mins_since_effective_bot = (
+        round(max(0.0, (now - effective_bot_ts) / 60.0), 1) if effective_bot_ts is not None else None
+    )
+
+    if not force:
+        if not _is_taipei_waking_hour(hour_tpe):
+            return {
+                "ok": True,
+                "emitted": False,
+                "reason": "quiet_hours",
+                "ts": taipei_iso,
+                "hour_tpe": hour_tpe,
+                "mins_since_human": mins_since_human,
+                "mins_since_bot": mins_since_bot,
+            }
+        if mins_since_human is not None and mins_since_human < float(min_idle_min):
+            return {
+                "ok": True,
+                "emitted": False,
+                "reason": "recent_human_activity",
+                "ts": taipei_iso,
+                "hour_tpe": hour_tpe,
+                "mins_since_human": mins_since_human,
+                "mins_since_bot": mins_since_bot,
+            }
+        if (
+            effective_bot_ts is not None
+            and (last_human_ts is None or effective_bot_ts >= float(last_human_ts))
+            and mins_since_effective_bot < float(min_gap_min)
+        ):
+            return {
+                "ok": True,
+                "emitted": False,
+                "reason": "cooldown_no_spam",
+                "ts": taipei_iso,
+                "hour_tpe": hour_tpe,
+                "mins_since_human": mins_since_human,
+                "mins_since_bot": mins_since_bot,
+            }
+
+    event = {
+        "event": "PROACTIVE_PULSE",
+        "ts": taipei_iso,
+        "hour_tpe": hour_tpe,
+        "mins_since_human": mins_since_human,
+        "mins_since_bot": mins_since_bot,
+        "hint": PROACTIVE_PULSE_HINT,
+    }
+    return {
+        "ok": True,
+        "emitted": True,
+        "reason": "forced" if force else "eligible",
+        "event": event,
+    }
+
+
+def cmd_proactive_pulse(args):
+    """Autonomous Dot-style proactive check-in pulse for #chief Discord (systemd timer driven)."""
+    events_file = os.environ.get("CHIEF_EVENTS_FILE", CHIEF_EVENTS_LOG)
+    history_file = os.environ.get("CHIEF_DISCORD_HISTORY", DISCORD_HISTORY_LOG)
+    state_file = os.environ.get("CHIEF_PROACTIVE_STATE", PROACTIVE_STATE_FILE)
+    min_idle_min = 30.0
+    min_gap_min = 45.0
+    force = False
+    no_write = False
+    now_epoch = None
+
+    i = 0
+    while i < len(args):
+        tok = args[i]
+        if tok == "--force":
+            force = True
+            i += 1
+        elif tok == "--no-write":
+            no_write = True
+            i += 1
+        elif tok == "--min-idle-min" and i + 1 < len(args):
+            min_idle_min = max(0.0, float(args[i + 1]))
+            i += 2
+        elif tok.startswith("--min-idle-min="):
+            min_idle_min = max(0.0, float(tok.split("=", 1)[1]))
+            i += 1
+        elif tok == "--min-gap-min" and i + 1 < len(args):
+            min_gap_min = max(0.0, float(args[i + 1]))
+            i += 2
+        elif tok.startswith("--min-gap-min="):
+            min_gap_min = max(0.0, float(tok.split("=", 1)[1]))
+            i += 1
+        elif tok == "--events-file" and i + 1 < len(args):
+            events_file = args[i + 1]
+            i += 2
+        elif tok.startswith("--events-file="):
+            events_file = tok.split("=", 1)[1]
+            i += 1
+        elif tok == "--history-file" and i + 1 < len(args):
+            history_file = args[i + 1]
+            i += 2
+        elif tok.startswith("--history-file="):
+            history_file = tok.split("=", 1)[1]
+            i += 1
+        elif tok == "--state-file" and i + 1 < len(args):
+            state_file = args[i + 1]
+            i += 2
+        elif tok.startswith("--state-file="):
+            state_file = tok.split("=", 1)[1]
+            i += 1
+        elif tok == "--now-epoch" and i + 1 < len(args):
+            now_epoch = float(args[i + 1])
+            i += 2
+        elif tok.startswith("--now-epoch="):
+            now_epoch = float(tok.split("=", 1)[1])
+            i += 1
+        else:
+            i += 1
+
+    now = time.time() if now_epoch is None else now_epoch
+    last_human_ts, last_bot_ts = _read_discord_last_timestamps(history_file)
+    last_pulse_ts = None
+    if state_file and os.path.isfile(state_file):
+        try:
+            st_obj = json.loads(open(state_file, "r", encoding="utf-8").read())
+            if isinstance(st_obj, dict) and st_obj.get("last_pulse_ts") is not None:
+                last_pulse_ts = float(st_obj["last_pulse_ts"])
+        except Exception:
+            last_pulse_ts = None
+
+    res = evaluate_proactive_pulse(
+        now,
+        last_human_ts,
+        last_bot_ts,
+        last_pulse_ts=last_pulse_ts,
+        min_idle_min=min_idle_min,
+        min_gap_min=min_gap_min,
+        force=force,
+    )
+    if not res["emitted"]:
+        print(json.dumps(res, ensure_ascii=False))
+        return
+
+    ev = res["event"]
+    if not no_write:
+        parent = os.path.dirname(os.path.abspath(events_file))
+        os.makedirs(parent, mode=0o700, exist_ok=True)
+        line = (json.dumps(ev, ensure_ascii=False) + "\n").encode("utf-8")
+        fd = os.open(events_file, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.fchmod(fd, 0o600)
+            os.write(fd, line)
+            os.fsync(fd)
+        finally:
+            os.close(fd)
+        if state_file:
+            _atomic_write_json_private(state_file, {"last_pulse_ts": now, "ts": ev["ts"]}, mode=0o600)
+
+    print(json.dumps({
+        "ok": True,
+        "emitted": (not no_write),
+        "reason": res["reason"],
+        "ts": ev["ts"],
+        "hour_tpe": ev["hour_tpe"],
+        "mins_since_human": ev["mins_since_human"],
+        "mins_since_bot": ev["mins_since_bot"],
+    }, ensure_ascii=False))
+
+
 def cmd_wait_event(args):
     """Multi-track local supervisor: Discord inbox + chief-events + worker REPORT + screen DONE/WAITING/ERROR/STALLED/PROGRESS (rc=124 on timeout)."""
     timeout_s = 3600.0
@@ -3522,6 +3767,8 @@ def main():
         cmd_verify(sys.argv[2:])
     elif sub == "patrol-check":
         cmd_patrol_check(sys.argv[2:])
+    elif sub == "proactive-pulse":
+        cmd_proactive_pulse(sys.argv[2:])
     elif sub == "wait-event":
         cmd_wait_event(sys.argv[2:])
     elif sub == "dismiss" and len(sys.argv) >= 3:
@@ -3540,7 +3787,9 @@ def main():
             "usage [days] [--json]|toast [--tone info|done|warn] [--prio N] <msg> [ms]|"
             "chief-notify [--tone T] [--prio N] <msg> [ms]|chief-read|"
             "report <done|blocked|need_input|progress> [--target T] [--stdin|<summary>]|"
-            "verify <target> [--json]|patrol-check [--no-write] [--cooldown N]|wait-event [--timeout N] [--interval N] [--progress-interval N]|"
+            "verify <target> [--json]|patrol-check [--no-write] [--cooldown N]|"
+            "proactive-pulse [--force] [--min-idle-min N] [--min-gap-min N] [--no-write]|"
+            "wait-event [--timeout N] [--interval N] [--progress-interval N]|"
             "mark-read|send|approve|cancel|dispatch <session> <window> <dir> <cli> [prompt]|"
             "capture <target> [lines]|dismiss <target>|log|errors|clear-errors]",
             file=sys.stderr,

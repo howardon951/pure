@@ -1,0 +1,11 @@
+[Unit]
+Description=Run Chief Autonomous Proactive Pulse every 15 minutes (waking hours + anti-spam gated)
+
+[Timer]
+OnCalendar=*:0/15
+RandomizedDelaySec=120
+Persistent=false
+Unit=chief-proactive.service
+
+[Install]
+WantedBy=timers.target
