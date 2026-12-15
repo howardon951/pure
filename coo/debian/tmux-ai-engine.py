@@ -31,6 +31,7 @@ LOG_DIR = os.path.join(os.path.expanduser("~"), ".local", "state", "tmux-ai")
 ERROR_LOG = os.path.join(LOG_DIR, "errors.log")
 USAGE_LOG = os.path.join(LOG_DIR, "usage.log")
 INBOX_LOG = os.path.join(LOG_DIR, "inbox.jsonl")
+INBOX_CURSOR = os.path.join(LOG_DIR, "inbox.cursor")
 DISCORD_SHARE_DIR = os.path.join(os.path.expanduser("~"), ".local", "share", "chief-discord")
 DISCORD_INBOX_LOG = os.path.join(DISCORD_SHARE_DIR, "inbox.jsonl")
 DISCORD_INBOX_CURSOR = os.path.join(DISCORD_SHARE_DIR, "inbox.cursor")
@@ -1105,10 +1106,12 @@ def _extract_agy_input_box(cap):
     if not first_nonempty.startswith(">"):
         return None
     cleaned = []
-    for idx, ln in enumerate(box_lines):
+    stripped_prompt = False
+    for ln in box_lines:
         s = ln.lstrip()
-        if idx == 0 and s.startswith(">"):
+        if not stripped_prompt and s.startswith(">"):
             s = s[1:].lstrip()
+            stripped_prompt = True
         if s:
             cleaned.append(s)
     return "\n".join(cleaned).strip()
@@ -1119,15 +1122,15 @@ def _has_unsubmitted_input(pre_cap, post_cap, text):
     post_box = _extract_agy_input_box(post_cap)
     if post_box is None or not post_box:
         return False
-    pre_box = _extract_agy_input_box(pre_cap) or ""
-    if post_box == pre_box:
-        return False
     if "[Pasted" in post_box:
         return True
     for ln in (text or "").splitlines():
         s = ln.strip()
-        if s and s[:18] in post_box:
+        if s and s[:16] in post_box:
             return True
+    pre_box = _extract_agy_input_box(pre_cap) or ""
+    if post_box == pre_box:
+        return False
     # Any newly appeared non-empty text in an idle agy prompt box means Enter did not submit
     if classify_pane_output(post_cap) != "working" and len(post_box) > len(pre_box):
         return True
@@ -1170,14 +1173,29 @@ def _deliver_text(pane_id, text):
             rc1, _ = run_tmux("paste-buffer", "-p", "-d", "-b", buf_name, "-t", pane_id, log_fail=True)
             if rc1 == 0:
                 # Scale settle delay by payload size so Ink/React TUI (agy) finishes bracketed-paste ingestion before Enter
-                settle_s = min(1.0, 0.45 + len(text) / 6000.0)
+                settle_s = min(0.8, 0.30 + len(text) / 8000.0)
                 time.sleep(settle_s)
     else:
         rc1, _ = run_tmux("send-keys", "-t", pane_id, "-l", "--", text, log_fail=True)
         if rc1 == 0:
             time.sleep(0.15)
-    rc2, _ = run_tmux("send-keys", "-t", pane_id, "C-m", log_fail=True)
+    # Use Enter (not C-m): under tmux extended-keys/csi-u + agy Kitty keyboard protocol, C-m sends Ctrl+M instead of Return
+    rc2, _ = run_tmux("send-keys", "-t", pane_id, "Enter", log_fail=True)
     return rc1 == 0 and rc2 == 0
+
+
+def _retry_enter_if_unsubmitted(pane_id, pre_cap, post_cap, text):
+    """If pasted/typed text is still sitting unsubmitted in agy's input box, send Enter retries until cleared."""
+    cur_cap = post_cap
+    for retry_wait in (0.5, 0.7):
+        if not _has_unsubmitted_input(pre_cap, cur_cap, text):
+            break
+        run_tmux("send-keys", "-t", pane_id, "Enter", log_fail=True)
+        time.sleep(retry_wait)
+        rc_r, post_r = run_tmux("capture-pane", "-p", "-J", "-t", pane_id, "-S", "-30", timeout=2.0)
+        if rc_r == 0:
+            cur_cap = post_r
+    return cur_cap
 
 
 def cmd_send(pane_id, text):
@@ -1189,16 +1207,16 @@ def cmd_send(pane_id, text):
         run_tmux("send-keys", "-t", pane_id, "-X", "cancel")
 
     # Dismiss agy post-turn rating bar ([1] Good ... [0] Skip) before pasting so prompt is not swallowed
-    rc_pre, pre_cap = run_tmux("capture-pane", "-p", "-J", "-t", pane_id, "-S", "-25", timeout=2.0)
+    rc_pre, pre_cap = run_tmux("capture-pane", "-p", "-J", "-t", pane_id, "-S", "-30", timeout=2.0)
     pre_cap = pre_cap if rc_pre == 0 else ""
     if has_rating_bar(pre_cap):
         run_tmux("send-keys", "-t", pane_id, "0")
         time.sleep(0.15)
-        rc_pre2, pre_cap2 = run_tmux("capture-pane", "-p", "-J", "-t", pane_id, "-S", "-25", timeout=2.0)
+        rc_pre2, pre_cap2 = run_tmux("capture-pane", "-p", "-J", "-t", pane_id, "-S", "-30", timeout=2.0)
         if rc_pre2 == 0 and has_rating_bar(pre_cap2):
             run_tmux("send-keys", "-t", pane_id, "Escape")
             time.sleep(0.15)
-            rc_pre2, pre_cap2 = run_tmux("capture-pane", "-p", "-J", "-t", pane_id, "-S", "-25", timeout=2.0)
+            rc_pre2, pre_cap2 = run_tmux("capture-pane", "-p", "-J", "-t", pane_id, "-S", "-30", timeout=2.0)
         if rc_pre2 == 0:
             pre_cap = pre_cap2
 
@@ -1209,25 +1227,17 @@ def cmd_send(pane_id, text):
         show_toast(f"✦ send failed -> {label}", 4200, tone="warn")
         return False
 
-    time.sleep(0.4)
-    rc_post, post_cap = run_tmux("capture-pane", "-p", "-J", "-t", pane_id, "-S", "-25", timeout=2.0)
+    time.sleep(0.45)
+    rc_post, post_cap = run_tmux("capture-pane", "-p", "-J", "-t", pane_id, "-S", "-30", timeout=2.0)
     post_cap = post_cap if rc_post == 0 else ""
 
-    # If pasted/typed text is still sitting unsubmitted inside agy's input box, retry C-m cleanly
-    for retry_wait in (0.45, 0.6, 0.8):
-        if not _has_unsubmitted_input(pre_cap, post_cap, text):
-            break
-        run_tmux("send-keys", "-t", pane_id, "C-m", log_fail=True)
-        time.sleep(retry_wait)
-        rc_r, post_r = run_tmux("capture-pane", "-p", "-J", "-t", pane_id, "-S", "-25", timeout=2.0)
-        if rc_r == 0:
-            post_cap = post_r
+    post_cap = _retry_enter_if_unsubmitted(pane_id, pre_cap, post_cap, text)
 
     delivered = _verify_send_delivery(pre_cap, post_cap, text)
     if not delivered and not has_rating_bar(post_cap):
         # Allow one final TUI render settle before declaring delivery unverified
         time.sleep(0.35)
-        rc_fin, post_fin = run_tmux("capture-pane", "-p", "-J", "-t", pane_id, "-S", "-25", timeout=2.0)
+        rc_fin, post_fin = run_tmux("capture-pane", "-p", "-J", "-t", pane_id, "-S", "-30", timeout=2.0)
         if rc_fin == 0:
             post_cap = post_fin
             delivered = _verify_send_delivery(pre_cap, post_cap, text)
@@ -1235,9 +1245,11 @@ def cmd_send(pane_id, text):
         run_tmux("send-keys", "-t", pane_id, "0")
         time.sleep(0.15)
         if _deliver_text(pane_id, text):
-            time.sleep(0.35)
-            rc_post2, post_cap2 = run_tmux("capture-pane", "-p", "-J", "-t", pane_id, "-S", "-25", timeout=2.0)
-            delivered = _verify_send_delivery(pre_cap, post_cap2 if rc_post2 == 0 else "", text)
+            time.sleep(0.45)
+            rc_post2, post_cap2 = run_tmux("capture-pane", "-p", "-J", "-t", pane_id, "-S", "-30", timeout=2.0)
+            post_cap2 = post_cap2 if rc_post2 == 0 else ""
+            post_cap2 = _retry_enter_if_unsubmitted(pane_id, pre_cap, post_cap2, text)
+            delivered = _verify_send_delivery(pre_cap, post_cap2, text)
 
     if delivered:
         show_toast(f"✦ sent -> {label}", 4200, tone="info")
@@ -1282,6 +1294,13 @@ def cmd_clear_errors():
         os.makedirs(LOG_DIR, mode=0o700, exist_ok=True)
         with open(ERROR_LOG, "w", encoding="utf-8") as f:
             f.write("")
+        if os.path.isfile(PATROL_STATE_FILE):
+            try:
+                _atomic_write_json_private(PATROL_STATE_FILE, {"sig": "", "ts": 0}, mode=0o600)
+            except OSError:
+                pass
+        if os.path.isfile(CHIEF_EVENTS_CURSOR):
+            _set_cursor_meta(CHIEF_EVENTS_CURSOR, "last_patrol_fp", "")
         show_toast("✦ error log cleared", 2500)
     except Exception as e:
         log_error("tmux-ai-engine", f"Failed to clear error log: {e}")
@@ -2837,10 +2856,40 @@ def _atomic_write_json_private(path, obj, mode=0o600):
     os.replace(tmp, path)
 
 
+def _get_cursor_meta(cursor_path, key, default=""):
+    if not cursor_path or not os.path.isfile(cursor_path):
+        return default
+    try:
+        cobj = json.loads(open(cursor_path, "r", encoding="utf-8").read())
+        if isinstance(cobj, dict):
+            return cobj.get(key, default)
+    except Exception:
+        pass
+    return default
+
+
+def _set_cursor_meta(cursor_path, key, value):
+    if not cursor_path:
+        return
+    cobj = {}
+    if os.path.isfile(cursor_path):
+        try:
+            loaded = json.loads(open(cursor_path, "r", encoding="utf-8").read())
+            if isinstance(loaded, dict):
+                cobj = loaded
+        except Exception:
+            cobj = {}
+    cobj[key] = value
+    try:
+        _atomic_write_json_private(cursor_path, cobj, mode=0o600)
+    except OSError:
+        pass
+
+
 def _read_persistent_jsonl_unread(jsonl_path, cursor_path, id_field=None, max_records=None):
     """Read unread complete JSON lines from jsonl_path using an atomic persistent cursor file.
 
-    Zero duplicate wakeups and zero lost messages across restarts.
+    Zero duplicate wakeups and zero lost messages across restarts. Preserves extra cursor metadata.
     """
     if not jsonl_path or not os.path.isfile(jsonl_path):
         return []
@@ -2852,6 +2901,7 @@ def _read_persistent_jsonl_unread(jsonl_path, cursor_path, id_field=None, max_re
     cur_inode = None
     cur_offset = 0
     seen_ids = []
+    extra_meta = {}
     if cursor_path and os.path.isfile(cursor_path):
         try:
             cobj = json.loads(open(cursor_path, "r", encoding="utf-8").read())
@@ -2860,10 +2910,12 @@ def _read_persistent_jsonl_unread(jsonl_path, cursor_path, id_field=None, max_re
                 cur_offset = int(cobj.get("offset", 0) or 0)
                 if isinstance(cobj.get("seen_ids"), list):
                     seen_ids = [str(x) for x in cobj["seen_ids"][-200:]]
+                extra_meta = {k: v for k, v in cobj.items() if k not in ("inode", "offset", "seen_ids")}
         except Exception:
             cur_inode = None
             cur_offset = 0
             seen_ids = []
+            extra_meta = {}
 
     if cur_inode == st.st_ino and 0 <= cur_offset <= st.st_size:
         start_offset = cur_offset
@@ -2911,6 +2963,107 @@ def _read_persistent_jsonl_unread(jsonl_path, cursor_path, id_field=None, max_re
 
     if cursor_path and (new_offset != cur_offset or cur_inode != st.st_ino or records):
         try:
+            out_obj = dict(extra_meta)
+            out_obj.update({"inode": st.st_ino, "offset": new_offset, "seen_ids": seen_ids[-200:]})
+            _atomic_write_json_private(cursor_path, out_obj, mode=0o600)
+        except OSError:
+            pass
+
+    return records
+
+
+def _report_record_id(rec):
+    key = (
+        f"{rec.get('ts', '')}|{rec.get('time', '')}|{rec.get('pane_id', '')}|"
+        f"{rec.get('status', '')}|{rec.get('summary', '')}"
+    )
+    return hashlib.sha1(key.encode("utf-8")).hexdigest()[:16]
+
+
+def _read_persistent_report_unread(inbox_path, cursor_path, max_bootstrap_age_s=600.0, now_ts=None):
+    """Read at most 1 unread worker report from inbox_path using a persistent 0600 cursor file.
+
+    - Re-arm gap safe: reports written between wait-event invocations are never dropped.
+    - Fresh-bootstrap safe: when cursor_path does not yet exist, ancient reports (>max_bootstrap_age_s)
+      are skipped and cursor is persisted at EOF so historical logs are never replayed.
+    """
+    if not inbox_path or not os.path.isfile(inbox_path):
+        return None
+    try:
+        st = os.stat(inbox_path)
+    except OSError:
+        return None
+
+    now = time.time() if now_ts is None else float(now_ts)
+    cursor_exists = bool(cursor_path and os.path.isfile(cursor_path))
+    cur_inode = None
+    cur_offset = 0
+    seen_ids = []
+    if cursor_exists:
+        try:
+            cobj = json.loads(open(cursor_path, "r", encoding="utf-8").read())
+            if isinstance(cobj, dict):
+                cur_inode = cobj.get("inode")
+                cur_offset = int(cobj.get("offset", 0) or 0)
+                if isinstance(cobj.get("seen_ids"), list):
+                    seen_ids = [str(x) for x in cobj["seen_ids"][-200:]]
+            else:
+                cursor_exists = False
+        except Exception:
+            cursor_exists = False
+
+    if not cursor_exists:
+        start_offset = 0
+        rotated = False
+    elif cur_inode == st.st_ino and 0 <= cur_offset <= st.st_size:
+        start_offset = cur_offset
+        rotated = False
+    else:
+        start_offset = 0
+        rotated = True
+
+    if cursor_exists and start_offset >= st.st_size:
+        return None
+
+    seen_set = set(seen_ids)
+    new_offset = start_offset
+    found_rec = None
+    try:
+        with open(inbox_path, "rb") as f:
+            f.seek(start_offset)
+            while True:
+                line = f.readline()
+                if not line:
+                    break
+                if not line.endswith(b"\n"):
+                    break
+                new_offset = f.tell()
+                raw = line.decode("utf-8", errors="replace").strip()
+                if not raw:
+                    continue
+                try:
+                    rec = json.loads(raw)
+                except json.JSONDecodeError:
+                    continue
+                if not isinstance(rec, dict) or _is_ignored_report_record(rec):
+                    continue
+                if not cursor_exists and max_bootstrap_age_s is not None:
+                    rec_ts = float(rec.get("ts") or 0.0)
+                    if rec_ts <= 0.0 or (now - rec_ts) > float(max_bootstrap_age_s):
+                        continue
+                rid = _report_record_id(rec)
+                if rotated and rid in seen_set:
+                    continue
+                if rid not in seen_set:
+                    seen_set.add(rid)
+                    seen_ids.append(rid)
+                found_rec = rec
+                break
+    except OSError:
+        return None
+
+    if cursor_path and (not cursor_exists or new_offset != cur_offset or cur_inode != st.st_ino or found_rec is not None):
+        try:
             _atomic_write_json_private(
                 cursor_path,
                 {"inode": st.st_ino, "offset": new_offset, "seen_ids": seen_ids[-200:]},
@@ -2919,7 +3072,51 @@ def _read_persistent_jsonl_unread(jsonl_path, cursor_path, id_field=None, max_re
         except OSError:
             pass
 
-    return records
+    return found_rec
+
+
+def compute_patrol_fingerprint(issues):
+    """Canonical SHA-1 fingerprint of patrol issues so unchanged anomalies do not spam repeated wakeups."""
+    if not issues:
+        return ""
+    norm = []
+    for it in issues:
+        if not isinstance(it, dict):
+            norm.append({"raw": str(it)})
+            continue
+        kind = str(it.get("kind") or "")
+        if kind == "errors_log":
+            last_s = str(it.get("last") or "").strip()
+            norm.append({
+                "kind": "errors_log",
+                "count": int(it.get("count") or 0),
+                "last_sha1": hashlib.sha1(last_s.encode("utf-8")).hexdigest(),
+            })
+        elif kind in ("worker_waiting", "worker_report", "stuck_paste"):
+            norm.append({
+                "kind": kind,
+                "target": str(it.get("target") or ""),
+                "status": str(it.get("status") or ""),
+                "detail": str(it.get("detail") or "").strip(),
+            })
+        elif kind == "repo_unclean":
+            norm.append({
+                "kind": "repo_unclean",
+                "repo": str(it.get("repo") or ""),
+                "dirty": int(it.get("dirty") or 0),
+                "unpushed": int(it.get("unpushed") or 0),
+            })
+        elif kind in ("discord_unhealthy", "service_down"):
+            norm.append({
+                "kind": kind,
+                "service": str(it.get("service") or ""),
+                "state": str(it.get("state") or ""),
+                "reasons": sorted(str(x) for x in (it.get("reasons") or [])),
+            })
+        else:
+            norm.append({str(k): it[k] for k in sorted(it.keys())})
+    norm.sort(key=lambda x: json.dumps(x, sort_keys=True, ensure_ascii=False))
+    return hashlib.sha1(json.dumps(norm, sort_keys=True, ensure_ascii=False).encode("utf-8")).hexdigest()
 
 
 def _latest_unresolved_worker_reports(inbox_path=None, max_age_sec=3600):
@@ -3087,26 +3284,48 @@ def collect_patrol_issues(
 
 
 def cmd_patrol_check(args):
-    """Systemd 10-minute fleet patrol: silent when clean, appends PATROL_ALERT to chief-events.jsonl on issues."""
+    """Systemd 10-minute fleet patrol: silent when clean, appends PATROL_ALERT to chief-events.jsonl on new/changed issues."""
     events_file = os.environ.get("CHIEF_EVENTS_FILE", CHIEF_EVENTS_LOG)
+    events_cursor = os.environ.get("CHIEF_EVENTS_CURSOR", CHIEF_EVENTS_CURSOR)
     state_file = os.environ.get("CHIEF_PATROL_STATE", PATROL_STATE_FILE)
-    cooldown_s = 1800.0
+    error_log_file = os.environ.get("CHIEF_ERROR_LOG", ERROR_LOG)
+    # Default None: suppress unchanged issue fingerprint indefinitely until issue changes or clears.
+    # Pass --cooldown <seconds> explicitly to re-emit unchanged alerts periodically (0 = always emit).
+    cooldown_s = None
     no_write = False
+    custom_events_file = False
+    custom_events_cursor = False
 
     i = 0
     while i < len(args):
         tok = args[i]
         if tok == "--events-file" and i + 1 < len(args):
             events_file = args[i + 1]
+            custom_events_file = True
             i += 2
         elif tok.startswith("--events-file="):
             events_file = tok.split("=", 1)[1]
+            custom_events_file = True
+            i += 1
+        elif tok == "--events-cursor" and i + 1 < len(args):
+            events_cursor = args[i + 1]
+            custom_events_cursor = True
+            i += 2
+        elif tok.startswith("--events-cursor="):
+            events_cursor = tok.split("=", 1)[1]
+            custom_events_cursor = True
             i += 1
         elif tok == "--state-file" and i + 1 < len(args):
             state_file = args[i + 1]
             i += 2
         elif tok.startswith("--state-file="):
             state_file = tok.split("=", 1)[1]
+            i += 1
+        elif tok == "--error-log" and i + 1 < len(args):
+            error_log_file = args[i + 1]
+            i += 2
+        elif tok.startswith("--error-log="):
+            error_log_file = tok.split("=", 1)[1]
             i += 1
         elif tok == "--cooldown" and i + 1 < len(args):
             cooldown_s = max(0.0, float(args[i + 1]))
@@ -3120,6 +3339,9 @@ def cmd_patrol_check(args):
         else:
             i += 1
 
+    if custom_events_file and not custom_events_cursor and "CHIEF_EVENTS_CURSOR" not in os.environ:
+        events_cursor = events_file + ".cursor"
+
     agents = scan_all(notify=False)
     pane_caps = {}
     for a in agents:
@@ -3131,9 +3353,9 @@ def cmd_patrol_check(args):
             pane_caps[a["pane_id"]] = cap if rc_c == 0 else ""
 
     err_lines = []
-    if os.path.isfile(ERROR_LOG):
+    if error_log_file and os.path.isfile(error_log_file):
         try:
-            err_lines = open(ERROR_LOG, "r", encoding="utf-8", errors="replace").readlines()
+            err_lines = open(error_log_file, "r", encoding="utf-8", errors="replace").readlines()
         except OSError:
             err_lines = []
 
@@ -3179,17 +3401,19 @@ def cmd_patrol_check(args):
     )
 
     if not issues:
-        if not no_write and os.path.isfile(state_file):
-            try:
-                _atomic_write_json_private(state_file, {"sig": "", "ts": 0}, mode=0o600)
-            except OSError:
-                pass
+        if not no_write:
+            if os.path.isfile(state_file):
+                try:
+                    _atomic_write_json_private(state_file, {"sig": "", "ts": 0}, mode=0o600)
+                except OSError:
+                    pass
+            if events_cursor and os.path.isfile(events_cursor):
+                _set_cursor_meta(events_cursor, "last_patrol_fp", "")
         print(json.dumps({"ok": True, "issues": []}, ensure_ascii=False))
         return
 
     now = time.time()
-    sig_payload = json.dumps(issues, sort_keys=True, ensure_ascii=False)
-    sig = hashlib.sha1(sig_payload.encode("utf-8")).hexdigest()
+    sig = compute_patrol_fingerprint(issues)
 
     prev_sig = ""
     prev_ts = 0.0
@@ -3201,14 +3425,15 @@ def cmd_patrol_check(args):
         except Exception:
             pass
 
-    if sig == prev_sig and (now - prev_ts) < cooldown_s:
-        print(json.dumps({"ok": False, "emitted": False, "deduped": True, "issues": issues}, ensure_ascii=False))
+    if sig == prev_sig and (cooldown_s is None or (now - prev_ts) < cooldown_s):
+        print(json.dumps({"ok": False, "emitted": False, "deduped": True, "fingerprint": sig, "issues": issues}, ensure_ascii=False))
         return
 
     ev = {
         "event": "PATROL_ALERT",
         "ts": datetime.now().astimezone().isoformat(timespec="seconds"),
         "epoch": int(now),
+        "fingerprint": sig,
         "issues": issues,
     }
     if not no_write:
@@ -3464,15 +3689,21 @@ def cmd_proactive_pulse(args):
 
 
 def cmd_wait_event(args):
-    """Multi-track local supervisor: Discord inbox + chief-events + worker REPORT + screen DONE/WAITING/ERROR/STALLED/PROGRESS (rc=124 on timeout)."""
+    """Multi-track local supervisor: Discord inbox + persistent worker REPORT + deduped chief-events + screen DONE/WAITING/ERROR/STALLED/PROGRESS (rc=124 on timeout)."""
     timeout_s = 3600.0
     interval_s = 5.0
     progress_interval_s = 180.0
-    inbox_path = INBOX_LOG
+    inbox_path = os.environ.get("CHIEF_REPORT_INBOX", INBOX_LOG)
+    inbox_cursor_path = os.environ.get("CHIEF_REPORT_INBOX_CURSOR", INBOX_CURSOR)
     discord_inbox_path = os.environ.get("CHIEF_DISCORD_INBOX", DISCORD_INBOX_LOG)
     discord_cursor_path = os.environ.get("CHIEF_DISCORD_INBOX_CURSOR", DISCORD_INBOX_CURSOR)
     events_path = os.environ.get("CHIEF_EVENTS_FILE", CHIEF_EVENTS_LOG)
     events_cursor_path = os.environ.get("CHIEF_EVENTS_CURSOR", CHIEF_EVENTS_CURSOR)
+    custom_inbox = False
+    custom_inbox_cursor = False
+    custom_discord = False
+    custom_events = False
+    custom_events_cursor = False
 
     i = 0
     while i < len(args):
@@ -3497,24 +3728,53 @@ def cmd_wait_event(args):
             i += 1
         elif tok == "--inbox" and i + 1 < len(args):
             inbox_path = args[i + 1]
+            custom_inbox = True
             i += 2
         elif tok.startswith("--inbox="):
             inbox_path = tok.split("=", 1)[1]
+            custom_inbox = True
+            i += 1
+        elif tok == "--inbox-cursor" and i + 1 < len(args):
+            inbox_cursor_path = args[i + 1]
+            custom_inbox_cursor = True
+            i += 2
+        elif tok.startswith("--inbox-cursor="):
+            inbox_cursor_path = tok.split("=", 1)[1]
+            custom_inbox_cursor = True
             i += 1
         elif tok == "--discord-inbox" and i + 1 < len(args):
             discord_inbox_path = args[i + 1]
+            custom_discord = True
             i += 2
         elif tok.startswith("--discord-inbox="):
             discord_inbox_path = tok.split("=", 1)[1]
+            custom_discord = True
             i += 1
         elif tok == "--events-file" and i + 1 < len(args):
             events_path = args[i + 1]
+            custom_events = True
             i += 2
         elif tok.startswith("--events-file="):
             events_path = tok.split("=", 1)[1]
+            custom_events = True
+            i += 1
+        elif tok == "--events-cursor" and i + 1 < len(args):
+            events_cursor_path = args[i + 1]
+            custom_events_cursor = True
+            i += 2
+        elif tok.startswith("--events-cursor="):
+            events_cursor_path = tok.split("=", 1)[1]
+            custom_events_cursor = True
             i += 1
         else:
             i += 1
+
+    if custom_inbox and not custom_inbox_cursor and "CHIEF_REPORT_INBOX_CURSOR" not in os.environ:
+        inbox_cursor_path = inbox_path + ".cursor"
+    if custom_discord and "CHIEF_DISCORD_INBOX_CURSOR" not in os.environ:
+        discord_cursor_path = discord_inbox_path + ".cursor"
+    if custom_events and not custom_events_cursor and "CHIEF_EVENTS_CURSOR" not in os.environ:
+        events_cursor_path = events_path + ".cursor"
 
     stat_cache = {}
 
@@ -3526,6 +3786,14 @@ def cmd_wait_event(args):
             return (st.st_ino, st.st_mtime_ns, st.st_size)
         except OSError:
             return None
+
+    def capture_single(pane_id):
+        if not pane_id:
+            return []
+        if _resolve_pane_safe(pane_id) is None:
+            return []
+        rc_c, cap = run_tmux("capture-pane", "-p", "-J", "-t", pane_id, "-S", "-60", timeout=2.0)
+        return clean_verify_lines(cap, 12) if rc_c == 0 else []
 
     def check_fast_mailboxes(force=False):
         # Priority 0a: silent #chief Discord human inbox (stat-gated, persistent cursor, batch unread)
@@ -3540,16 +3808,51 @@ def cmd_wait_event(args):
                     "messages": d_msgs,
                 }, ensure_ascii=False))
                 sys.exit(0)
-        # Priority 0b: systemd patrol / chief-events.jsonl (stat-gated, persistent cursor, 1 event per wakeup)
+        # Priority 0b: persistent zero-gap worker REPORT mailbox (catches reports written during re-arm gaps)
+        r_sig = _file_stat_sig(inbox_path)
+        if force or r_sig != stat_cache.get("report_inbox"):
+            stat_cache["report_inbox"] = r_sig
+            rec = _read_persistent_report_unread(inbox_path, inbox_cursor_path)
+            if rec:
+                now_rep = time.time()
+                rep_status = str(rec.get("status") or "").strip().lower()
+                rep_pid = str(rec.get("pane_id") or "").strip()
+                if rep_status == "done" and rep_pid:
+                    _record_report_done_ts(rep_pid, now_rep)
+                ev_report = {
+                    "event": "REPORT",
+                    "report_status": rep_status,
+                    "target": rec.get("target", ""),
+                    "window_name": rec.get("window_name", ""),
+                    "session": rec.get("session", ""),
+                    "pane_id": rep_pid,
+                    "summary": rec.get("summary", ""),
+                    "ts": rec.get("ts", int(now_rep)),
+                    "time": rec.get("time", ""),
+                    "recent_lines": capture_single(rep_pid),
+                }
+                print(json.dumps(ev_report, ensure_ascii=False))
+                sys.exit(0)
+        # Priority 0c: systemd patrol / chief-events.jsonl (stat-gated, persistent cursor, dedup unchanged PATROL_ALERT)
         e_sig = _file_stat_sig(events_path)
         if force or e_sig != stat_cache.get("events"):
             stat_cache["events"] = e_sig
-            c_evs = _read_persistent_jsonl_unread(events_path, events_cursor_path, max_records=1)
-            if c_evs:
-                print(json.dumps(c_evs[0], ensure_ascii=False))
+            while True:
+                c_evs = _read_persistent_jsonl_unread(events_path, events_cursor_path, max_records=1)
+                if not c_evs:
+                    break
+                ev = c_evs[0]
+                if ev.get("event") == "PATROL_ALERT":
+                    fp = compute_patrol_fingerprint(ev.get("issues") or [])
+                    prev_fp = str(_get_cursor_meta(events_cursor_path, "last_patrol_fp", "") or "")
+                    if fp and fp == prev_fp:
+                        continue
+                    if fp:
+                        _set_cursor_meta(events_cursor_path, "last_patrol_fp", fp)
+                print(json.dumps(ev, ensure_ascii=False))
                 sys.exit(0)
 
-    # Check immediately before building tmux baseline / sleeping so zero messages are delayed or lost
+    # Check immediately before building tmux baseline / sleeping so zero messages or gap reports are delayed or lost
     check_fast_mailboxes(force=True)
 
     def capture_workers(agents):
@@ -3561,17 +3864,8 @@ def cmd_wait_event(args):
             caps[a["pane_id"]] = cap if rc_c == 0 else ""
         return caps
 
-    def capture_single(pane_id):
-        if not pane_id:
-            return []
-        if _resolve_pane_safe(pane_id) is None:
-            return []
-        rc_c, cap = run_tmux("capture-pane", "-p", "-J", "-t", pane_id, "-S", "-60", timeout=2.0)
-        return clean_verify_lines(cap, 12) if rc_c == 0 else []
-
     t_start = time.monotonic()
     deadline = t_start + timeout_s
-    inbox_cursor = _get_inbox_cursor(inbox_path)
 
     # Build baseline snapshot
     init_agents = scan_all(notify=False)
@@ -3614,35 +3908,10 @@ def cmd_wait_event(args):
             print(json.dumps({"event": "timeout", "timeout": int(timeout_s)}, ensure_ascii=False))
             sys.exit(124)
 
-        # Fast 0.15s stat-gated sleep slices inside each interval_s tmux poll cycle -> near-instant Discord & patrol wakeup
+        # Fast 0.15s stat-gated sleep slices inside each interval_s tmux poll cycle -> near-instant Discord, REPORT & patrol wakeup
         next_tmux_poll = min(deadline, now_m + interval_s)
         while True:
             check_fast_mailboxes()
-            r_sig = _file_stat_sig(inbox_path)
-            if r_sig != stat_cache.get("report_inbox"):
-                stat_cache["report_inbox"] = r_sig
-                new_reports, inbox_cursor = _read_new_inbox_reports(inbox_cursor, inbox_path)
-                if new_reports:
-                    now_rep = time.time()
-                    rec = new_reports[0]
-                    rep_status = str(rec.get("status") or "").strip().lower()
-                    rep_pid = str(rec.get("pane_id") or "").strip()
-                    if rep_status == "done" and rep_pid:
-                        _record_report_done_ts(rep_pid, now_rep)
-                    ev_report = {
-                        "event": "REPORT",
-                        "report_status": rep_status,
-                        "target": rec.get("target", ""),
-                        "window_name": rec.get("window_name", ""),
-                        "session": rec.get("session", ""),
-                        "pane_id": rep_pid,
-                        "summary": rec.get("summary", ""),
-                        "ts": rec.get("ts", int(now_rep)),
-                        "time": rec.get("time", ""),
-                        "recent_lines": capture_single(rep_pid),
-                    }
-                    print(json.dumps(ev_report, ensure_ascii=False))
-                    sys.exit(0)
 
             now_m = time.monotonic()
             if now_m >= next_tmux_poll:
