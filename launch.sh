@@ -93,12 +93,16 @@ install_dotfiles_and_tmux() {
 
   if [ -d "$PURE_DIR/coo/debian" ]; then
     local f
-    for f in tmux.conf bashrc assistant-brief.md; do
+    for f in tmux.conf bashrc assistant-brief.md chief-discord.service; do
       [ -f "$PURE_DIR/coo/debian/$f" ] && install_dotfile "$PURE_DIR/coo/debian/$f" "$HOME/.config/debian/$f" 644
     done
-    for f in tmux-hub tmux-ai-engine.py tmux-mcp.py; do
+    for f in tmux-hub tmux-ai-engine.py tmux-mcp.py chief-discord.py; do
       [ -f "$PURE_DIR/coo/debian/$f" ] && install_dotfile "$PURE_DIR/coo/debian/$f" "$HOME/.config/debian/$f" 755
     done
+    if [ -f "$PURE_DIR/coo/debian/chief-discord.service" ]; then
+      mkdir -p "$HOME/.config/systemd/user"
+      install_dotfile "$PURE_DIR/coo/debian/chief-discord.service" "$HOME/.config/systemd/user/chief-discord.service" 644
+    fi
   fi
   mkdir -p -m 700 "$HOME/.local/state/assistant" "$HOME/.local/state/tmux-ai"
 
