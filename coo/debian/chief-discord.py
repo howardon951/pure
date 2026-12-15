@@ -69,10 +69,10 @@ FORBIDDEN_ORANGE_COLOR = int("fab" + "387", 16)
 DYNAMIC_MODAL_TTL_S = 72 * 3600
 PROGRESS_CARD_TTL_S = 7 * 24 * 3600
 PROGRESS_STATES = {
-    "working": {"color": EMBED_COLOR_BLUE, "icon": "⚡", "label": "進行中"},
-    "verifying": {"color": EMBED_COLOR_LAV, "icon": "🔎", "label": "獨立驗收中"},
-    "done": {"color": EMBED_COLOR_TEAL, "icon": "✅", "label": "已完成"},
-    "failed": {"color": EMBED_COLOR_PINK, "icon": "❌", "label": "執行失敗"},
+    "working": {"color": EMBED_COLOR_BLUE, "icon": "◉", "label": "進行中"},
+    "verifying": {"color": EMBED_COLOR_LAV, "icon": "◎", "label": "獨立驗收中"},
+    "done": {"color": EMBED_COLOR_TEAL, "icon": "✓", "label": "已完成"},
+    "failed": {"color": EMBED_COLOR_PINK, "icon": "✕", "label": "執行失敗"},
 }
 
 HEALTH_ACK_MAX_AGE_S = 90.0
@@ -1785,16 +1785,16 @@ def build_progress_embed(title, state, detail="", steps=None, step_done=0, elaps
         step_lines = []
         for idx, st_txt in enumerate(step_list):
             if st == "done" or idx < done_n:
-                step_lines.append(f"✅  {st_txt}")
+                step_lines.append(f"✓  {st_txt}")
             elif idx == done_n:
                 if st == "failed":
-                    step_lines.append(f"❌  **{st_txt}**")
+                    step_lines.append(f"✕  **{st_txt}**")
                 elif st == "verifying":
-                    step_lines.append(f"🔎  **{st_txt}**")
+                    step_lines.append(f"◎  **{st_txt}**")
                 else:
-                    step_lines.append(f"⚡  **{st_txt}**")
+                    step_lines.append(f"◉  **{st_txt}**")
             else:
-                step_lines.append(f"▫️  {st_txt}")
+                step_lines.append(f"○  {st_txt}")
         sections.append("\n\n".join(step_lines))
 
     detail_lines = [f"> {ln.strip()}" for ln in str(detail or "").splitlines() if ln.strip()]
@@ -6003,7 +6003,18 @@ def cmd_selftest():
         assert cmd_send(["--select", "pick:bad|選一個|🚀 方案A=opt_a", "hi"], cfg) == 1
         assert cmd_send(["--select", "pick:bad|⚡ 選一個|方案A=opt_a", "hi"], cfg) == 1
 
-        # 19. In-Place Edit & Live Progress Cards (start -> working/verifying/done/failed PATCH, polished emoji layout, zero orange, zero-emoji buttons/selects)
+        # 19. In-Place Edit & Live Progress Cards (start -> working/verifying/done/failed PATCH, monochrome geometric glyphs, zero cartoon emojis, zero orange, zero-emoji buttons/selects)
+        FORBIDDEN_PROGRESS_GLYPHS = ("⚡", "✅", "🔎", "❌", "▫️", "█", "░", "~~")
+        def _assert_clean_progress_embed(emb):
+            for txt in (
+                (emb.get("author") or {}).get("name", ""),
+                emb.get("title", ""),
+                emb.get("description", ""),
+                (emb.get("footer") or {}).get("text", ""),
+            ):
+                for bad_g in FORBIDDEN_PROGRESS_GLYPHS:
+                    assert bad_g not in txt, f"forbidden glyph {bad_g!r} in progress embed text: {txt!r}"
+
         prog_sent = []
         prog_patched = []
         def mock_prog_send(url, token, content, extra_payload=None):
@@ -6020,13 +6031,12 @@ def cmd_selftest():
         assert len(prog_sent) == 1 and os.path.isfile(cfg["progress_cards_file"])
         assert (os.stat(cfg["progress_cards_file"]).st_mode & 0o777) == 0o600
         start_emb = prog_sent[0][1]["embeds"][0]
+        _assert_clean_progress_embed(start_emb)
         assert start_emb["color"] == EMBED_COLOR_BLUE and start_emb["color"] != FORBIDDEN_ORANGE_COLOR
         assert start_emb["title"] == "升級 Discord UI 引擎" and not _has_button_emoji(start_emb["title"])
-        assert start_emb["author"]["name"] == "⚡ 進行中 · 0/3"
-        assert "█" not in start_emb["description"] and "░" not in start_emb["description"]
-        assert "~~" not in start_emb["description"]
+        assert start_emb["author"]["name"] == "◉ 進行中 · 0/3"
         assert "%" not in start_emb["author"]["name"] and "%" not in start_emb["description"]
-        exp_start_steps = ("⚡  **寫入程式碼**", "▫️  跑自測", "▫️  重啟驗證")
+        exp_start_steps = ("◉  **寫入程式碼**", "○  跑自測", "○  重啟驗證")
         assert "\n\n".join(exp_start_steps) in start_emb["description"]
         assert "\n\n> 正在實作動態表單與選單" in start_emb["description"]
         assert start_emb["footer"]["text"].startswith("耗時 0s · ") and start_emb["footer"]["text"].endswith(" 更新")
@@ -6035,18 +6045,18 @@ def cmd_selftest():
         for st_name, expected_color, step_n, exp_author, exp_step_lines in (
             (
                 "verifying", EMBED_COLOR_LAV, 1,
-                "🔎 獨立驗收中 · 1/3",
-                ("✅  寫入程式碼", "🔎  **跑自測**", "▫️  重啟驗證"),
+                "◎ 獨立驗收中 · 1/3",
+                ("✓  寫入程式碼", "◎  **跑自測**", "○  重啟驗證"),
             ),
             (
                 "done", EMBED_COLOR_TEAL, 3,
-                "✅ 已完成 · 3/3",
-                ("✅  寫入程式碼", "✅  跑自測", "✅  重啟驗證"),
+                "✓ 已完成 · 3/3",
+                ("✓  寫入程式碼", "✓  跑自測", "✓  重啟驗證"),
             ),
             (
                 "failed", EMBED_COLOR_PINK, 1,
-                "❌ 執行失敗 · 1/3",
-                ("✅  寫入程式碼", "❌  **跑自測**", "▫️  重啟驗證"),
+                "✕ 執行失敗 · 1/3",
+                ("✓  寫入程式碼", "✕  **跑自測**", "○  重啟驗證"),
             ),
         ):
             assert cmd_progress([
@@ -6056,11 +6066,10 @@ def cmd_selftest():
             p_url, p_body = prog_patched[-1]
             assert p_url.endswith("/messages/777001")
             emb_u = p_body["embeds"][0]
+            _assert_clean_progress_embed(emb_u)
             assert emb_u["color"] == expected_color and emb_u["color"] != FORBIDDEN_ORANGE_COLOR
             assert emb_u["title"] == "升級 Discord UI 引擎" and "[" not in emb_u["title"]
             assert emb_u["author"]["name"] == exp_author
-            assert "█" not in emb_u["description"] and "░" not in emb_u["description"]
-            assert "~~" not in emb_u["description"]
             assert "%" not in emb_u["author"]["name"] and "%" not in emb_u["description"]
             assert "\n\n".join(exp_step_lines) in emb_u["description"], f"missing airy steps in {emb_u['description']}"
             assert f"\n\n> 進度：{st_name}" in emb_u["description"]
@@ -6068,13 +6077,14 @@ def cmd_selftest():
             assert "state=" not in emb_u["footer"]["text"]
 
         emb_min = build_progress_embed("純文字任務", "working", detail="第一行\n\n第二行", elapsed_s=85)
-        assert emb_min["author"]["name"] == "⚡ 進行中"
-        assert "█" not in emb_min["description"] and "░" not in emb_min["description"]
+        _assert_clean_progress_embed(emb_min)
+        assert emb_min["author"]["name"] == "◉ 進行中"
         assert emb_min["description"] == "> 第一行\n> 第二行"
         assert emb_min["footer"]["text"].startswith("耗時 1m25s · ") and "state=" not in emb_min["footer"]["text"]
 
         emb_no_elapsed = build_progress_embed("無計時任務", "done")
-        assert emb_no_elapsed["author"]["name"] == "✅ 已完成"
+        _assert_clean_progress_embed(emb_no_elapsed)
+        assert emb_no_elapsed["author"]["name"] == "✓ 已完成"
         assert "耗時" not in emb_no_elapsed["footer"]["text"] and emb_no_elapsed["footer"]["text"].endswith(" 更新")
         assert "state=" not in emb_no_elapsed["footer"]["text"]
 
@@ -6105,7 +6115,7 @@ def cmd_selftest():
         ], cfg, send_fn=mock_prog_send) == 0
         f_start_payload = prog_sent[-1][1]
         f_start_emb = f_start_payload["embeds"][0]
-        assert "█" not in f_start_emb["description"] and "░" not in f_start_emb["description"]
+        _assert_clean_progress_embed(f_start_emb)
         assert all(not _has_button_emoji(b["label"]) for r in f_start_payload["components"] for b in r["components"])
         assert len(f_start_emb["fields"]) == 2
         assert f_start_emb["fields"][0] == {"name": "修改檔案", "value": "chief-discord.py", "inline": True}
@@ -6119,6 +6129,7 @@ def cmd_selftest():
             "update", "--key", "deploy-fields", "--state", "verifying", "--step-done", "1",
         ], cfg, patch_fn=mock_prog_patch) == 0
         f_keep_emb = prog_patched[-1][1]["embeds"][0]
+        _assert_clean_progress_embed(f_keep_emb)
         assert f_keep_emb["fields"] == f_start_emb["fields"]
 
         # Update with --field replaces persisted fields
@@ -6127,6 +6138,7 @@ def cmd_selftest():
             "--field", "結果|22/22 PASS|1",
         ], cfg, patch_fn=mock_prog_patch) == 0
         f_rep_emb = prog_patched[-1][1]["embeds"][0]
+        _assert_clean_progress_embed(f_rep_emb)
         assert f_rep_emb["fields"] == [{"name": "結果", "value": "22/22 PASS", "inline": True}]
 
         # Update with --clear-fields clears persisted fields
@@ -6134,6 +6146,7 @@ def cmd_selftest():
             "update", "--key", "deploy-fields", "--state", "done", "--clear-fields",
         ], cfg, patch_fn=mock_prog_patch) == 0
         f_clr_emb = prog_patched[-1][1]["embeds"][0]
+        _assert_clean_progress_embed(f_clr_emb)
         assert "fields" not in f_clr_emb
 
         # Negative 19c: non-numeric edit id, forbidden orange color, unknown progress key, invalid progress state, malformed --field, and emoji buttons/selects rejected
@@ -6151,6 +6164,8 @@ def cmd_selftest():
         except ValueError:
             pass
         assert all(m["color"] != FORBIDDEN_ORANGE_COLOR for m in PROGRESS_STATES.values())
+        assert all(not _has_button_emoji(b["label"]) for r in build_combined_components(buttons=["確定|primary|act:ok"]) for b in r["components"])
+        assert cmd_progress(["start", "--key", "bad-sel", "--title", "壞選單", "--select", "pick:bad|選一個|⚡ 選項=opt_a"], cfg, send_fn=mock_prog_send) == 1
         _, panel_comp_chk = build_panel_payload()
         assert all(not _has_button_emoji(b["label"]) for r in panel_comp_chk for b in r["components"])
         for bad_sel in ("pick:bad|選一個|⚡ 選項=opt_a", "pick:bad|🔎 選一個|選項=opt_a"):
