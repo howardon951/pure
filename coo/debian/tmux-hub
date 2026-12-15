@@ -1768,10 +1768,11 @@ copy_url_to_clipboard() {
 
 cmd_urls_copy_latest() {
   local pane_id="${1:-}" client_tty="${2:-}"
-  [[ -z "$pane_id" && -n "${TMUX:-}" ]] && pane_id="$(tmux display-message -p '#{pane_id}' 2>/dev/null || true)"
+  [[ -z "$pane_id" || "$pane_id" == "#{"* ]] && pane_id="$(tmux display-message -p '#{pane_id}' 2>/dev/null || true)"
+  [[ -z "$client_tty" || "$client_tty" == "#{"* ]] && client_tty="$(tmux display-message -p '#{client_tty}' 2>/dev/null || true)"
   [[ -n "$pane_id" ]] || return 0
   local urls first
-  urls="$(tmux capture-pane -J -p -t "$pane_id" -S -200 2>/dev/null | cmd_extract_urls_stdin)"
+  urls="$(tmux capture-pane -J -p -t "$pane_id" -S -200 2>/dev/null | cmd_extract_urls_stdin || true)"
   first="$(printf '%s\n' "$urls" | head -n 1)"
   if [[ -z "$first" ]]; then
     toast_msg "✦ No URL found in pane" 2200 info
@@ -1782,11 +1783,12 @@ cmd_urls_copy_latest() {
 
 cmd_urls() {
   local pane_id="${1:-}" client_tty="${2:-}"
-  [[ -z "$pane_id" && -n "${TMUX:-}" ]] && pane_id="$(tmux display-message -p '#{pane_id}' 2>/dev/null || true)"
+  [[ -z "$pane_id" || "$pane_id" == "#{"* ]] && pane_id="$(tmux display-message -p '#{pane_id}' 2>/dev/null || true)"
+  [[ -z "$client_tty" || "$client_tty" == "#{"* ]] && client_tty="$(tmux display-message -p '#{client_tty}' 2>/dev/null || true)"
   [[ -n "$pane_id" ]] || return 0
 
   local urls
-  urls="$(tmux capture-pane -J -p -t "$pane_id" -S -200 2>/dev/null | cmd_extract_urls_stdin)"
+  urls="$(tmux capture-pane -J -p -t "$pane_id" -S -200 2>/dev/null | cmd_extract_urls_stdin || true)"
   if [[ -z "$urls" ]]; then
     toast_msg "✦ No URL found in pane" 2200 info
     return 0

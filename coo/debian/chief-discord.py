@@ -511,13 +511,23 @@ def discord_send_request(url, token, content, file_paths=None, timeout=30):
 # -----------------------------------------------------------------------------
 def format_tmux_forward_message(record):
     author = record.get("author") or "syuan"
-    text = (record.get("content") or "").strip()
+    text = (record.get("content") or "").replace("\r\n", "\n").strip()
     images = list(record.get("images") or [])
-    header = f"[Discord #chief | {author}] {text}" if text else f"[Discord #chief | {author}] (image attachment)"
-    lines = [header]
+    reply_hint = "(reply in #chief via ~/.config/debian/chief-discord.py send)"
+
+    # Prefer single-line compact format when user text is single-line so tmux send-keys -l
+    # avoids unnecessary bracketed-paste multiline mode in agy while preserving full context.
+    if "\n" not in text:
+        parts = [f"[Discord #chief | {author}] {text}" if text else f"[Discord #chief | {author}] (image attachment)"]
+        for p in images:
+            parts.append(f"[Attached image: {p}]")
+        parts.append(reply_hint)
+        return " ".join(parts)
+
+    lines = [f"[Discord #chief | {author}] {text}"]
     for p in images:
         lines.append(f"[Attached image: {p}]")
-    lines.append("(Reply to syuan in #chief via ~/.config/debian/chief-discord.py send)")
+    lines.append(reply_hint)
     return "\n".join(lines)
 
 
@@ -528,18 +538,22 @@ def send_to_tmux_pane(target, text, engine_path=DEFAULT_TMUX_ENGINE):
             input=text,
             text=True,
             capture_output=True,
-            timeout=10,
+            timeout=15,
         )
         return r.returncode == 0, (r.stderr or r.stdout or "").strip()
 
-    # Fallback direct bracketed paste if engine is unavailable
-    buf_name = f"__chief_discord_{os.getpid()}"
-    p1 = subprocess.run(["tmux", "load-buffer", "-b", buf_name, "-"], input=text, text=True, capture_output=True, timeout=5)
-    if p1.returncode != 0:
-        return False, p1.stderr.strip()
-    p2 = subprocess.run(["tmux", "paste-buffer", "-p", "-d", "-b", buf_name, "-t", target], capture_output=True, text=True, timeout=5)
-    time.sleep(0.15)
-    p3 = subprocess.run(["tmux", "send-keys", "-t", target, "Enter"], capture_output=True, text=True, timeout=5)
+    # Fallback direct paste/send + C-m submit if engine is unavailable
+    if "\n" in text:
+        buf_name = f"__chief_discord_{os.getpid()}"
+        p1 = subprocess.run(["tmux", "load-buffer", "-b", buf_name, "-"], input=text, text=True, capture_output=True, timeout=5)
+        if p1.returncode != 0:
+            return False, p1.stderr.strip()
+        p2 = subprocess.run(["tmux", "paste-buffer", "-p", "-d", "-b", buf_name, "-t", target], capture_output=True, text=True, timeout=5)
+        time.sleep(0.35)
+    else:
+        p2 = subprocess.run(["tmux", "send-keys", "-t", target, "-l", "--", text], capture_output=True, text=True, timeout=5)
+        time.sleep(0.15)
+    p3 = subprocess.run(["tmux", "send-keys", "-t", target, "C-m"], capture_output=True, text=True, timeout=5)
     return (p2.returncode == 0 and p3.returncode == 0), (p2.stderr or p3.stderr).strip()
 
 
@@ -1230,16 +1244,28 @@ def cmd_selftest():
         assert res_human["action"] == "forwarded" and len(forwarded) == 1
         tgt, fwd_txt = forwarded[0]
         assert tgt == "assistant:1.1"
+        assert "\n" not in fwd_txt, f"Single-line user msg should stay single-line: {fwd_txt!r}"
         assert "[Discord #chief | syuan] check this screenshot" in fwd_txt
         assert "[Attached image: " in fwd_txt and "2003_0_shot.png]" in fwd_txt
         assert "passwd" not in fwd_txt
-        assert "(Reply to syuan in #chief via ~/.config/debian/chief-discord.py send)" in fwd_txt
+        assert "(reply in #chief via ~/.config/debian/chief-discord.py send)" in fwd_txt
+
+        # 5b. Multiline user message keeps clean multiline format
+        res_ml = process_gateway_message({
+            "id": "2004",
+            "channel_id": cfg["channel_id"],
+            "author": {"id": "333", "global_name": "syuan", "username": "syuan", "bot": False},
+            "content": "line one\nline two",
+            "timestamp": "2026-12-15T12:43:00+08:00",
+        }, cfg, forward_fn=mock_fwd, download_media=False)
+        assert res_ml["action"] == "forwarded" and len(forwarded) == 2
+        assert "\nline two\n" in forwarded[1][1]
 
         # 6. History merge/dedup of BOTH human and bot/webhook messages
         dup_count = merge_history_records([res_human["record"], res_bot["record"]], cfg["history_file"])
-        assert dup_count == 3, f"Expected 3 deduplicated records, got {dup_count}"
+        assert dup_count == 4, f"Expected 4 deduplicated records, got {dup_count}"
         hist = read_history(cfg["history_file"])
-        assert [h["id"] for h in hist] == ["2001", "2002", "2003"]
+        assert [h["id"] for h in hist] == ["2001", "2002", "2003", "2004"]
         assert hist[0]["is_bot"] is True and hist[1]["is_webhook"] is True and hist[2]["is_bot"] is False
 
         # 7. Secret redaction check

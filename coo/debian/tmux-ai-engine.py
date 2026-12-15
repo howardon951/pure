@@ -1067,9 +1067,58 @@ def cmd_mark_read(pane_id):
         save_state(st)
 
 
+def _extract_agy_input_box(cap):
+    """Extract text currently sitting unsubmitted inside agy's > input box (between bottom two ─ rules)."""
+    if not cap:
+        return None
+    plain = ANSI_STRIP_RE.sub("", cap)
+    lines = [ln.rstrip() for ln in plain.splitlines()]
+    rule_idxs = [i for i, ln in enumerate(lines) if re.match(r"^\s*─{20,}\s*$", ln)]
+    if len(rule_idxs) < 2:
+        return None
+    top_i, bot_i = rule_idxs[-2], rule_idxs[-1]
+    if bot_i - top_i < 2 or bot_i - top_i > 25:
+        return None
+    box_lines = lines[top_i + 1 : bot_i]
+    # Confirm this is the agy prompt box (first non-empty line starts with '>')
+    first_nonempty = next((ln.lstrip() for ln in box_lines if ln.strip()), "")
+    if not first_nonempty.startswith(">"):
+        return None
+    cleaned = []
+    for idx, ln in enumerate(box_lines):
+        s = ln.lstrip()
+        if idx == 0 and s.startswith(">"):
+            s = s[1:].lstrip()
+        if s:
+            cleaned.append(s)
+    return "\n".join(cleaned).strip()
+
+
+def _has_unsubmitted_input(pre_cap, post_cap, text):
+    """Return True if our sent text (or paste chip) is still sitting unsubmitted in agy's input box."""
+    post_box = _extract_agy_input_box(post_cap)
+    if post_box is None or not post_box:
+        return False
+    pre_box = _extract_agy_input_box(pre_cap) or ""
+    if post_box == pre_box:
+        return False
+    if "[Pasted" in post_box:
+        return True
+    for ln in (text or "").splitlines():
+        s = ln.strip()
+        if s and s[:18] in post_box:
+            return True
+    # Any newly appeared non-empty text in an idle agy prompt box means Enter did not submit
+    if classify_pane_output(post_cap) != "working" and len(post_box) > len(pre_box):
+        return True
+    return False
+
+
 def _verify_send_delivery(pre_cap, post_cap, text):
-    """Verify prompt delivery was not silently swallowed by rating bar or ignored input."""
+    """Verify prompt delivery was actually submitted (not swallowed by rating bar or stuck in input box)."""
     if has_rating_bar(post_cap):
+        return False
+    if _has_unsubmitted_input(pre_cap, post_cap, text):
         return False
     if classify_pane_output(post_cap) == "working":
         return True
@@ -1100,10 +1149,13 @@ def _deliver_text(pane_id, text):
         if rc1 == 0:
             rc1, _ = run_tmux("paste-buffer", "-p", "-d", "-b", buf_name, "-t", pane_id, log_fail=True)
             if rc1 == 0:
-                time.sleep(0.15)
+                # Allow Ink/React TUI (agy) to finish bracketed-paste ingestion before Enter
+                time.sleep(0.35)
     else:
-        rc1, _ = run_tmux("send-keys", "-t", pane_id, "-l", text, log_fail=True)
-    rc2, _ = run_tmux("send-keys", "-t", pane_id, "Enter", log_fail=True)
+        rc1, _ = run_tmux("send-keys", "-t", pane_id, "-l", "--", text, log_fail=True)
+        if rc1 == 0:
+            time.sleep(0.15)
+    rc2, _ = run_tmux("send-keys", "-t", pane_id, "C-m", log_fail=True)
     return rc1 == 0 and rc2 == 0
 
 
@@ -1136,15 +1188,26 @@ def cmd_send(pane_id, text):
         show_toast(f"✦ send failed -> {label}", 4200, tone="warn")
         return False
 
-    time.sleep(0.25)
+    time.sleep(0.35)
     rc_post, post_cap = run_tmux("capture-pane", "-p", "-J", "-t", pane_id, "-S", "-25", timeout=2.0)
     post_cap = post_cap if rc_post == 0 else ""
+
+    # If pasted/typed text is still sitting unsubmitted inside agy's input box, retry C-m cleanly
+    for retry_wait in (0.35, 0.5, 0.7):
+        if not _has_unsubmitted_input(pre_cap, post_cap, text):
+            break
+        run_tmux("send-keys", "-t", pane_id, "C-m", log_fail=True)
+        time.sleep(retry_wait)
+        rc_r, post_r = run_tmux("capture-pane", "-p", "-J", "-t", pane_id, "-S", "-25", timeout=2.0)
+        if rc_r == 0:
+            post_cap = post_r
+
     delivered = _verify_send_delivery(pre_cap, post_cap, text)
     if not delivered and has_rating_bar(post_cap):
         run_tmux("send-keys", "-t", pane_id, "0")
         time.sleep(0.15)
         if _deliver_text(pane_id, text):
-            time.sleep(0.25)
+            time.sleep(0.35)
             rc_post2, post_cap2 = run_tmux("capture-pane", "-p", "-J", "-t", pane_id, "-S", "-25", timeout=2.0)
             delivered = _verify_send_delivery(pre_cap, post_cap2 if rc_post2 == 0 else "", text)
 
