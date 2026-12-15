@@ -74,6 +74,13 @@ PROGRESS_STATES = {
     "done": {"color": EMBED_COLOR_TEAL, "icon": "✓", "label": "已完成"},
     "failed": {"color": EMBED_COLOR_PINK, "icon": "✕", "label": "執行失敗"},
 }
+PROGRESS_SPINNER_FRAMES = ("◐", "◓", "◑", "◒")
+PROGRESS_WATCH_POLL_S = 1.5
+PROGRESS_WATCH_MIN_PATCH_S = 2.0
+PROGRESS_WATCH_HEARTBEAT_S = 5.0
+PROGRESS_WATCH_MAX_AGE_S = 7200.0
+PROGRESS_LIVE_FIELD_NAME = "即時動態"
+ANSI_ESCAPE_RE = re.compile(r"\x1b\[[0-?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)|\x1b[@-Z\\-_]")
 
 HEALTH_ACK_MAX_AGE_S = 90.0
 HEALTH_INBOX_MAX_LAG_S = 180.0
@@ -732,6 +739,37 @@ def discord_send_request(url, token, content, file_paths=None, timeout=30, extra
         raise RuntimeError(f"Send failed: {redact_secrets(e)}") from None
 
 
+class DiscordHTTPError(RuntimeError):
+    """RuntimeError preserving HTTP status code and optional Retry-After seconds."""
+
+    def __init__(self, code, message, retry_after=None):
+        super().__init__(message)
+        self.code = int(code)
+        self.retry_after = retry_after
+
+
+def _parse_retry_after(headers, body_text=""):
+    """Extract Retry-After seconds from HTTP headers or Discord JSON error body."""
+    vals = []
+    if headers is not None:
+        for hdr in ("Retry-After", "retry-after", "X-RateLimit-Reset-After", "x-ratelimit-reset-after"):
+            raw = headers.get(hdr)
+            if raw is not None:
+                try:
+                    vals.append(float(str(raw).strip()))
+                except (TypeError, ValueError):
+                    pass
+    if body_text:
+        try:
+            obj = json.loads(body_text)
+            if isinstance(obj, dict) and obj.get("retry_after") is not None:
+                vals.append(float(obj["retry_after"]))
+        except Exception:
+            pass
+    positive = [v for v in vals if v > 0]
+    return max(positive) if positive else None
+
+
 def discord_patch_request(url, token, payload, timeout=30):
     """Send an authenticated Discord REST PATCH request with JSON body."""
     headers = {
@@ -752,7 +790,12 @@ def discord_patch_request(url, token, payload, timeout=30):
             err_body = e.read().decode("utf-8", errors="replace")
         except Exception:
             pass
-        raise RuntimeError(f"HTTP {e.code}: {redact_secrets(err_body[:240])}") from None
+        retry_after = _parse_retry_after(getattr(e, "headers", None), err_body) if e.code == 429 else None
+        raise DiscordHTTPError(
+            e.code,
+            f"HTTP {e.code}: {redact_secrets(err_body[:240])}",
+            retry_after=retry_after,
+        ) from None
     except Exception as e:
         raise RuntimeError(f"Patch failed: {redact_secrets(e)}") from None
 
@@ -1760,7 +1803,7 @@ def normalize_embed_fields(fields):
     return out
 
 
-def build_progress_embed(title, state, detail="", steps=None, step_done=0, elapsed_s=None, fields=None):
+def build_progress_embed(title, state, detail="", steps=None, step_done=0, elapsed_s=None, fields=None, spinner_frame=None):
     """Build a polished cold Catppuccin Mocha live progress card embed (ZERO orange)."""
     st = str(state or "").strip().lower()
     if st not in PROGRESS_STATES:
@@ -1775,10 +1818,15 @@ def build_progress_embed(title, state, detail="", steps=None, step_done=0, elaps
     elif total:
         done_n = min(done_n, total)
 
-    if total:
-        author_name = f"{meta['icon']} {meta['label']} · {done_n}/{total}"
+    if st == "working" and isinstance(spinner_frame, int) and not isinstance(spinner_frame, bool):
+        leading_icon = PROGRESS_SPINNER_FRAMES[spinner_frame % len(PROGRESS_SPINNER_FRAMES)]
     else:
-        author_name = f"{meta['icon']} {meta['label']}"
+        leading_icon = meta["icon"]
+
+    if total:
+        author_name = f"{leading_icon} {meta['label']} · {done_n}/{total}"
+    else:
+        author_name = f"{leading_icon} {meta['label']}"
 
     sections = []
     if step_list:
@@ -1839,6 +1887,536 @@ def save_progress_cards(cards, registry_path, now=None):
     }
     atomic_write_private(registry_path, (json.dumps(pruned, ensure_ascii=False, indent=2) + "\n").encode("utf-8"), mode=0o600)
     return pruned
+
+
+def _sanitize_progress_text(text):
+    """Redact secrets and strip/replace cheap cartoon emojis for monochrome progress cards."""
+    out = redact_secrets(str(text or ""))
+    out = out.replace("✅", "✓").replace("❌", "✕")
+    for bad in ("⚡", "🔎", "▫️", "█", "░", "~~"):
+        out = out.replace(bad, "")
+    return out
+
+
+def _cap_snapshot_payload(activity_lines, checklist_lines, max_total_chars=700):
+    """Redact, sanitize, cap <= 700 chars, and compute deterministic hash for live snapshots."""
+    clean_chk = []
+    for item in checklist_lines or []:
+        s = _sanitize_progress_text(" ".join(str(item).split())).strip()
+        if s:
+            clean_chk.append(s[:140])
+    if len(clean_chk) > 6:
+        active_idx = next((idx for idx, x in enumerate(clean_chk) if x.startswith(("◉", "◎", "✕"))), -1)
+        if active_idx >= 0:
+            start = max(0, active_idx - 2)
+            end = min(len(clean_chk), start + 6)
+            start = max(0, end - 6)
+            clean_chk = clean_chk[start:end]
+        else:
+            clean_chk = clean_chk[-6:]
+
+    clean_act = []
+    for ln in activity_lines or []:
+        s = _sanitize_progress_text(" ".join(str(ln).split())).strip()
+        if s:
+            clean_act.append(s[:160])
+    clean_act = clean_act[-5:]
+
+    chk_text = "\n".join(clean_chk)
+    act_budget = max(120, max_total_chars - (len(chk_text) + (2 if chk_text else 0)))
+    act_kept = []
+    used = 0
+    for ln in reversed(clean_act):
+        need = len(ln) + (1 if act_kept else 0)
+        if used + need > act_budget:
+            if not act_kept and act_budget > 20:
+                act_kept.append(ln[: act_budget - 1] + "…")
+            break
+        act_kept.append(ln)
+        used += need
+    act_kept.reverse()
+    activity = "\n".join(act_kept)
+
+    combined = (activity + ("\n" if activity and clean_chk else "") + "\n".join(clean_chk)).strip()
+    if len(combined) > max_total_chars:
+        if activity:
+            overflow = len(combined) - max_total_chars
+            activity = activity[: max(0, len(activity) - overflow - 1)].rstrip() + "…" if overflow < len(activity) else ""
+        combined = (activity + ("\n" if activity and clean_chk else "") + "\n".join(clean_chk)).strip()[:max_total_chars]
+
+    if not combined:
+        return {"activity": "", "checklist": [], "raw_hash": ""}
+    raw_hash = hashlib.sha256((activity + "\n---\n" + "\n".join(clean_chk)).encode("utf-8")).hexdigest()[:16]
+    return {"activity": activity, "checklist": clean_chk, "raw_hash": raw_hash}
+
+
+_TMUX_CHROME_RE = re.compile(
+    r"^\s*(?:[─━═┄┈┌┐└┘├┤┬┴┼│\s]+|.*?\besc to cancel\b.*|.*?\?\s*for shortcuts\b.*|"
+    r"[>❯]\s*|(?:Gemini|Claude|GPT)\b.*·\s*(?:high|medium|low|flash|pro)\b.*)\s*$",
+    re.IGNORECASE,
+)
+_TMUX_BRAILLE_PREFIX_RE = re.compile(r"^[\u2800-\u28ff]+\s*")
+_TMUX_TOOL_MARKER_RE = re.compile(
+    r"^\s*[●○◎◉]\s+(?:Ran|Edited|Explored|Read|Wrote|Searched|Running|Thought for|Thinking|Checked|Listed|Grepped|Deleted|Created|Built|Tested|Called|Invoked)\b"
+)
+_TMUX_CHECKLIST_RE = re.compile(r"^\s*(?:(⎿)\s*|(\s{2,}))([✓✔●◉◎○✕✗])\s+(.+)$")
+
+
+def extract_tmux_live_snapshot(capture_text):
+    """Parse tmux capture-pane text into redacted, monochrome live activity + checklist <= 700 chars."""
+    if not capture_text:
+        return {"activity": "", "checklist": [], "raw_hash": ""}
+    cleaned = ANSI_ESCAPE_RE.sub("", str(capture_text)).replace("\r", "")
+    raw_lines = [ln.rstrip() for ln in cleaned.splitlines()]
+
+    # Find the latest checklist block (indented or prefixed with ⎿)
+    checklist_blocks = []
+    cur_block = []
+    cur_indices = set()
+    for idx, raw in enumerate(raw_lines):
+        if _TMUX_TOOL_MARKER_RE.match(raw):
+            if cur_block:
+                checklist_blocks.append((cur_block, cur_indices))
+                cur_block, cur_indices = [], set()
+            continue
+        m = _TMUX_CHECKLIST_RE.match(raw)
+        if m and (m.group(1) or len(raw) - len(raw.lstrip(" ")) >= 2):
+            glyph = m.group(3)
+            if glyph in ("✓", "✔"):
+                g_norm = "✓"
+            elif glyph in ("●", "◉"):
+                g_norm = "◉"
+            elif glyph in ("✕", "✗"):
+                g_norm = "✕"
+            elif glyph == "◎":
+                g_norm = "◎"
+            else:
+                g_norm = "○"
+            item_txt = m.group(4).strip()
+            if item_txt:
+                cur_block.append(f"{g_norm} {item_txt}")
+                cur_indices.add(idx)
+        else:
+            if cur_block and raw.strip():
+                checklist_blocks.append((cur_block, cur_indices))
+                cur_block, cur_indices = [], set()
+    if cur_block:
+        checklist_blocks.append((cur_block, cur_indices))
+
+    latest_checklist = checklist_blocks[-1][0] if checklist_blocks else []
+    latest_chk_indices = checklist_blocks[-1][1] if checklist_blocks else set()
+
+    activity_lines = []
+    for idx, raw in enumerate(raw_lines):
+        if idx in latest_chk_indices:
+            continue
+        stripped = raw.strip()
+        if not stripped or _TMUX_CHROME_RE.match(raw):
+            continue
+        if stripped.startswith("─") and stripped.endswith("─"):
+            continue
+        norm = _TMUX_BRAILLE_PREFIX_RE.sub("", stripped).strip()
+        norm = re.sub(r"\s*\(ctrl\+o to expand\)\s*$", "", norm).strip()
+        if not norm:
+            continue
+        activity_lines.append(norm)
+
+    # Prefer recent tool/thought/step markers if present; otherwise keep latest clean lines
+    priority_lines = [
+        ln for ln in activity_lines
+        if ln.startswith(("● ", "○ ", "◉ ", "◎ ", "Thought for ")) or "steps ·" in ln
+    ]
+    chosen_act = priority_lines[-5:] if priority_lines else activity_lines[-5:]
+    return _cap_snapshot_payload(chosen_act, latest_checklist, max_total_chars=700)
+
+
+def capture_tmux_pane(target, timeout=3.0):
+    """Capture last 60 lines of a tmux pane safely without raising."""
+    tgt = str(target or "").strip()
+    if not tgt:
+        return ""
+    try:
+        r = subprocess.run(
+            ["tmux", "capture-pane", "-p", "-J", "-t", tgt, "-S", "-60"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
+        )
+        return r.stdout if r.returncode == 0 else ""
+    except Exception:
+        return ""
+
+
+def _unquote_transcript_arg(val):
+    """Decode protobuf-style JSON-quoted string args in Antigravity transcript.jsonl."""
+    if isinstance(val, str):
+        s = val.strip()
+        if len(s) >= 2 and s[0] == '"' and s[-1] == '"':
+            try:
+                dec = json.loads(s)
+                if isinstance(dec, str):
+                    return dec
+            except Exception:
+                return s[1:-1]
+        return s
+    return val
+
+
+def _format_transcript_tool_call(tc):
+    """Extract concise activity line or checklist items from one transcript tool_call dict."""
+    if not isinstance(tc, dict):
+        return None, None
+    name = str(tc.get("name") or "").strip()
+    args = tc.get("args") if isinstance(tc.get("args"), dict) else {}
+    if not name:
+        return None, None
+
+    if name == "run_command":
+        summary = _unquote_transcript_arg(args.get("toolSummary") or "")
+        if not summary:
+            cmd = _unquote_transcript_arg(args.get("CommandLine") or "")
+            summary = " ".join(str(cmd).split())[:72]
+        return (f"● Run: {summary}" if summary else "● Run command"), None
+
+    if name in ("edit_file", "write_file", "read_file"):
+        fpath = str(_unquote_transcript_arg(args.get("Path") or args.get("TargetFile") or "") or "")
+        base = os.path.basename(fpath.rstrip("/")) or fpath
+        verb = {"edit_file": "Edit", "write_file": "Write", "read_file": "Read"}[name]
+        return (f"● {verb} {base}" if base else f"● {verb}"), None
+
+    if name == "update_steps":
+        raw_steps = args.get("steps")
+        if isinstance(raw_steps, str):
+            try:
+                raw_steps = json.loads(raw_steps)
+            except Exception:
+                raw_steps = None
+        if isinstance(raw_steps, list):
+            status_glyph = {
+                "done": "✓",
+                "in_progress": "◉",
+                "failed": "✕",
+                "skipped": "○",
+                "pending": "○",
+            }
+            chk = []
+            done_cnt = 0
+            for st_item in raw_steps:
+                if not isinstance(st_item, dict):
+                    continue
+                st_title = str(_unquote_transcript_arg(st_item.get("title") or "") or "").strip()
+                st_status = str(_unquote_transcript_arg(st_item.get("status") or "pending") or "pending").strip().lower()
+                if st_status == "done":
+                    done_cnt += 1
+                if st_title:
+                    chk.append(f"{status_glyph.get(st_status, '○')} {st_title}")
+            act = f"● Steps {done_cnt}/{len(chk)}" if chk else "● Update steps"
+            return act, chk
+        return "● Update steps", None
+
+    if name == "invoke_subagent":
+        role = _unquote_transcript_arg(args.get("Role") or args.get("TypeName") or "")
+        return (f"● Subagent: {role}" if role else "● Invoke subagent"), None
+
+    if name == "call_mcp_tool":
+        srv = _unquote_transcript_arg(args.get("ServerName") or "")
+        tname = _unquote_transcript_arg(args.get("ToolName") or "")
+        label = f"{srv}/{tname}".strip("/")
+        return (f"● MCP: {label}" if label else "● MCP call"), None
+
+    return f"● {name}", None
+
+
+def extract_transcript_live_snapshot(path, tail_bytes=65536):
+    """Safely read tail of a transcript JSONL file and extract redacted activity + checklist."""
+    fpath = str(path or "").strip()
+    if not fpath or not os.path.isfile(fpath):
+        return {"activity": "", "checklist": [], "raw_hash": ""}
+    try:
+        with open(fpath, "rb") as f:
+            f.seek(0, os.SEEK_END)
+            size = f.tell()
+            start = max(0, size - int(tail_bytes))
+            f.seek(start)
+            raw = f.read()
+    except OSError:
+        return {"activity": "", "checklist": [], "raw_hash": ""}
+
+    text = raw.decode("utf-8", errors="replace")
+    activities = []
+    latest_checklist = []
+    for line in text.splitlines():
+        s = line.strip()
+        if not s or not s.startswith("{"):
+            continue
+        try:
+            obj = json.loads(s)
+        except Exception:
+            continue
+        if not isinstance(obj, dict):
+            continue
+        tool_calls = obj.get("tool_calls")
+        if isinstance(tool_calls, list):
+            for tc in tool_calls:
+                act, chk = _format_transcript_tool_call(tc)
+                if act:
+                    activities.append(act)
+                if chk is not None:
+                    latest_checklist = chk
+        elif obj.get("name") and isinstance(obj.get("args"), dict):
+            act, chk = _format_transcript_tool_call(obj)
+            if act:
+                activities.append(act)
+            if chk is not None:
+                latest_checklist = chk
+
+    return _cap_snapshot_payload(activities[-5:], latest_checklist, max_total_chars=700)
+
+
+def format_live_snapshot_field(snap):
+    """Format extracted live snapshot into a clean <= 950-char embed field value."""
+    if not isinstance(snap, dict):
+        return ""
+    chk = [str(x).strip() for x in (snap.get("checklist") or []) if str(x).strip()]
+    act = str(snap.get("activity") or "").strip()
+    parts = []
+    if chk:
+        parts.append("\n".join(chk))
+    if act:
+        safe_act = act.replace("```", "'''")
+        parts.append(f"```\n{safe_act}\n```")
+    text = _sanitize_progress_text("\n".join(parts)).strip()
+    if len(text) > 950:
+        text = text[:946].rstrip()
+        if text.count("```") % 2 == 1:
+            text += "\n```"
+    return text
+
+
+def _combine_live_snapshots(pane_snap, file_snap):
+    """Combine optional tmux + transcript snapshots into one redacted snapshot."""
+    has_pane = bool(pane_snap and pane_snap.get("raw_hash"))
+    has_file = bool(file_snap and file_snap.get("raw_hash"))
+    if has_pane and not has_file:
+        return pane_snap
+    if has_file and not has_pane:
+        return file_snap
+    if not has_pane and not has_file:
+        return {"activity": "", "checklist": [], "raw_hash": ""}
+    act_lines = []
+    if pane_snap.get("activity"):
+        act_lines.extend(pane_snap["activity"].splitlines()[-3:])
+    if file_snap.get("activity"):
+        act_lines.extend(file_snap["activity"].splitlines()[-3:])
+    chk = file_snap.get("checklist") or pane_snap.get("checklist") or []
+    return _cap_snapshot_payload(act_lines, chk, max_total_chars=700)
+
+
+class ProgressWatcher:
+    """Zero-LLM background watcher for live tmux/transcript progress card updates."""
+
+    def __init__(
+        self,
+        cfg,
+        *,
+        poll_s=PROGRESS_WATCH_POLL_S,
+        min_patch_s=PROGRESS_WATCH_MIN_PATCH_S,
+        heartbeat_s=PROGRESS_WATCH_HEARTBEAT_S,
+        max_age_s=PROGRESS_WATCH_MAX_AGE_S,
+        patch_fn=None,
+        tmux_capture_fn=None,
+        transcript_fn=None,
+        time_fn=None,
+        mono_fn=None,
+    ):
+        self.cfg = cfg
+        self.poll_s = float(poll_s)
+        self.min_patch_s = float(min_patch_s)
+        self.heartbeat_s = float(heartbeat_s)
+        self.max_age_s = float(max_age_s)
+        self.patch_fn = patch_fn
+        self.tmux_capture_fn = tmux_capture_fn or capture_tmux_pane
+        self.transcript_fn = transcript_fn or extract_transcript_live_snapshot
+        self.time_fn = time_fn or time.time
+        self.mono_fn = mono_fn or time.monotonic
+        self._cards_state = {}
+
+    @staticmethod
+    def _extract_429_retry_after(exc):
+        """Return Retry-After seconds if exc represents an HTTP 429 rate-limit, else None."""
+        if isinstance(exc, DiscordHTTPError) and exc.code == 429:
+            return max(0.5, float(exc.retry_after or 5.0))
+        if isinstance(exc, urllib.error.HTTPError) and exc.code == 429:
+            body_txt = ""
+            try:
+                body_txt = exc.read().decode("utf-8", errors="replace")
+            except Exception:
+                pass
+            ra = _parse_retry_after(getattr(exc, "headers", None), body_txt)
+            return max(0.5, float(ra or 5.0))
+        msg = str(exc or "")
+        if msg.startswith("HTTP 429"):
+            ra = _parse_retry_after(None, msg.split(":", 1)[1].strip() if ":" in msg else "")
+            return max(0.5, float(ra or 5.0))
+        return None
+
+    def _clear_expired_watch(self, key, expected_mid, now_ts):
+        try:
+            fresh_cards = load_progress_cards(self.cfg["progress_cards_file"], now=now_ts)
+            fresh = fresh_cards.get(key)
+            if not isinstance(fresh, dict):
+                return
+            if str(fresh.get("message_id") or "") != str(expected_mid):
+                return
+            if str(fresh.get("state") or "").strip().lower() not in ("working", "verifying"):
+                return
+            fresh["watch_pane"] = ""
+            fresh["watch_file"] = ""
+            fresh_cards[key] = fresh
+            save_progress_cards(fresh_cards, self.cfg["progress_cards_file"], now=now_ts)
+        except Exception:
+            pass
+
+    def step(self):
+        """Run one non-blocking watch cycle across all active watched progress cards."""
+        cards_file = self.cfg.get("progress_cards_file")
+        if not cards_file or not os.path.isfile(cards_file):
+            self._cards_state.clear()
+            return 0
+        if self.patch_fn is None and not (self.cfg.get("token") and self.cfg.get("channel_id")):
+            return 0
+
+        now_ts = float(self.time_fn())
+        now_mono = float(self.mono_fn())
+        cards = load_progress_cards(cards_file, now=now_ts)
+
+        active_keys = set()
+        patched_count = 0
+
+        for key, card in list(cards.items()):
+            if not isinstance(card, dict):
+                continue
+            st_name = str(card.get("state") or "").strip().lower()
+            mid = str(card.get("message_id") or "").strip()
+            watch_pane = str(card.get("watch_pane") or "").strip()
+            watch_file = str(card.get("watch_file") or "").strip()
+            if st_name not in ("working", "verifying") or not mid.isdigit() or not (watch_pane or watch_file):
+                continue
+
+            created_ts = float(card.get("created_ts") or card.get("updated_ts") or now_ts)
+            if (now_ts - created_ts) > self.max_age_s:
+                self._clear_expired_watch(key, mid, now_ts)
+                self._cards_state.pop(key, None)
+                log_info(f"progress watcher stopped expired card key={key} (age>{int(self.max_age_s)}s)")
+                continue
+
+            active_keys.add(key)
+            rt = self._cards_state.get(key)
+            if rt is None or rt.get("message_id") != mid:
+                updated_ts = float(card.get("updated_ts") or created_ts)
+                since_upd = max(0.0, min(self.min_patch_s, now_ts - updated_ts))
+                rt = {
+                    "message_id": mid,
+                    "last_hash": None,
+                    "last_patch_mono": now_mono - since_upd,
+                    "spinner_frame": -1,
+                    "backoff_until": 0.0,
+                }
+                self._cards_state[key] = rt
+
+            if now_mono < rt["backoff_until"]:
+                continue
+
+            pane_snap = extract_tmux_live_snapshot(self.tmux_capture_fn(watch_pane)) if watch_pane else None
+            file_snap = self.transcript_fn(watch_file) if watch_file else None
+            snap = _combine_live_snapshots(pane_snap, file_snap)
+            snap_hash = str(snap.get("raw_hash") or "")
+
+            since_patch = now_mono - rt["last_patch_mono"]
+            hash_changed = bool(snap_hash and snap_hash != rt["last_hash"])
+            if hash_changed and since_patch >= self.min_patch_s:
+                should_patch = True
+            elif since_patch >= self.heartbeat_s:
+                should_patch = True
+            else:
+                should_patch = False
+
+            if not should_patch:
+                continue
+
+            # CRITICAL NO-CLOBBER INVARIANT: re-load disk state immediately before PATCH
+            fresh_ts = float(self.time_fn())
+            fresh_cards = load_progress_cards(cards_file, now=fresh_ts)
+            fresh = fresh_cards.get(key)
+            if not isinstance(fresh, dict):
+                self._cards_state.pop(key, None)
+                continue
+            fresh_st = str(fresh.get("state") or "").strip().lower()
+            fresh_mid = str(fresh.get("message_id") or "").strip()
+            fresh_wp = str(fresh.get("watch_pane") or "").strip()
+            fresh_wf = str(fresh.get("watch_file") or "").strip()
+            if fresh_st not in ("working", "verifying") or fresh_mid != mid or not (fresh_wp or fresh_wf):
+                self._cards_state.pop(key, None)
+                continue
+
+            next_frame = (rt["spinner_frame"] + 1) % len(PROGRESS_SPINNER_FRAMES)
+            fresh_fields = normalize_embed_fields(fresh.get("fields") or [])
+            base_fields = [f for f in fresh_fields if f.get("name") != PROGRESS_LIVE_FIELD_NAME]
+            live_val = format_live_snapshot_field(snap)
+            if live_val:
+                merged_fields = base_fields[:9] + [
+                    {"name": PROGRESS_LIVE_FIELD_NAME, "value": live_val, "inline": False}
+                ]
+            else:
+                merged_fields = base_fields
+
+            fresh_created = float(fresh.get("created_ts") or fresh_ts)
+            elapsed_s = max(0, int(fresh_ts - fresh_created))
+            embed = build_progress_embed(
+                fresh.get("title") or key,
+                fresh_st,
+                detail=fresh.get("detail") or "",
+                steps=fresh.get("steps") or [],
+                step_done=int(fresh.get("step_done") or 0),
+                elapsed_s=elapsed_s,
+                fields=merged_fields,
+                spinner_frame=next_frame,
+            )
+            payload = {"embeds": [embed]}
+            url = f"{DISCORD_API}/channels/{self.cfg['channel_id']}/messages/{mid}"
+            try:
+                if self.patch_fn is not None:
+                    self.patch_fn(url, self.cfg.get("token"), payload)
+                else:
+                    discord_patch_request(url, self.cfg["token"], payload)
+                rt["last_patch_mono"] = now_mono
+                rt["last_hash"] = snap_hash or rt["last_hash"]
+                rt["spinner_frame"] = next_frame
+                patched_count += 1
+            except Exception as exc:
+                retry_after = self._extract_429_retry_after(exc)
+                if retry_after is not None:
+                    rt["backoff_until"] = now_mono + retry_after
+                    log_info(f"progress watcher HTTP 429 for key={key}, backing off {retry_after:.2f}s")
+                else:
+                    rt["backoff_until"] = now_mono + max(self.heartbeat_s, 5.0)
+                    log_info(f"progress watcher PATCH failed for key={key}: {redact_secrets(exc)}")
+
+        for dead_key in list(self._cards_state.keys()):
+            if dead_key not in active_keys:
+                self._cards_state.pop(dead_key, None)
+
+        return patched_count
+
+    def run_forever(self, stop_event):
+        """Poll watched progress cards continuously until stop_event is set."""
+        while not stop_event.is_set():
+            try:
+                self.step()
+            except Exception as exc:
+                log_info(f"progress watcher loop error: {redact_secrets(exc)}")
+            stop_event.wait(self.poll_s)
 
 
 def build_panel_payload():
@@ -4437,6 +5015,8 @@ def cmd_progress(args, cfg, *, send_fn=None, patch_fn=None):
     modal_jsons = []
     modal_files = []
     clear_components = False
+    watch_pane = None
+    watch_file = None
 
     i = 1
     while i < len(args):
@@ -4519,6 +5099,18 @@ def cmd_progress(args, cfg, *, send_fn=None, patch_fn=None):
         elif tok == "--clear-components":
             clear_components = True
             i += 1
+        elif tok == "--watch-pane" and i + 1 < len(args):
+            watch_pane = args[i + 1]
+            i += 2
+        elif tok.startswith("--watch-pane="):
+            watch_pane = tok.split("=", 1)[1]
+            i += 1
+        elif tok == "--watch-file" and i + 1 < len(args):
+            watch_file = args[i + 1]
+            i += 2
+        elif tok.startswith("--watch-file="):
+            watch_file = tok.split("=", 1)[1]
+            i += 1
         else:
             print(f"Error: unknown progress option '{tok}'", file=sys.stderr)
             return 1
@@ -4567,6 +5159,12 @@ def cmd_progress(args, cfg, *, send_fn=None, patch_fn=None):
             return 1
         steps = [s.strip() for s in (steps_raw or "").split("|") if s.strip()]
         eff_fields = parsed_fields if parsed_fields else []
+        eff_watch_pane = (watch_pane or "").strip()
+        eff_watch_file = (
+            os.path.abspath(os.path.expanduser(watch_file.strip()))
+            if (watch_file or "").strip()
+            else ""
+        )
         embed = build_progress_embed(
             title, "working", detail=detail, steps=steps, step_done=step_done_int or 0, elapsed_s=0,
             fields=eff_fields,
@@ -4586,17 +5184,25 @@ def cmd_progress(args, cfg, *, send_fn=None, patch_fn=None):
         cards[key] = {
             "message_id": mid,
             "title": _strip_button_emojis(title) or title.strip(),
+            "detail": redact_secrets(detail),
             "steps": steps,
             "step_done": step_done_int or 0,
             "state": "working",
             "fields": eff_fields,
+            "watch_pane": eff_watch_pane,
+            "watch_file": eff_watch_file,
             "created_ts": now_ts,
             "updated_ts": now_ts,
         }
         save_progress_cards(cards, cfg["progress_cards_file"], now=now_ts)
         if send_fn is None:
             signal_reply_cleanup(cfg)
-        print(json.dumps({"ok": True, "key": key, "message_id": mid, "state": "working"}, ensure_ascii=False))
+        out_start = {"ok": True, "key": key, "message_id": mid, "state": "working"}
+        if eff_watch_pane:
+            out_start["watch_pane"] = eff_watch_pane
+        if eff_watch_file:
+            out_start["watch_file"] = eff_watch_file
+        print(json.dumps(out_start, ensure_ascii=False))
         return 0
 
     # action == "update"
@@ -4647,17 +5253,35 @@ def cmd_progress(args, cfg, *, send_fn=None, patch_fn=None):
     else:
         discord_patch_request(url, cfg["token"], payload)
 
+    if state in ("done", "failed"):
+        eff_watch_pane = ""
+        eff_watch_file = ""
+    else:
+        eff_watch_pane = watch_pane.strip() if watch_pane is not None else str(entry.get("watch_pane") or "").strip()
+        if watch_file is not None:
+            eff_watch_file = os.path.abspath(os.path.expanduser(watch_file.strip())) if watch_file.strip() else ""
+        else:
+            eff_watch_file = str(entry.get("watch_file") or "").strip()
+
     entry.update({
         "title": _strip_button_emojis(eff_title) or eff_title,
+        "detail": redact_secrets(detail),
         "steps": eff_steps,
         "step_done": eff_done,
         "state": state,
         "fields": eff_fields,
+        "watch_pane": eff_watch_pane,
+        "watch_file": eff_watch_file,
         "updated_ts": now_ts,
     })
     cards[key] = entry
     save_progress_cards(cards, cfg["progress_cards_file"], now=now_ts)
-    print(json.dumps({"ok": True, "key": key, "message_id": mid, "state": state}, ensure_ascii=False))
+    out_upd = {"ok": True, "key": key, "message_id": mid, "state": state}
+    if eff_watch_pane:
+        out_upd["watch_pane"] = eff_watch_pane
+    if eff_watch_file:
+        out_upd["watch_file"] = eff_watch_file
+    print(json.dumps(out_upd, ensure_ascii=False))
     return 0
 
 
@@ -4785,10 +5409,12 @@ def cmd_daemon(cfg):
 
     ensure_data_dirs(cfg)
     stop_flag = {"stop": False}
+    watcher_stop = threading.Event()
 
     def _on_signal(signum, _frame):
         log_info(f"received signal {signum}, shutting down cleanly")
         stop_flag["stop"] = True
+        watcher_stop.set()
 
     signal.signal(signal.SIGTERM, _on_signal)
     signal.signal(signal.SIGINT, _on_signal)
@@ -4799,6 +5425,14 @@ def cmd_daemon(cfg):
     backoff = 2.0
     hb = HeartbeatTracker(max_missed_acks=MAX_MISSED_HEARTBEAT_ACKS)
     keepalive = TypingKeepalive(interval_s=TYPING_KEEPALIVE_INTERVAL_S, max_secs=TYPING_KEEPALIVE_MAX_S)
+    watcher = ProgressWatcher(cfg)
+    watcher_thread = threading.Thread(
+        target=watcher.run_forever,
+        args=(watcher_stop,),
+        name="discord-progress-watcher",
+        daemon=True,
+    )
+    watcher_thread.start()
     health_file = cfg.get("health_file") or os.path.join(cfg["data_dir"], "health.json")
 
     runtime_state = {
@@ -5040,6 +5674,8 @@ def cmd_daemon(cfg):
                 time.sleep(0.25)
             backoff = min(60.0, backoff * 2.0)
 
+    watcher_stop.set()
+    watcher_thread.join(timeout=3.0)
     keepalive.stop()
     runtime_state["state"] = "STOPPED"
     _flush_health()
@@ -6228,6 +6864,208 @@ def cmd_selftest():
         err_emb_2 = build_usage_embed(usage_fn=lambda: {"broken": True})
         assert err_emb_2["color"] == EMBED_COLOR_PINK and "查詢失敗" in err_emb_2["title"]
 
+        # 23. Zero-LLM Real-Time Progress Watcher (tmux + transcript extractors, spinner rotation, 2s change / 5s heartbeat, 429 backoff, no-clobber guard)
+        import io as _io
+        fake_watch_sec = "AIzaSyFAKE_WATCHER_SECRET_8888"
+        register_secret(fake_watch_sec)
+
+        # Positive 23a: extract_tmux_live_snapshot parses agy markers + checklist, strips ANSI & chrome, redacts secrets, caps <= 700 chars
+        sample_tmux = (
+            "\x1b[38;2;137;180;250m● Explored 2 files (foo.py, bar.py)\x1b[0m\n"
+            f"● Ran (curl -s \"https://api.example.com?key={fake_watch_sec}\") (ctrl+o to expand)\n"
+            "○ Thought for 12.4s (Inspecting worker output)\n"
+            "⣯  1/3 steps · Running command...\n"
+            "  ⎿  ✓ Preflight check\n"
+            "     ● Run test suite\n"
+            "     ○ Deploy build\n"
+            "────────────────────────────────────────\n"
+            ">\n"
+            "────────────────────────────────────────\n"
+            "esc to cancel    Gemini 4 Neon · high\n"
+        )
+        tmux_snap = extract_tmux_live_snapshot(sample_tmux)
+        assert tmux_snap["raw_hash"] and len(tmux_snap["activity"]) <= 700
+        assert "Explored 2 files" in tmux_snap["activity"] and "1/3 steps" in tmux_snap["activity"]
+        assert "esc to cancel" not in tmux_snap["activity"] and "Gemini 4 Neon" not in tmux_snap["activity"]
+        assert fake_watch_sec not in tmux_snap["activity"] and "[REDACTED" in tmux_snap["activity"]
+        assert tmux_snap["checklist"] == ["✓ Preflight check", "◉ Run test suite", "○ Deploy build"]
+
+        # Positive 23b: extract_transcript_live_snapshot parses partial/corrupt tail + tool_calls + update_steps + redacts secrets
+        tr_path = os.path.join(td, "subagent-transcript.jsonl")
+        with open(tr_path, "w", encoding="utf-8") as tf:
+            tf.write('{"partial_truncated_line": \n')
+            tf.write("not json at all\n")
+            tf.write(json.dumps({
+                "type": "PLANNER_RESPONSE",
+                "tool_calls": [
+                    {"name": "read_file", "args": {"Path": '"/home/syuan/pure/coo/debian/chief-discord.py"'}},
+                    {"name": "run_command", "args": {"toolSummary": f'"Run check key={fake_watch_sec}"'}},
+                    {"name": "edit_file", "args": {"Path": '"/home/syuan/pure/coo/debian/chief-discord.py"'}},
+                    {"name": "update_steps", "args": {"steps": [
+                        {"title": "Read code", "status": "done"},
+                        {"title": "Edit watcher", "status": "in_progress"},
+                        {"title": "Restart daemon", "status": "pending"},
+                    ]}},
+                ],
+            }) + "\n")
+        tr_snap = extract_transcript_live_snapshot(tr_path)
+        assert tr_snap["raw_hash"]
+        assert "● Read chief-discord.py" in tr_snap["activity"]
+        assert "● Edit chief-discord.py" in tr_snap["activity"]
+        assert fake_watch_sec not in tr_snap["activity"] and "[REDACTED" in tr_snap["activity"]
+        assert tr_snap["checklist"] == ["✓ Read code", "◉ Edit watcher", "○ Restart daemon"]
+
+        # Positive 23c: --watch-pane & --watch-file persistence + preservation on update + watcher change-driven PATCH (>=2s) + heartbeat spinner rotation (>=5s) + single managed field
+        w_sent = []
+        w_patched = []
+        assert cmd_progress([
+            "start", "--key", "watch-live", "--title", "背景即時監控測試",
+            "--detail", "監控工人執行狀態", "--steps", "準備|執行|驗收",
+            "--field", "專案|chief-discord|inline",
+            "--watch-pane", "livepilot:1.1",
+            "--watch-file", tr_path,
+        ], cfg, send_fn=lambda u, t, c, extra_payload=None: w_sent.append(extra_payload) or (200, {"id": "888001"})) == 0
+        cards_disk = load_progress_cards(cfg["progress_cards_file"])
+        assert cards_disk["watch-live"]["watch_pane"] == "livepilot:1.1"
+        assert cards_disk["watch-live"]["watch_file"] == os.path.abspath(tr_path)
+
+        # Updating without --watch-pane preserves existing watch targets
+        assert cmd_progress([
+            "update", "--key", "watch-live", "--state", "working", "--step-done", "1",
+            "--detail", "持續推進中",
+        ], cfg, patch_fn=lambda u, t, p: w_patched.append(p) or (200, {"id": "888001"})) == 0
+        cards_disk = load_progress_cards(cfg["progress_cards_file"])
+        assert cards_disk["watch-live"]["watch_pane"] == "livepilot:1.1"
+        assert cards_disk["watch-live"]["watch_file"] == os.path.abspath(tr_path)
+
+        w_clock = [float(cards_disk["watch-live"]["updated_ts"])]
+        pane_state = {"text": "● Ran (first command)\n"}
+        watcher_patches = []
+        watcher = ProgressWatcher(
+            cfg,
+            patch_fn=lambda u, t, p: watcher_patches.append((u, p)) or (200, {"id": "888001"}),
+            tmux_capture_fn=lambda tgt: pane_state["text"],
+            time_fn=lambda: w_clock[0],
+            mono_fn=lambda: w_clock[0],
+        )
+
+        # At t+0.5s (< 2.0s min_patch_s): should not patch yet
+        w_clock[0] += 0.5
+        assert watcher.step() == 0 and len(watcher_patches) == 0
+
+        # At t+2.1s (>= 2.0s): change-driven fast PATCH #1 fires with spinner frame 0 ("◐")
+        w_clock[0] += 1.6
+        assert watcher.step() == 1 and len(watcher_patches) == 1
+        emb1 = watcher_patches[-1][1]["embeds"][0]
+        _assert_clean_progress_embed(emb1)
+        assert emb1["author"]["name"].startswith("◐ 進行中"), emb1["author"]["name"]
+        assert emb1["description"].endswith("> 持續推進中")
+        assert [f["name"] for f in emb1["fields"]] == ["專案", PROGRESS_LIVE_FIELD_NAME]
+        assert emb1["fields"][0]["value"] == "chief-discord"
+
+        # At t+3.0s (0.9s after PATCH #1) with new output: rate-limited (< 2.0s)
+        pane_state["text"] = "● Edited chief-discord.py\n"
+        w_clock[0] += 0.9
+        assert watcher.step() == 0 and len(watcher_patches) == 1
+
+        # At t+4.2s (2.1s after PATCH #1): change-driven PATCH #2 fires with spinner frame 1 ("◓") and replaces managed field in-place (no duplicate!)
+        w_clock[0] += 1.2
+        assert watcher.step() == 1 and len(watcher_patches) == 2
+        emb2 = watcher_patches[-1][1]["embeds"][0]
+        _assert_clean_progress_embed(emb2)
+        assert emb2["author"]["name"].startswith("◓ 進行中"), emb2["author"]["name"]
+        assert [f["name"] for f in emb2["fields"]] == ["專案", PROGRESS_LIVE_FIELD_NAME]
+        assert "Edited chief-discord.py" in emb2["fields"][1]["value"]
+
+        # At t+6.5s (2.3s after PATCH #2, unchanged snapshot): no heartbeat yet (< 5.0s)
+        w_clock[0] += 2.3
+        assert watcher.step() == 0 and len(watcher_patches) == 2
+
+        # At t+9.3s (5.1s after PATCH #2, unchanged snapshot): heartbeat PATCH #3 -> "◑"
+        w_clock[0] += 2.8
+        assert watcher.step() == 1 and len(watcher_patches) == 3
+        assert watcher_patches[-1][1]["embeds"][0]["author"]["name"].startswith("◑ 進行中")
+
+        # At t+14.4s (5.1s after PATCH #3, unchanged snapshot): heartbeat PATCH #4 -> "◒"
+        w_clock[0] += 5.1
+        assert watcher.step() == 1 and len(watcher_patches) == 4
+        assert watcher_patches[-1][1]["embeds"][0]["author"]["name"].startswith("◒ 進行中")
+
+        # Negative 23d: HTTP 429 with retry_after=3.5 triggers per-card backoff without raising
+        def fail_429_patch(_u, _t, _p):
+            raise urllib.error.HTTPError(
+                "https://discord.com/api/v10/channels/1/messages/888001",
+                429,
+                "Too Many Requests",
+                {"Retry-After": "3.5"},
+                _io.BytesIO(b'{"retry_after": 3.5}'),
+            )
+        w_429 = ProgressWatcher(
+            cfg,
+            patch_fn=fail_429_patch,
+            tmux_capture_fn=lambda tgt: "● Ran 429 probe\n",
+            time_fn=lambda: w_clock[0],
+            mono_fn=lambda: w_clock[0],
+        )
+        w_clock[0] += 6.0
+        assert w_429.step() == 0
+        assert w_429._cards_state["watch-live"]["backoff_until"] >= w_clock[0] + 3.4
+        # While inside 3.5s backoff window, even with changed output, no patch attempt is made
+        called_during_backoff = []
+        w_429.patch_fn = lambda u, t, p: called_during_backoff.append(1) or (200, {"id": "888001"})
+        w_clock[0] += 2.0
+        assert w_429.step() == 0 and len(called_during_backoff) == 0
+        # After backoff expires (> 3.5s), patches resume
+        w_clock[0] += 2.0
+        assert w_429.step() == 1 and len(called_during_backoff) == 1
+
+        # Negative 23e: No-clobber race guard — if card transitions to done/failed mid-flight right before PATCH, watcher aborts PATCH!
+        noclobber_patches = []
+        def race_to_done_capture(_tgt):
+            cmd_progress(["update", "--key", "watch-live", "--state", "done"], cfg, patch_fn=lambda u, t, p: (200, {"id": "888001"}))
+            return "● Ran late capture\n"
+        w_race = ProgressWatcher(
+            cfg,
+            patch_fn=lambda u, t, p: noclobber_patches.append(p) or (200, {"id": "888001"}),
+            tmux_capture_fn=race_to_done_capture,
+            time_fn=lambda: w_clock[0],
+            mono_fn=lambda: w_clock[0],
+        )
+        w_clock[0] += 6.0
+        assert w_race.step() == 0 and len(noclobber_patches) == 0
+        cards_after_done = load_progress_cards(cfg["progress_cards_file"])
+        assert cards_after_done["watch-live"]["state"] == "done"
+        assert cards_after_done["watch-live"]["watch_pane"] == "" and cards_after_done["watch-live"]["watch_file"] == ""
+
+        # Also verify transition to failed clears watch targets and blocks watcher PATCH
+        assert cmd_progress([
+            "start", "--key", "watch-fail", "--title", "失敗停止監控測試", "--watch-pane", "livepilot:1.1",
+        ], cfg, send_fn=lambda u, t, c, extra_payload=None: (200, {"id": "888002"})) == 0
+        w_clock[0] = float(load_progress_cards(cfg["progress_cards_file"])["watch-fail"]["updated_ts"])
+        def race_to_fail_capture(_tgt):
+            cmd_progress(["update", "--key", "watch-fail", "--state", "failed"], cfg, patch_fn=lambda u, t, p: (200, {"id": "888002"}))
+            return "● Ran fail race\n"
+        w_race_fail = ProgressWatcher(
+            cfg,
+            patch_fn=lambda u, t, p: noclobber_patches.append(p) or (200, {"id": "888002"}),
+            tmux_capture_fn=race_to_fail_capture,
+            time_fn=lambda: w_clock[0],
+            mono_fn=lambda: w_clock[0],
+        )
+        w_clock[0] += 6.0
+        assert w_race_fail.step() == 0 and len(noclobber_patches) == 0
+        assert load_progress_cards(cfg["progress_cards_file"])["watch-fail"]["watch_pane"] == ""
+
+        # Negative 23f: Missing/corrupt transcript file and non-existent tmux pane degrade gracefully without crashing
+        missing_snap = extract_transcript_live_snapshot(os.path.join(td, "does-not-exist.jsonl"))
+        assert missing_snap == {"activity": "", "checklist": [], "raw_hash": ""}
+        corrupt_path = os.path.join(td, "corrupt.jsonl")
+        with open(corrupt_path, "wb") as cf:
+            cf.write(b"\xff\xfe\x00{broken json\n")
+        assert extract_transcript_live_snapshot(corrupt_path) == {"activity": "", "checklist": [], "raw_hash": ""}
+        assert extract_tmux_live_snapshot("") == {"activity": "", "checklist": [], "raw_hash": ""}
+        assert capture_tmux_pane("__nonexistent_session_999__:99.99") == ""
+
     print(json.dumps({
         "ok": True,
         "selftest": "PASS",
@@ -6254,6 +7092,7 @@ def cmd_selftest():
             "native_string_select_menus_zero_emojis_and_security_guards",
             "inplace_edit_and_live_progress_cards_cold_catppuccin_guards",
             "zero_llm_instant_usage_quota_command_and_guards",
+            "realtime_progress_watcher_tmux_transcript_rate_limit_and_no_clobber_guards",
         ],
     }, ensure_ascii=False))
     return 0
@@ -6265,7 +7104,7 @@ def main():
         print(
             "Usage: chief-discord.py <send [--button 'label|style|custom_id' ...] [--select 'id|ph|lbl=val[:desc];...' ...] [--select-json JSON] [--modal-json JSON] [--modal-file PATH] [--components-json JSON | --components-file PATH] [--file PATH ...] [--reply-to MSG_ID] [--stdin | TEXT] | "
             "edit <msg_id> [TEXT | --stdin] [--embed-title T] [--embed-desc D] [--embed-color HEX] [--field 'name|val[|inline]'] [--clear-fields] [--button ...] [--select ...] [--modal-json JSON] [--clear-components] | "
-            "progress <start|update> --key K [--field 'name|val[|inline]'] [--clear-fields] ... | "
+            "progress <start|update> --key K [--watch-pane T] [--watch-file PATH] [--field 'name|val[|inline]'] [--clear-fields] ... | "
             "panel | speak [--engine auto|gemini|edge] [--gemini-voice V] [--style S] [--voice V] [--rate R] [--pitch P] [--also-text] [--stdin | TEXT] | "
             "typing-stop | health [--json] | history [N] [--json] | sync [N] | install-token --stdin | install-gemini-key --stdin [--voice V] | daemon | --selftest>",
             file=sys.stderr,
