@@ -91,6 +91,164 @@ HEALTH_INBOX_MAX_LAG_S = 180.0
 MAX_MISSED_HEARTBEAT_ACKS = 2
 BANG_COMMANDS = ("!ping", "!health", "!tabs", "!debug", "!usage")
 SEEN_EMOJI_ENC = "%F0%9F%91%80"  # 👀
+CUSTOM_EMOJI_TOKEN_RE = re.compile(r"^(?:<a?:)?([A-Za-z0-9_]+):(\d+)>?$")
+REACTION_MOODS = {
+    "ack": ("🫡", "👀", "🤝", "👌", "👍"),
+    "ok": ("👌", "👍", "🤝", "🙌", "🫡"),
+    "win": ("🏆", "💯", "👑", "🚀", "🥳"),
+    "fire": ("🔥", "⚡", "💥", "🚀", "💣"),
+    "smirk": ("😈", "😏", "😼", "🤭", "😎"),
+    "laugh": ("😂", "🤣", "💀", "😆", "😹"),
+    "love": ("🫶", "💖", "🥰", "😍", "❤️"),
+    "cool": ("😎", "🥶", "🧊", "🥂", "⚡"),
+    "think": ("🤔", "🧠", "🧐", "💭", "🤨"),
+    "facepalm": ("🤦", "🤷", "🙄", "😮‍💨", "🫠"),
+    "shock": ("🤯", "😱", "😳", "👀", "🫨"),
+    "angry": ("🤬", "😡", "💢", "😤", "🔪"),
+}
+_LAST_MOOD_PICKS = {}
+
+
+def _guild_emojis_path(cfg):
+    return cfg.get("guild_emojis_file") or os.path.join(cfg.get("data_dir") or DEFAULT_DATA_DIR, "guild-emojis.json")
+
+
+def _reaction_state_path(cfg):
+    return cfg.get("reaction_state_file") or os.path.join(cfg.get("data_dir") or DEFAULT_DATA_DIR, "reaction-state.json")
+
+
+def load_guild_emojis(cfg):
+    """Load cached guild custom emojis from guild-emojis.json."""
+    path = _guild_emojis_path(cfg)
+    if not path or not os.path.isfile(path):
+        return []
+    try:
+        raw = json.loads(open(path, "r", encoding="utf-8").read())
+    except Exception:
+        return []
+    if isinstance(raw, dict):
+        items = raw.get("emojis", [])
+    elif isinstance(raw, list):
+        items = raw
+    else:
+        return []
+    return [item for item in items if isinstance(item, dict) and item.get("id") and item.get("name")]
+
+
+def save_guild_emojis(cfg, guild_id, items):
+    """Atomically write cached guild custom emojis to guild-emojis.json (0600)."""
+    ensure_data_dirs(cfg)
+    path = _guild_emojis_path(cfg)
+    payload = {
+        "guild_id": str(guild_id or ""),
+        "synced_at": datetime.now(timezone.utc).isoformat(),
+        "count": len(items),
+        "emojis": items,
+    }
+    atomic_write_private(path, (json.dumps(payload, ensure_ascii=False, indent=2) + "\n").encode("utf-8"), mode=0o600)
+    return path
+
+
+def load_reaction_state(cfg):
+    path = _reaction_state_path(cfg)
+    if not path or not os.path.isfile(path):
+        return {}
+    try:
+        data = json.loads(open(path, "r", encoding="utf-8").read())
+        return {str(k): str(v) for k, v in data.items()} if isinstance(data, dict) else {}
+    except Exception:
+        return {}
+
+
+def save_reaction_state(cfg, state):
+    path = _reaction_state_path(cfg)
+    if not path:
+        return
+    try:
+        ensure_data_dirs(cfg)
+        atomic_write_private(path, (json.dumps(state, ensure_ascii=False) + "\n").encode("utf-8"), mode=0o600)
+    except OSError:
+        pass
+
+
+def _lookup_guild_emoji(name, guild_emojis):
+    if not guild_emojis:
+        return None
+    if isinstance(guild_emojis, dict):
+        for k, v in guild_emojis.items():
+            if k == name or k.lower() == name.lower():
+                if isinstance(v, dict) and v.get("id"):
+                    return f"{v.get('name', k)}:{v['id']}"
+                if isinstance(v, str) and ":" in v:
+                    return v
+        return None
+    exact = None
+    ci = None
+    for item in guild_emojis:
+        if not isinstance(item, dict):
+            continue
+        ename = str(item.get("name") or "").strip()
+        eid = str(item.get("id") or "").strip()
+        if not ename or not eid:
+            continue
+        if ename == name:
+            exact = f"{ename}:{eid}"
+            break
+        if ci is None and ename.lower() == name.lower():
+            ci = f"{ename}:{eid}"
+    return exact or ci
+
+
+def resolve_reaction_token(tok, guild_emojis=None, *, last_by_mood=None):
+    """Resolve a Unicode emoji, mood:<name>, custom:<name>, or name:id into a Discord reaction token."""
+    s = str(tok or "").strip()
+    if not s:
+        raise ValueError("empty reaction emoji")
+    if any(ch.isspace() for ch in s):
+        raise ValueError(f"invalid reaction emoji '{s}' (whitespace not allowed)")
+
+    lower = s.lower()
+    if lower.startswith("mood:"):
+        mood = s.split(":", 1)[1].strip().lower()
+        candidates = REACTION_MOODS.get(mood)
+        if not candidates:
+            allowed = ", ".join(REACTION_MOODS.keys())
+            raise ValueError(f"unknown reaction mood '{mood}' (allowed: {allowed})")
+        state = _LAST_MOOD_PICKS if last_by_mood is None else last_by_mood
+        prev = state.get(mood)
+        pool = [e for e in candidates if e != prev] if len(candidates) > 1 else list(candidates)
+        chosen = random.choice(pool)
+        state[mood] = chosen
+        return chosen
+
+    if lower.startswith("custom:"):
+        cname = s.split(":", 1)[1].strip()
+        if not cname:
+            raise ValueError("custom: emoji name required")
+        resolved_custom = _lookup_guild_emoji(cname, guild_emojis)
+        if not resolved_custom:
+            raise ValueError(f"unknown custom guild emoji '{cname}' (run 'emojis sync' first)")
+        return resolved_custom
+
+    m = CUSTOM_EMOJI_TOKEN_RE.fullmatch(s)
+    if m:
+        return f"{m.group(1)}:{m.group(2)}"
+
+    if all(ord(ch) < 128 for ch in s):
+        raise ValueError(
+            f"invalid reaction token '{s}' (expected Unicode emoji, mood:<name>, custom:<name>, or name:id)"
+        )
+    return s
+
+
+def encode_reaction_for_url(resolved_emoji):
+    """URL-encode Unicode emoji while preserving the colon in custom name:id reactions."""
+    m = re.fullmatch(r"([A-Za-z0-9_]+):(\d+)", str(resolved_emoji or "").strip())
+    if m:
+        return f"{urllib.parse.quote(m.group(1), safe='')}:{m.group(2)}"
+    return urllib.parse.quote(str(resolved_emoji), safe="")
+
+
 TYPING_KEEPALIVE_INITIAL_DELAY_S = 2.0
 TYPING_KEEPALIVE_INTERVAL_S = 7.0
 TYPING_KEEPALIVE_MAX_S = 75.0
@@ -306,6 +464,8 @@ def load_config(data_dir=None, meta_file=None, env_file=None, webhook_file=None,
         "typing_stop_file": os.path.join(d_dir, "typing-stop.ts"),
         "dynamic_modals_file": os.path.join(d_dir, "dynamic-modals.json"),
         "progress_cards_file": os.path.join(d_dir, "progress-cards.json"),
+        "guild_emojis_file": os.path.join(d_dir, "guild-emojis.json"),
+        "reaction_state_file": os.path.join(d_dir, "reaction-state.json"),
         "target": merged.get("CHIEF_DISCORD_TARGET", DEFAULT_TARGET).strip() or DEFAULT_TARGET,
     }
 
@@ -5570,18 +5730,28 @@ def cmd_typing_stop(args, cfg):
 
 
 def cmd_react(args, cfg, *, request_fn=None):
-    """React to a #chief message with an emoji, stop typing keepalive, and clear pending 👀 receipt."""
-    if len(args) != 2:
-        print("Error: react requires <message_id> <emoji>", file=sys.stderr)
+    """React to a #chief message with one or more emojis/moods, stop typing keepalive, and clear pending 👀 receipt."""
+    if len(args) < 2:
+        print("Error: react requires <message_id> <e1> [e2 ...]", file=sys.stderr)
         return 1
     message_id = str(args[0] or "").strip()
-    emoji = str(args[1] or "").strip()
     if not message_id.isdigit():
         print(f"Error: react requires numeric message_id, got '{message_id}'", file=sys.stderr)
         return 1
-    if not emoji:
-        print("Error: react requires non-empty <emoji>", file=sys.stderr)
-        return 1
+
+    guild_emojis = load_guild_emojis(cfg)
+    last_by_mood = load_reaction_state(cfg)
+    resolved_list = []
+    seen_tokens = set()
+    for raw_tok in args[1:]:
+        try:
+            resolved = resolve_reaction_token(raw_tok, guild_emojis=guild_emojis, last_by_mood=last_by_mood)
+        except ValueError as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+        if resolved not in seen_tokens:
+            seen_tokens.add(resolved)
+            resolved_list.append(resolved)
 
     ch_id = str(cfg.get("channel_id") or "").strip()
     token = (cfg.get("token") or "").strip()
@@ -5590,39 +5760,126 @@ def cmd_react(args, cfg, *, request_fn=None):
         return 1
 
     ensure_data_dirs(cfg)
-    encoded_emoji = urllib.parse.quote(emoji, safe="")
-    url = f"{DISCORD_API}/channels/{ch_id}/messages/{message_id}/reactions/{encoded_emoji}/@me"
-    try:
-        if request_fn is not None:
-            request_fn("PUT", url, token, timeout=5.0)
-        else:
-            req = urllib.request.Request(
-                url,
-                data=b"",
-                headers={
-                    "User-Agent": DISCORD_USER_AGENT,
-                    "Authorization": f"Bot {token}",
-                    "Content-Length": "0",
-                },
-                method="PUT",
-            )
-            with urllib.request.urlopen(req, timeout=5.0) as resp:
-                if not (200 <= getattr(resp, "status", 200) < 300):
-                    raise RuntimeError(f"HTTP {resp.status}")
-    except urllib.error.HTTPError as exc:
-        body = ""
+    for idx, emoji in enumerate(resolved_list):
+        if idx > 0 and request_fn is None:
+            time.sleep(0.28)
+        encoded_emoji = encode_reaction_for_url(emoji)
+        url = f"{DISCORD_API}/channels/{ch_id}/messages/{message_id}/reactions/{encoded_emoji}/@me"
         try:
-            body = exc.read().decode("utf-8", errors="replace")
-        except Exception:
-            pass
-        print(f"Error: react failed (HTTP {exc.code}): {redact_secrets(body[:240])}", file=sys.stderr)
+            if request_fn is not None:
+                request_fn("PUT", url, token, timeout=5.0)
+            else:
+                req = urllib.request.Request(
+                    url,
+                    data=b"",
+                    headers={
+                        "User-Agent": DISCORD_USER_AGENT,
+                        "Authorization": f"Bot {token}",
+                        "Content-Length": "0",
+                    },
+                    method="PUT",
+                )
+                with urllib.request.urlopen(req, timeout=5.0) as resp:
+                    if not (200 <= getattr(resp, "status", 200) < 300):
+                        raise RuntimeError(f"HTTP {resp.status}")
+        except urllib.error.HTTPError as exc:
+            body = ""
+            try:
+                body = exc.read().decode("utf-8", errors="replace")
+            except Exception:
+                pass
+            print(f"Error: react failed (HTTP {exc.code}): {redact_secrets(body[:240])}", file=sys.stderr)
+            return 1
+        except Exception as exc:
+            print(f"Error: react failed ({redact_secrets(exc)})", file=sys.stderr)
+            return 1
+
+    save_reaction_state(cfg, last_by_mood)
+    signal_reply_cleanup(cfg, request_fn=request_fn)
+    print(json.dumps({
+        "ok": True,
+        "reacted": True,
+        "message_id": message_id,
+        "emoji": resolved_list[0],
+        "emojis": resolved_list,
+    }, ensure_ascii=False))
+    return 0
+
+
+def cmd_emojis(args, cfg, *, json_request_fn=None):
+    """List reaction mood categories + cached guild emojis, or sync custom guild emojis from Discord."""
+    if len(args) > 1:
+        print("Error: emojis usage: emojis [list|sync]", file=sys.stderr)
         return 1
-    except Exception as exc:
-        print(f"Error: react failed ({redact_secrets(exc)})", file=sys.stderr)
+    sub = str(args[0]).strip().lower() if args else "list"
+    if sub not in ("list", "sync"):
+        print(f"Error: unknown emojis action '{sub}' (expected list or sync)", file=sys.stderr)
         return 1
 
-    signal_reply_cleanup(cfg, request_fn=request_fn)
-    print(json.dumps({"ok": True, "reacted": True, "message_id": message_id, "emoji": emoji}, ensure_ascii=False))
+    if sub == "list":
+        cached = load_guild_emojis(cfg)
+        print(json.dumps({
+            "ok": True,
+            "moods": {k: list(v) for k, v in REACTION_MOODS.items()},
+            "mood_count": len(REACTION_MOODS),
+            "guild_emojis": cached,
+            "guild_emoji_count": len(cached),
+        }, ensure_ascii=False))
+        return 0
+
+    token = (cfg.get("token") or "").strip()
+    if json_request_fn is None and not token:
+        print("Error: DISCORD_BOT_TOKEN required for emojis sync", file=sys.stderr)
+        return 1
+    req_fn = json_request_fn or discord_json_request
+
+    guild_id = str(cfg.get("guild_id") or "").strip()
+    if not guild_id:
+        ch_id = str(cfg.get("channel_id") or "").strip()
+        if not ch_id:
+            print("Error: DISCORD_GUILD_ID or DISCORD_CHANNEL_ID required for emojis sync", file=sys.stderr)
+            return 1
+        try:
+            _, ch_meta = req_fn("GET", f"{DISCORD_API}/channels/{ch_id}", token=token, timeout=10)
+        except Exception as exc:
+            print(f"Error: failed to resolve guild_id from channel ({redact_secrets(exc)})", file=sys.stderr)
+            return 1
+        guild_id = str((ch_meta or {}).get("guild_id") or "").strip()
+        if not guild_id:
+            print("Error: channel metadata missing guild_id", file=sys.stderr)
+            return 1
+
+    try:
+        _, raw_emojis = req_fn("GET", f"{DISCORD_API}/guilds/{guild_id}/emojis", token=token, timeout=10)
+    except Exception as exc:
+        print(f"Error: emojis sync failed ({redact_secrets(exc)})", file=sys.stderr)
+        return 1
+
+    items = []
+    for raw in (raw_emojis if isinstance(raw_emojis, list) else []):
+        if not isinstance(raw, dict):
+            continue
+        eid = str(raw.get("id") or "").strip()
+        ename = str(raw.get("name") or "").strip()
+        if not eid or not ename:
+            continue
+        items.append({
+            "id": eid,
+            "name": ename,
+            "animated": bool(raw.get("animated", False)),
+            "available": bool(raw.get("available", True)),
+            "token": f"{ename}:{eid}",
+        })
+
+    out_file = save_guild_emojis(cfg, guild_id, items)
+    print(json.dumps({
+        "ok": True,
+        "synced": True,
+        "guild_id": guild_id,
+        "count": len(items),
+        "names": [e["name"] for e in items],
+        "file": out_file,
+    }, ensure_ascii=False))
     return 0
 
 
@@ -6023,6 +6280,8 @@ def cmd_selftest():
             "typing_stop_file": os.path.join(td, "typing-stop.ts"),
             "dynamic_modals_file": os.path.join(td, "dynamic-modals.json"),
             "progress_cards_file": os.path.join(td, "progress-cards.json"),
+            "guild_emojis_file": os.path.join(td, "guild-emojis.json"),
+            "reaction_state_file": os.path.join(td, "reaction-state.json"),
             "target": "assistant:1.1",
         }
         ensure_data_dirs(cfg)
@@ -7633,7 +7892,7 @@ def cmd_selftest():
         assert wrap_seen == ["96101", "96102", "96103"]
         assert len(wrap_ticks) == 0 and not wrap_ka.active, wrap_ticks
 
-        # 26. Emoji react CLI subcommand + typing/seen cleanup (positive + negative)
+        # 26. Multi-emoji / mood / custom react CLI subcommand + typing/seen cleanup (positive + negative)
         react_http_ops = []
         def mock_react_req(method, url, token, timeout=5.0):
             react_http_ops.append((method, url))
@@ -7651,28 +7910,95 @@ def cmd_selftest():
         time.sleep(0.02)
         react_buf = io.StringIO()
         with contextlib.redirect_stdout(react_buf):
-            rc_react_ok = cmd_react(["12345", "👍"], cfg, request_fn=mock_react_req)
+            rc_react_ok = cmd_react(["12345", "mood:smirk", "🔥"], cfg, request_fn=mock_react_req)
         assert rc_react_ok == 0
         react_out = json.loads(react_buf.getvalue().strip())
-        assert react_out == {"ok": True, "reacted": True, "message_id": "12345", "emoji": "👍"}, react_out
-        assert len(react_http_ops) == 2
-        assert react_http_ops[0][0] == "PUT" and "/messages/12345/reactions/%F0%9F%91%8D/@me" in react_http_ops[0][1]
-        assert react_http_ops[1][0] == "DELETE" and "/messages/12345/reactions/%F0%9F%91%80/@me" in react_http_ops[1][1]
+        assert react_out["ok"] is True and react_out["reacted"] is True and react_out["message_id"] == "12345"
+        assert len(react_out["emojis"]) == 2
+        assert react_out["emojis"][0] in REACTION_MOODS["smirk"] and react_out["emojis"][1] == "🔥", react_out
+        assert react_out["emoji"] == react_out["emojis"][0]
+        assert len(react_http_ops) == 3
+        assert react_http_ops[0][0] == "PUT" and "/messages/12345/reactions/" in react_http_ops[0][1]
+        assert react_http_ops[1][0] == "PUT" and "/messages/12345/reactions/%F0%9F%94%A5/@me" in react_http_ops[1][1]
+        assert react_http_ops[2][0] == "DELETE" and "/messages/12345/reactions/%F0%9F%91%80/@me" in react_http_ops[2][1]
         assert not os.path.exists(cfg["pending_seen_file"])
         time.sleep(0.18)
         assert len(react_ka_ticks) == 0 and not react_ka.active, react_ka_ticks
 
-        # Negative 26b: non-numeric message_id, missing/blank emoji, extra args, and HTTP error exit 1
+        # Mood rotation avoids immediate repeat
+        first_smirk = resolve_reaction_token("mood:smirk", last_by_mood={})
+        rot_state = {"smirk": first_smirk}
+        for _ in range(8):
+            nxt = resolve_reaction_token("mood:smirk", last_by_mood=rot_state)
+            assert nxt in REACTION_MOODS["smirk"] and nxt != first_smirk or len(REACTION_MOODS["smirk"]) == 1
+            first_smirk = nxt
+
+        # Custom guild emoji pepe:999888 preserves colon in URL
+        custom_ops = []
+        custom_buf = io.StringIO()
+        with contextlib.redirect_stdout(custom_buf):
+            rc_custom = cmd_react(["12345", "pepe:999888"], cfg, request_fn=lambda m, u, t, timeout=5.0: custom_ops.append((m, u)) or True)
+        assert rc_custom == 0
+        assert custom_ops[0][1].endswith("/messages/12345/reactions/pepe:999888/@me"), custom_ops
+        assert "%3A" not in custom_ops[0][1]
+
+        # Negative 26b: invalid message_id, missing/blank emoji, unknown mood, unknown custom, plain ASCII, and HTTP error exit 1
+        neg_react_ops = []
         err_buf = io.StringIO()
         with contextlib.redirect_stderr(err_buf):
-            assert cmd_react(["abc", "👍"], cfg, request_fn=mock_react_req) == 1
-            assert cmd_react(["12345"], cfg, request_fn=mock_react_req) == 1
-            assert cmd_react(["12345", "   "], cfg, request_fn=mock_react_req) == 1
-            assert cmd_react([], cfg, request_fn=mock_react_req) == 1
-            assert cmd_react(["12345", "👍", "extra"], cfg, request_fn=mock_react_req) == 1
+            assert cmd_react(["abc", "👍"], cfg, request_fn=lambda m, u, t, timeout=5.0: neg_react_ops.append((m, u))) == 1
+            assert cmd_react(["12345"], cfg, request_fn=lambda m, u, t, timeout=5.0: neg_react_ops.append((m, u))) == 1
+            assert cmd_react(["12345", "   "], cfg, request_fn=lambda m, u, t, timeout=5.0: neg_react_ops.append((m, u))) == 1
+            assert cmd_react([], cfg, request_fn=lambda m, u, t, timeout=5.0: neg_react_ops.append((m, u))) == 1
+            assert cmd_react(["12345", "mood:nonexistent"], cfg, request_fn=lambda m, u, t, timeout=5.0: neg_react_ops.append((m, u))) == 1
+            assert cmd_react(["12345", "🔥", "mood:nonexistent"], cfg, request_fn=lambda m, u, t, timeout=5.0: neg_react_ops.append((m, u))) == 1
+            assert cmd_react(["12345", "custom:nope"], cfg, request_fn=lambda m, u, t, timeout=5.0: neg_react_ops.append((m, u))) == 1
+            assert cmd_react(["12345", "extra"], cfg, request_fn=lambda m, u, t, timeout=5.0: neg_react_ops.append((m, u))) == 1
+            assert len(neg_react_ops) == 0, neg_react_ops
             def fail_react_http(method, url, token, timeout=5.0):
                 raise urllib.error.HTTPError(url, 400, "Unknown Emoji", {}, None)
             assert cmd_react(["12345", "👍"], cfg, request_fn=fail_react_http) == 1
+
+        # 27. Expressive reaction palette (`emojis list` / `emojis sync`) + zero-regression UI guards
+        sync_calls = []
+        def mock_emojis_sync(method, url, token=None, payload=None, timeout=10):
+            sync_calls.append((method, url))
+            if url.endswith("/channels/1582256135694585956"):
+                return 200, {"id": "1582256135694585956", "guild_id": "1580604425234550869"}
+            if url.endswith("/guilds/1580604425234550869/emojis"):
+                return 200, [{"id": "999888", "name": "pepe", "animated": False, "available": True}]
+            raise AssertionError(f"unexpected URL {url}")
+
+        cfg_no_guild = dict(cfg)
+        cfg_no_guild["guild_id"] = ""
+        sync_buf = io.StringIO()
+        with contextlib.redirect_stdout(sync_buf):
+            assert cmd_emojis(["sync"], cfg_no_guild, json_request_fn=mock_emojis_sync) == 0
+        sync_out = json.loads(sync_buf.getvalue().strip())
+        assert sync_out["ok"] is True and sync_out["count"] == 1 and sync_out["names"] == ["pepe"], sync_out
+        assert len(sync_calls) == 2
+        assert (os.stat(cfg["guild_emojis_file"]).st_mode & 0o777) == 0o600
+
+        # Resolve custom:pepe from synced guild-emojis.json
+        c_sync_ops = []
+        c_sync_buf = io.StringIO()
+        with contextlib.redirect_stdout(c_sync_buf):
+            assert cmd_react(["12345", "custom:pepe"], cfg, request_fn=lambda m, u, t, timeout=5.0: c_sync_ops.append((m, u)) or True) == 0
+        assert c_sync_ops[0][1].endswith("/messages/12345/reactions/pepe:999888/@me"), c_sync_ops
+
+        list_buf = io.StringIO()
+        with contextlib.redirect_stdout(list_buf):
+            assert cmd_emojis(["list"], cfg) == 0
+        list_out = json.loads(list_buf.getvalue().strip())
+        assert list_out["ok"] is True and list_out["mood_count"] == 12 and len(list_out["moods"]) == 12, list_out
+        assert all(4 <= len(v) <= 6 for v in list_out["moods"].values()), list_out["moods"]
+        assert list_out["guild_emoji_count"] == 1 and list_out["guild_emojis"][0]["token"] == "pepe:999888"
+
+        # Negative 27b: bad emojis subcommand + verify zero-emoji buttons/selects & monochrome progress cards unchanged
+        with contextlib.redirect_stderr(err_buf):
+            assert cmd_emojis(["badsub"], cfg) == 1
+        assert {v["icon"] for v in PROGRESS_STATES.values()} == {"◉", "◎", "✓", "✕"}
+        assert _has_button_emoji("🔥 按鈕") and _has_button_emoji("✓ 完成") and not _has_button_emoji("確認送出")
 
     print(json.dumps({
         "ok": True,
@@ -7704,6 +8030,7 @@ def cmd_selftest():
             "progress_card_sticky_bottom_glide_debounce_and_anti_loop_guards",
             "anti_ghost_typing_initial_delay_and_quiet_wrapup_guard",
             "emoji_react_command_and_cleanup_guards",
+            "expressive_reaction_palette_mood_custom_emojis_and_ui_guards",
         ],
     }, ensure_ascii=False))
     return 0
@@ -7717,7 +8044,7 @@ def main():
             "edit <msg_id> [TEXT | --stdin] [--embed-title T] [--embed-desc D] [--embed-color HEX] [--field 'name|val[|inline]'] [--clear-fields] [--button ...] [--select ...] [--modal-json JSON] [--clear-components] | "
             "progress <start|update> --key K [--no-sticky | --sticky] [--watch-pane T] [--watch-file PATH] [--field 'name|val[|inline]'] [--clear-fields] ... | "
             "panel | speak [--engine auto|gemini|edge] [--gemini-voice V] [--style S] [--voice V] [--rate R] [--pitch P] [--also-text] [--stdin | TEXT] | "
-            "react <message_id> <emoji> | typing-stop | health [--json] | history [N] [--json] | sync [N] | install-token --stdin | install-gemini-key --stdin [--voice V] | daemon | --selftest>",
+            "react <message_id> <e1> [e2 ...] | emojis [list|sync] | typing-stop | health [--json] | history [N] [--json] | sync [N] | install-token --stdin | install-gemini-key --stdin [--voice V] | daemon | --selftest>",
             file=sys.stderr,
         )
         return 1
@@ -7739,6 +8066,8 @@ def main():
         return cmd_speak(args[1:], cfg)
     if sub == "react":
         return cmd_react(args[1:], cfg)
+    if sub == "emojis":
+        return cmd_emojis(args[1:], cfg)
     if sub == "typing-stop":
         return cmd_typing_stop(args[1:], cfg)
     if sub == "health":
