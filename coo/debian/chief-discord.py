@@ -28,7 +28,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from datetime import datetime, timezone
+from datetime import datetime, timedelta, timezone
 
 HOME = os.path.expanduser("~")
 DEFAULT_WEBHOOK_FILE = os.path.join(HOME, ".config", "hermes", "chief-discord-webhook")
@@ -78,7 +78,7 @@ PROGRESS_STATES = {
 HEALTH_ACK_MAX_AGE_S = 90.0
 HEALTH_INBOX_MAX_LAG_S = 180.0
 MAX_MISSED_HEARTBEAT_ACKS = 2
-BANG_COMMANDS = ("!ping", "!health", "!tabs", "!debug")
+BANG_COMMANDS = ("!ping", "!health", "!tabs", "!debug", "!usage")
 SEEN_EMOJI_ENC = "%F0%9F%91%80"  # 👀
 TYPING_KEEPALIVE_INTERVAL_S = 7.0
 TYPING_KEEPALIVE_MAX_S = 75.0
@@ -2071,11 +2071,15 @@ def evaluate_health(cfg, now_ts=None, service_state=None, check_pid=True):
 
 
 # -----------------------------------------------------------------------------
-# Zero-LLM Local Bang Commands (!ping, !health, !tabs, !debug)
+# Zero-LLM Local Bang Commands (!ping, !health, !tabs, !debug, !usage / usage)
 # -----------------------------------------------------------------------------
 def parse_bang_command(content):
-    """Return normalized bang command ('!ping'|'!health'|'!tabs'|'!debug') or None."""
+    """Return normalized bang command ('!ping'|'!health'|'!tabs'|'!debug'|'!usage') or None."""
     s = (content or "").strip()
+    if not s:
+        return None
+    if s.lower() == "usage":
+        return "!usage"
     if not s.startswith("!"):
         return None
     tok = s.split(None, 1)[0].lower()
@@ -2429,7 +2433,118 @@ def build_debug_embed(cfg, runtime_state=None, error_lines_override=None):
     }
 
 
-def handle_bang_command(cmd, msg_id, cfg, runtime_state=None, reply_fn=None):
+def fetch_agy_usage_json(timeout=12):
+    """Execute `agy usage --json` (zero shell=True) and return parsed JSON dict."""
+    agy_bin = shutil.which("agy")
+    if not agy_bin:
+        for cand in (os.path.expanduser("~/.local/bin/agy"), "/usr/local/bin/agy"):
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                agy_bin = cand
+                break
+    if not agy_bin:
+        raise RuntimeError("agy binary not found in PATH or ~/.local/bin/agy")
+    r = subprocess.run(
+        [agy_bin, "usage", "--json"],
+        capture_output=True,
+        text=True,
+        timeout=timeout,
+    )
+    if r.returncode != 0:
+        err = redact_secrets((r.stderr or r.stdout or "").strip()[:180])
+        raise RuntimeError(f"agy usage exited {r.returncode}: {err or 'unknown error'}")
+    raw = (r.stdout or "").strip()
+    if not raw:
+        raise RuntimeError("agy usage returned empty output")
+    return json.loads(raw)
+
+
+def _format_reset_taipei(reset_time):
+    """Convert UTC ISO timestamp to 'MM/DD HH:MM CST' (Taipei UTC+8), or '滿額' if absent."""
+    if not reset_time:
+        return "滿額"
+    s = str(reset_time).strip()
+    if not s:
+        return "滿額"
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        dt_tw = dt.astimezone(timezone(timedelta(hours=8)))
+        return f"{dt_tw.strftime('%m/%d %H:%M')} CST"
+    except Exception:
+        return s[:32]
+
+
+def _usage_ascii_bar(frac, width=10):
+    f = max(0.0, min(1.0, float(frac)))
+    filled = int(round(f * width))
+    return "#" * filled + "-" * (width - filled)
+
+
+def build_usage_embed(usage_fn=None):
+    """Build cold Catppuccin Mocha Discord Embed for !usage / usage (ZERO emojis, ZERO orange)."""
+    try:
+        data = (usage_fn or fetch_agy_usage_json)()
+        if not isinstance(data, dict):
+            raise ValueError("unexpected usage JSON root")
+        groups = ((data.get("command") or {}).get("data") or {}).get("groups")
+        if not isinstance(groups, list) or not groups:
+            raise ValueError("missing usage groups in agy output")
+
+        fields = []
+        min_frac = 1.0
+        for grp in groups:
+            if not isinstance(grp, dict):
+                continue
+            grp_name = _strip_button_emojis(grp.get("name") or "Models") or "Models"
+            buckets = grp.get("buckets") or []
+            lines = []
+            for b in buckets:
+                if not isinstance(b, dict):
+                    continue
+                frac = float(b.get("remaining_fraction"))
+                if frac < min_frac:
+                    min_frac = frac
+                pct = int(round(max(0.0, min(1.0, frac)) * 100))
+                win_raw = str(b.get("window") or "").strip().lower()
+                if win_raw == "weekly":
+                    win_lbl = "週額度"
+                elif win_raw in ("5h", "5hr", "five_hour"):
+                    win_lbl = "5小時"
+                else:
+                    win_lbl = _strip_button_emojis(win_raw) or "額度"
+                rst = _format_reset_taipei(b.get("reset_time"))
+                rst_txt = "滿額" if rst == "滿額" else f"重置 {rst}"
+                lines.append(f"`[{_usage_ascii_bar(frac)}]` **{pct}%** · {win_lbl} · {rst_txt}")
+            if lines:
+                fields.append({"name": grp_name[:256], "value": "\n".join(lines)[:1024], "inline": False})
+
+        if not fields:
+            raise ValueError("no usage buckets found")
+
+        if min_frac <= 0.15:
+            color = EMBED_COLOR_PINK
+        elif min_frac <= 0.30:
+            color = EMBED_COLOR_LAV
+        else:
+            color = EMBED_COLOR_TEAL
+
+        return {
+            "title": "AI 額度狀態",
+            "color": color,
+            "fields": fields[:10],
+            "footer": {"text": "zero-LLM · agy usage --json"},
+        }
+    except Exception as exc:
+        return {
+            "title": "AI 額度查詢失敗",
+            "description": redact_secrets(str(exc))[:500] or "unknown error",
+            "color": EMBED_COLOR_PINK,
+            "footer": {"text": "zero-LLM · agy usage --json"},
+        }
+
+
+def handle_bang_command(cmd, msg_id, cfg, runtime_state=None, reply_fn=None, usage_fn=None):
     """Execute a zero-LLM local bang command and send instant Discord reply (plain or Catppuccin embed)."""
     content = ""
     embeds = None
@@ -2441,6 +2556,8 @@ def handle_bang_command(cmd, msg_id, cfg, runtime_state=None, reply_fn=None):
         embeds = [build_tabs_embed(cfg)]
     elif cmd == "!debug":
         embeds = [build_debug_embed(cfg, runtime_state=runtime_state)]
+    elif cmd == "!usage":
+        embeds = [build_usage_embed(usage_fn=usage_fn)]
     else:
         return {"ok": False, "command": cmd, "error": "unknown bang command"}
 
@@ -3241,6 +3358,7 @@ def process_gateway_message(
     bang_reply_fn=None,
     runtime_state=None,
     async_bang=False,
+    usage_fn=None,
 ):
     """Process a Discord MESSAGE_CREATE payload with strict channel filter + anti-loop guard.
 
@@ -3294,6 +3412,7 @@ def process_gateway_message(
             cfg,
             runtime_state=runtime_state,
             reply_fn=bang_reply_fn,
+            usage_fn=usage_fn,
         )
         return {"action": "bang_command", "command": bang_cmd, "result": bres, "record": record}
 
@@ -5043,6 +5162,30 @@ def cmd_selftest():
         def _capture_bang(content="", extra_payload=None, command=""):
             bang_replies.append({"command": command, "content": content, "extra": extra_payload or {}})
 
+        mock_usage_sample = {
+            "status": "SUCCESS",
+            "command": {
+                "name": "usage",
+                "data": {
+                    "groups": [
+                        {
+                            "name": "Gemini Models",
+                            "buckets": [
+                                {"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.0902, "reset_time": "2026-12-20T14:08:18Z"},
+                                {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.63, "reset_time": "2026-12-16T02:00:00Z"},
+                            ],
+                        },
+                        {
+                            "name": "Claude and GPT models",
+                            "buckets": [
+                                {"id": "claude-weekly", "window": "weekly", "remaining_fraction": 0.50, "reset_time": "2026-12-20T14:08:18Z"},
+                                {"id": "claude-5h", "window": "5h", "remaining_fraction": 1.0},
+                            ],
+                        },
+                    ]
+                },
+            },
+        }
         for b_idx, b_cmd in enumerate(BANG_COMMANDS, start=2010):
             r_bang = process_gateway_message({
                 "id": str(b_idx),
@@ -5050,10 +5193,10 @@ def cmd_selftest():
                 "author": {"id": "333", "global_name": "syuan", "username": "syuan", "bot": False},
                 "content": b_cmd,
                 "timestamp": "2026-12-15T12:46:00+08:00",
-            }, cfg, download_media=False, notify_fn=mock_notify, typing_fn=mock_typing, bang_reply_fn=_capture_bang, runtime_state=mock_runtime)
+            }, cfg, download_media=False, notify_fn=mock_notify, typing_fn=mock_typing, bang_reply_fn=_capture_bang, runtime_state=mock_runtime, usage_fn=lambda: mock_usage_sample)
             assert r_bang["action"] == "bang_command" and r_bang["command"] == b_cmd, r_bang
 
-        assert len(bang_replies) == 4
+        assert len(bang_replies) == len(BANG_COMMANDS)
         assert len(typing_calls) == typing_before_bang, "bang commands must not trigger typing indicator"
         inbox_after_bang = [json.loads(ln) for ln in open(cfg["inbox_file"], encoding="utf-8") if ln.strip()]
         assert len(inbox_after_bang) == inbox_before_bang, "bang commands must NEVER enter inbox.jsonl"
@@ -5146,7 +5289,8 @@ def cmd_selftest():
 
         # 6. History merge/dedup of BOTH human (including voice/reply) and bot/webhook messages
         dup_count = merge_history_records([res_human["record"], res_bot["record"], res_voice["record"]], cfg["history_file"])
-        assert dup_count == 10, f"Expected 10 deduplicated records, got {dup_count}"
+        expected_hist = 6 + len(BANG_COMMANDS)
+        assert dup_count == expected_hist, f"Expected {expected_hist} deduplicated records, got {dup_count}"
         hist = read_history(cfg["history_file"])
         assert [h["id"] for h in hist[:6]] == ["2001", "2002", "2003", "2004", "2005", "2006"]
         assert hist[0]["is_bot"] is True and hist[1]["is_webhook"] is True and hist[2]["is_bot"] is False
@@ -5778,6 +5922,59 @@ def cmd_selftest():
         assert cmd_progress(["update", "--key", "nonexistent-key", "--state", "done"], cfg, patch_fn=mock_prog_patch) == 1
         assert cmd_progress(["update", "--key", "deploy-v2", "--state", "bogus_state"], cfg, patch_fn=mock_prog_patch) == 1
 
+        # 20. Zero-LLM !usage / usage instant quota command (positive + negative)
+        usage_replies = []
+        usage_seen = []
+        usage_ka_ticks = []
+        usage_ka = TypingKeepalive(
+            typing_fn=lambda c: usage_ka_ticks.append(1) or True,
+            interval_s=0.05,
+            max_secs=0.3,
+        )
+        inbox_before_usage = len([ln for ln in open(cfg["inbox_file"], encoding="utf-8") if ln.strip()])
+        for uid_msg, raw_txt in (("9301", "!usage"), ("9302", "  Usage  ")):
+            r_u = process_gateway_message({
+                "id": uid_msg,
+                "channel_id": cfg["channel_id"],
+                "author": {"id": "333", "global_name": "syuan", "username": "syuan", "bot": False},
+                "content": raw_txt,
+                "timestamp": "2026-12-16T01:12:00+08:00",
+            }, cfg, download_media=False, notify_fn=mock_notify,
+                seen_fn=lambda c, mid: usage_seen.append(mid),
+                typing_keepalive=usage_ka,
+                bang_reply_fn=lambda content="", extra_payload=None, command="": usage_replies.append((command, extra_payload)),
+                usage_fn=lambda: mock_usage_sample)
+            assert r_u["action"] == "bang_command" and r_u["command"] == "!usage"
+        usage_ka.stop()
+        assert len(usage_replies) == 2 and len(usage_seen) == 0 and len(usage_ka_ticks) == 0
+        inbox_after_usage = len([ln for ln in open(cfg["inbox_file"], encoding="utf-8") if ln.strip()])
+        assert inbox_after_usage == inbox_before_usage, "!usage/usage must NEVER enter inbox.jsonl"
+        u_emb = usage_replies[0][1]["embeds"][0]
+        assert u_emb["color"] == EMBED_COLOR_PINK and u_emb["color"] != FORBIDDEN_ORANGE_COLOR
+        u_dump = json.dumps(u_emb, ensure_ascii=False)
+        for must_have in ("9%", "63%", "50%", "100%", "12/20 22:08 CST", "12/16 10:00 CST", "滿額", "週額度", "5小時"):
+            assert must_have in u_dump, f"missing '{must_have}' in usage embed: {u_dump}"
+        assert not _has_button_emoji(u_emb["title"]) and not _has_button_emoji(u_dump)
+
+        # Negative 20b: non-exact text like "usage 要怎麼看" is NOT hijacked -> enqueues normally to inbox.jsonl
+        assert parse_bang_command("usage 要怎麼看") is None
+        r_u_normal = process_gateway_message({
+            "id": "9303",
+            "channel_id": cfg["channel_id"],
+            "author": {"id": "333", "global_name": "syuan", "username": "syuan", "bot": False},
+            "content": "usage 要怎麼看",
+            "timestamp": "2026-12-16T01:13:00+08:00",
+        }, cfg, download_media=False, notify_fn=mock_notify, seen_fn=lambda c, mid: None, typing_fn=lambda c: None)
+        assert r_u_normal["action"] == "enqueued_inbox"
+
+        # Negative 20c: failed/malformed agy usage emits clean secret-redacted error embed without raising
+        fake_u_sec = "AIzaSyFAKE_USAGE_ERR_SECRET_777"
+        register_secret(fake_u_sec)
+        err_emb_1 = build_usage_embed(usage_fn=lambda: (_ for _ in ()).throw(RuntimeError(f"fail key={fake_u_sec}")))
+        assert err_emb_1["color"] == EMBED_COLOR_PINK and fake_u_sec not in err_emb_1["description"] and "[REDACTED" in err_emb_1["description"]
+        err_emb_2 = build_usage_embed(usage_fn=lambda: {"broken": True})
+        assert err_emb_2["color"] == EMBED_COLOR_PINK and "查詢失敗" in err_emb_2["title"]
+
     print(json.dumps({
         "ok": True,
         "selftest": "PASS",
@@ -5803,6 +6000,7 @@ def cmd_selftest():
             "dynamic_modals_registry_ttl_prefill_expired_fallback_and_validation",
             "native_string_select_menus_zero_emojis_and_security_guards",
             "inplace_edit_and_live_progress_cards_cold_catppuccin_guards",
+            "zero_llm_instant_usage_quota_command_and_guards",
         ],
     }, ensure_ascii=False))
     return 0
