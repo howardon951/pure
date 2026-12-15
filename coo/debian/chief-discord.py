@@ -59,10 +59,21 @@ DEFAULT_SERVICE_NAME = "chief-discord.service"
 
 # Cold Catppuccin Mocha Discord Embed palette (ZERO orange)
 EMBED_COLOR_SKY = 0x89DCEB
+EMBED_COLOR_BLUE = 0x89B4FA
 EMBED_COLOR_TEAL = 0x94E2D5
 EMBED_COLOR_MAUVE = 0xCBA6F7
 EMBED_COLOR_LAV = 0xB4BEFE
 EMBED_COLOR_PINK = 0xF38BA8
+FORBIDDEN_ORANGE_COLOR = int("fab" + "387", 16)
+
+DYNAMIC_MODAL_TTL_S = 72 * 3600
+PROGRESS_CARD_TTL_S = 7 * 24 * 3600
+PROGRESS_STATES = {
+    "working": {"color": EMBED_COLOR_BLUE, "label": "進行中"},
+    "verifying": {"color": EMBED_COLOR_LAV, "label": "驗證中"},
+    "done": {"color": EMBED_COLOR_TEAL, "label": "已完成"},
+    "failed": {"color": EMBED_COLOR_PINK, "label": "失敗"},
+}
 
 HEALTH_ACK_MAX_AGE_S = 90.0
 HEALTH_INBOX_MAX_LAG_S = 180.0
@@ -271,6 +282,8 @@ def load_config(data_dir=None, meta_file=None, env_file=None, webhook_file=None,
         "health_file": health_file,
         "pending_seen_file": os.path.join(d_dir, "pending-seen.json"),
         "typing_stop_file": os.path.join(d_dir, "typing-stop.ts"),
+        "dynamic_modals_file": os.path.join(d_dir, "dynamic-modals.json"),
+        "progress_cards_file": os.path.join(d_dir, "progress-cards.json"),
         "target": merged.get("CHIEF_DISCORD_TARGET", DEFAULT_TARGET).strip() or DEFAULT_TARGET,
     }
 
@@ -717,6 +730,31 @@ def discord_send_request(url, token, content, file_paths=None, timeout=30, extra
         raise RuntimeError(f"HTTP {e.code}: {redact_secrets(err_body[:240])}") from None
     except Exception as e:
         raise RuntimeError(f"Send failed: {redact_secrets(e)}") from None
+
+
+def discord_patch_request(url, token, payload, timeout=30):
+    """Send an authenticated Discord REST PATCH request with JSON body."""
+    headers = {
+        "User-Agent": DISCORD_USER_AGENT,
+        "Content-Type": "application/json",
+    }
+    if token:
+        headers["Authorization"] = f"Bot {token}"
+    body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
+    req = urllib.request.Request(url, data=body, headers=headers, method="PATCH")
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read()
+            return resp.status, (json.loads(raw.decode("utf-8")) if raw else {})
+    except urllib.error.HTTPError as e:
+        err_body = ""
+        try:
+            err_body = e.read().decode("utf-8", errors="replace")
+        except Exception:
+            pass
+        raise RuntimeError(f"HTTP {e.code}: {redact_secrets(err_body[:240])}") from None
+    except Exception as e:
+        raise RuntimeError(f"Patch failed: {redact_secrets(e)}") from None
 
 
 # -----------------------------------------------------------------------------
@@ -1415,6 +1453,314 @@ def _strip_button_emojis(label):
 
 def _has_button_emoji(label):
     return bool(BUTTON_EMOJI_RE.search(str(label or "")))
+
+
+def parse_hex_color(raw):
+    """Parse hex color (#89b4fa / 0x89b4fa / 89b4fa) and enforce cold Catppuccin Mocha palette (zero orange)."""
+    s = str(raw or "").strip().lower()
+    if s.startswith("#"):
+        s = s[1:]
+    elif s.startswith("0x"):
+        s = s[2:]
+    if not re.fullmatch(r"[0-9a-f]{6}", s):
+        raise ValueError(f"invalid hex color '{raw}' (expected 6 hex digits like #89b4fa)")
+    val = int(s, 16)
+    if val == FORBIDDEN_ORANGE_COLOR:
+        raise ValueError("orange is forbidden (Catppuccin Mocha cold palette only)")
+    return val
+
+
+def validate_dynamic_modal_spec(spec):
+    """Validate an on-the-fly dynamic modal JSON definition (1..5 fields, strict Discord limits)."""
+    if not isinstance(spec, dict):
+        raise ValueError("modal spec must be a JSON object")
+    custom_id = str(spec.get("custom_id") or "").strip()
+    if not custom_id or len(custom_id) > 100:
+        raise ValueError("modal custom_id must be 1..100 chars")
+    title = str(spec.get("title") or "").strip()
+    if not title or len(title) > 45:
+        raise ValueError("modal title must be 1..45 chars")
+    raw_fields = spec.get("fields")
+    if not isinstance(raw_fields, list) or not (1 <= len(raw_fields) <= 5):
+        raise ValueError("modal fields must be a list of 1..5 items")
+    seen_fids = set()
+    norm_fields = []
+    for idx, fld in enumerate(raw_fields):
+        if not isinstance(fld, dict):
+            raise ValueError(f"modal fields[{idx}] must be an object")
+        fid = str(fld.get("custom_id") or "").strip()
+        if not fid or len(fid) > 100:
+            raise ValueError(f"modal fields[{idx}].custom_id must be 1..100 chars")
+        if fid in seen_fids:
+            raise ValueError(f"duplicate modal field custom_id '{fid}'")
+        seen_fids.add(fid)
+        flabel = str(fld.get("label") or "").strip()
+        if not flabel or len(flabel) > 45:
+            raise ValueError(f"modal fields[{idx}].label must be 1..45 chars")
+        raw_style = fld.get("style", "short")
+        if raw_style in ("short", 1, "1"):
+            style_int = 1
+        elif raw_style in ("paragraph", 2, "2"):
+            style_int = 2
+        else:
+            raise ValueError(f"modal fields[{idx}].style must be 'short' or 'paragraph' (got '{raw_style}')")
+        required = bool(fld.get("required", True))
+        placeholder = str(fld.get("placeholder") or "")
+        if len(placeholder) > 100:
+            raise ValueError(f"modal fields[{idx}].placeholder must be <= 100 chars")
+        value = str(fld.get("value") or "")
+        if len(value) > 4000:
+            raise ValueError(f"modal fields[{idx}].value must be <= 4000 chars")
+        norm_fields.append({
+            "custom_id": fid,
+            "label": flabel,
+            "style": style_int,
+            "required": required,
+            "placeholder": placeholder,
+            "value": value,
+        })
+    return {"custom_id": custom_id, "title": title, "fields": norm_fields}
+
+
+def _load_json_registry(path):
+    if not path or not os.path.isfile(path):
+        return {}
+    try:
+        obj = json.loads(open(path, "r", encoding="utf-8").read())
+        return obj if isinstance(obj, dict) else {}
+    except Exception:
+        return {}
+
+
+def register_dynamic_modals(specs, registry_path, ttl_s=DYNAMIC_MODAL_TTL_S, now=None):
+    """Validate and atomically register dynamic modals (mode 0600) while auto-pruning expired entries."""
+    now_ts = float(now if now is not None else time.time())
+    validated = [validate_dynamic_modal_spec(s) for s in (specs or [])]
+    if not validated:
+        return []
+    reg = _load_json_registry(registry_path)
+    pruned = {
+        k: v for k, v in reg.items()
+        if isinstance(v, dict) and float(v.get("expires_ts") or 0) > now_ts
+    }
+    for sp in validated:
+        pruned[sp["custom_id"]] = {
+            "spec": sp,
+            "created_ts": now_ts,
+            "expires_ts": now_ts + float(ttl_s),
+        }
+    atomic_write_private(registry_path, (json.dumps(pruned, ensure_ascii=False, indent=2) + "\n").encode("utf-8"), mode=0o600)
+    return validated
+
+
+def lookup_dynamic_modal(custom_id, registry_path, now=None):
+    """Look up a non-expired dynamic modal definition; returns spec dict or None."""
+    cid = str(custom_id or "").strip()
+    if not cid:
+        return None
+    now_ts = float(now if now is not None else time.time())
+    reg = _load_json_registry(registry_path)
+    entry = reg.get(cid)
+    if not isinstance(entry, dict):
+        return None
+    if float(entry.get("expires_ts") or 0) <= now_ts:
+        return None
+    spec = entry.get("spec")
+    return spec if isinstance(spec, dict) else None
+
+
+def build_dynamic_modal_callback(spec):
+    """Build Discord interaction callback type 9 (MODAL) from a validated dynamic modal spec."""
+    norm = validate_dynamic_modal_spec(spec)
+    rows = [
+        _text_input_row(
+            f["custom_id"],
+            f["label"],
+            style=f["style"],
+            required=f["required"],
+            placeholder=f.get("placeholder", ""),
+            value=f.get("value", ""),
+        )
+        for f in norm["fields"]
+    ]
+    return {
+        "type": 9,
+        "data": {
+            "custom_id": norm["custom_id"],
+            "title": norm["title"],
+            "components": rows,
+        },
+    }
+
+
+def _validate_select_menu_obj(obj):
+    """Validate and normalize a String Select Menu (type=3) dict into a Discord Action Row (zero emojis)."""
+    if not isinstance(obj, dict):
+        raise ValueError("select spec must be a JSON object")
+    if obj.get("type") == 1 and isinstance(obj.get("components"), list) and len(obj["components"]) == 1:
+        obj = obj["components"][0]
+        if not isinstance(obj, dict):
+            raise ValueError("select Action Row component must be an object")
+    custom_id = str(obj.get("custom_id") or "").strip()
+    if not custom_id or len(custom_id) > 100:
+        raise ValueError("select custom_id must be 1..100 chars")
+    placeholder = str(obj.get("placeholder") or "").strip()
+    if len(placeholder) > 150:
+        raise ValueError("select placeholder must be <= 150 chars")
+    if placeholder and _has_button_emoji(placeholder):
+        raise ValueError(f"emojis are forbidden in select placeholder '{placeholder}'")
+    raw_opts = obj.get("options")
+    if not isinstance(raw_opts, list) or not (1 <= len(raw_opts) <= 25):
+        raise ValueError("select options must contain 1..25 items")
+    seen_vals = set()
+    norm_opts = []
+    for idx, opt in enumerate(raw_opts):
+        if not isinstance(opt, dict):
+            raise ValueError(f"select options[{idx}] must be an object")
+        lbl = str(opt.get("label") or "").strip()
+        val = str(opt.get("value") or "").strip()
+        desc = str(opt.get("description") or "").strip()
+        if not lbl or len(lbl) > 100:
+            raise ValueError(f"select options[{idx}].label must be 1..100 chars")
+        if _has_button_emoji(lbl):
+            raise ValueError(f"emojis are forbidden in select label '{lbl}'")
+        if not val or len(val) > 100:
+            raise ValueError(f"select options[{idx}].value must be 1..100 chars")
+        if val in seen_vals:
+            raise ValueError(f"duplicate select option value '{val}'")
+        seen_vals.add(val)
+        if len(desc) > 100:
+            raise ValueError(f"select options[{idx}].description must be <= 100 chars")
+        if desc and _has_button_emoji(desc):
+            raise ValueError(f"emojis are forbidden in select description '{desc}'")
+        item = {"label": lbl, "value": val}
+        if desc:
+            item["description"] = desc
+        norm_opts.append(item)
+    min_v = int(obj.get("min_values", 1))
+    max_v = int(obj.get("max_values", 1))
+    if min_v < 0 or max_v < 1 or min_v > max_v or max_v > len(norm_opts) or max_v > 25:
+        raise ValueError(f"invalid select min_values={min_v}/max_values={max_v} for {len(norm_opts)} options")
+    comp = {
+        "type": 3,
+        "custom_id": custom_id,
+        "options": norm_opts,
+        "min_values": min_v,
+        "max_values": max_v,
+    }
+    if placeholder:
+        comp["placeholder"] = placeholder
+    return {"type": 1, "components": [comp]}
+
+
+def parse_select_spec(spec):
+    """Parse --select 'custom_id|placeholder|label1=val1[:desc1];label2=val2[:desc2]' into an Action Row."""
+    if not isinstance(spec, str) or "|" not in spec:
+        raise ValueError(f"invalid --select spec '{spec}' (expected 'custom_id|placeholder|label=val[:desc];...')")
+    parts = [p.strip() for p in spec.split("|")]
+    if len(parts) not in (3, 4, 5):
+        raise ValueError(f"invalid --select spec '{spec}' (expected 3..5 pipe-separated fields)")
+    custom_id, placeholder, opts_raw = parts[0], parts[1], parts[2]
+    if not opts_raw:
+        raise ValueError(f"select options cannot be empty in '{spec}'")
+    options = []
+    for raw_item in opts_raw.split(";"):
+        item = raw_item.strip()
+        if not item:
+            continue
+        if "=" not in item:
+            raise ValueError(f"select option '{item}' missing '=' (expected label=value[:desc])")
+        lbl, rest = item.split("=", 1)
+        if ":" in rest:
+            val, desc = rest.split(":", 1)
+        else:
+            val, desc = rest, ""
+        opt_obj = {"label": lbl.strip(), "value": val.strip()}
+        if desc.strip():
+            opt_obj["description"] = desc.strip()
+        options.append(opt_obj)
+    obj = {"custom_id": custom_id, "placeholder": placeholder, "options": options}
+    if len(parts) >= 4 and parts[3]:
+        obj["min_values"] = int(parts[3])
+    if len(parts) >= 5 and parts[4]:
+        obj["max_values"] = int(parts[4])
+    return _validate_select_menu_obj(obj)
+
+
+def build_combined_components(buttons=None, selects=None, select_jsons=None, components_json_raw=None, components_file=None):
+    """Build combined Discord Action Rows (max 5 rows) from buttons, select menus, or raw components JSON."""
+    if components_file is not None:
+        if not os.path.isfile(components_file):
+            raise ValueError(f"components file not found: {components_file}")
+        return validate_components_payload(json.loads(open(components_file, "r", encoding="utf-8").read()))
+    if components_json_raw is not None:
+        return validate_components_payload(json.loads(components_json_raw))
+    rows = []
+    for s_spec in (selects or []):
+        rows.append(parse_select_spec(s_spec))
+    for s_json in (select_jsons or []):
+        parsed = json.loads(s_json) if isinstance(s_json, str) else s_json
+        rows.append(_validate_select_menu_obj(parsed))
+    if buttons:
+        rows.extend(build_button_components(buttons))
+    if not rows:
+        return None
+    if len(rows) > 5:
+        raise ValueError(f"Discord allows at most 5 Action Rows total, got {len(rows)}")
+    return rows
+
+
+def build_progress_embed(title, state, detail="", steps=None, step_done=0):
+    """Build a cold Catppuccin Mocha live progress card embed (ZERO orange, ZERO emojis)."""
+    st = str(state or "").strip().lower()
+    if st not in PROGRESS_STATES:
+        raise ValueError(f"invalid progress state '{state}' (allowed: {', '.join(PROGRESS_STATES.keys())})")
+    meta = PROGRESS_STATES[st]
+    clean_title = _strip_button_emojis(title) or "Task"
+    step_list = [_strip_button_emojis(s) for s in (steps or []) if _strip_button_emojis(s)]
+    done_n = max(0, int(step_done or 0))
+    if st == "done" and step_list:
+        done_n = len(step_list)
+    desc_lines = []
+    if detail:
+        desc_lines.append(str(detail).strip())
+    if step_list:
+        if desc_lines:
+            desc_lines.append("")
+        for idx, st_txt in enumerate(step_list):
+            if st == "done" or idx < done_n:
+                mark = "[x]"
+            elif idx == done_n:
+                mark = "[!]" if st == "failed" else "[>]"
+            else:
+                mark = "[ ]"
+            desc_lines.append(f"{mark} {st_txt}")
+    now_hms = datetime.now().astimezone().strftime("%H:%M:%S")
+    return {
+        "title": f"[{meta['label']}] {clean_title}"[:256],
+        "description": ("\n".join(desc_lines) or meta["label"])[:4000],
+        "color": meta["color"],
+        "footer": {"text": f"state={st} · updated {now_hms}"},
+    }
+
+
+def load_progress_cards(registry_path, now=None):
+    now_ts = float(now if now is not None else time.time())
+    reg = _load_json_registry(registry_path)
+    return {
+        k: v for k, v in reg.items()
+        if isinstance(v, dict) and (now_ts - float(v.get("updated_ts") or v.get("created_ts") or 0)) <= PROGRESS_CARD_TTL_S
+    }
+
+
+def save_progress_cards(cards, registry_path, now=None):
+    now_ts = float(now if now is not None else time.time())
+    pruned = {
+        k: v for k, v in (cards or {}).items()
+        if isinstance(v, dict) and (now_ts - float(v.get("updated_ts") or v.get("created_ts") or 0)) <= PROGRESS_CARD_TTL_S
+    }
+    atomic_write_private(registry_path, (json.dumps(pruned, ensure_ascii=False, indent=2) + "\n").encode("utf-8"), mode=0o600)
+    return pruned
 
 
 def build_panel_payload():
@@ -2144,8 +2490,9 @@ def append_inbox_message(record, inbox_file):
     for extra_k in (
         "kind", "emoji", "target_message_id", "target_preview",
         "event_type", "custom_id", "label", "message_id", "fields",
+        "values", "labels",
     ):
-        if record.get(extra_k) not in (None, "", {}):
+        if record.get(extra_k) not in (None, "", {}, []):
             compact[extra_k] = record[extra_k]
     line = (json.dumps(compact, ensure_ascii=False) + "\n").encode("utf-8")
     fd = os.open(inbox_file, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
@@ -2433,6 +2780,43 @@ def _update_lead_components(orig_components, clicked_id, action, ok=True):
     return rows
 
 
+def _resolve_select_labels(components, custom_id, values):
+    """Map selected option values to clean plain-text human labels from original select options."""
+    opt_map = {}
+    for row in (components or []):
+        if not isinstance(row, dict):
+            continue
+        for comp in row.get("components") or []:
+            if isinstance(comp, dict) and comp.get("type") == 3 and str(comp.get("custom_id") or "") == custom_id:
+                for opt in comp.get("options") or []:
+                    if isinstance(opt, dict):
+                        ov = str(opt.get("value") or "")
+                        ol = _strip_button_emojis(opt.get("label") or ov) or ov
+                        opt_map[ov] = ol
+    labels = []
+    for v in (values or []):
+        sv = str(v)
+        labels.append(opt_map.get(sv, _strip_button_emojis(sv) or sv))
+    return labels
+
+
+def _update_select_components(orig_components, selected_custom_id, labels):
+    """Disable selected String Select Menu and update its placeholder to '已選：<labels>' (zero emojis)."""
+    rows = _clone_components(orig_components)
+    joined = ", ".join(_strip_button_emojis(x) for x in (labels or []) if _strip_button_emojis(x))
+    new_ph = f"已選：{joined}"[:150] if joined else "已選"
+    for row in rows:
+        if not isinstance(row, dict):
+            continue
+        for comp in row.get("components") or []:
+            if not isinstance(comp, dict) or comp.get("type") != 3:
+                continue
+            if str(comp.get("custom_id") or "") == selected_custom_id:
+                comp["disabled"] = True
+                comp["placeholder"] = new_ph
+    return rows
+
+
 def send_interaction_callback(interaction_id, interaction_token, payload, timeout=5.0, callback_fn=None):
     """ACK a Discord Gateway interaction via POST /interactions/{id}/{token}/callback (<3s target)."""
     if callback_fn is not None:
@@ -2533,11 +2917,82 @@ def process_gateway_interaction(
     ensure_data_dirs(cfg)
     mark_fn = lead_mark_fn or _run_lead_radar_mark
 
-    # Interaction Type 3: MESSAGE_COMPONENT (Button click)
+    # Interaction Type 3: MESSAGE_COMPONENT (Button click OR String Select Menu)
     if ix_type == 3:
+        component_type = int(ix_data.get("component_type") or 2)
+
+        # Route S: String Select Menu (component_type == 3)
+        if component_type == 3:
+            values = [str(v).strip() for v in (ix_data.get("values") or []) if str(v).strip()]
+            labels = _resolve_select_labels(orig_components, custom_id, values)
+            updated_rows = _update_select_components(orig_components, custom_id, labels)
+            cb_payload = {"type": 7, "data": {"components": updated_rows}}
+            ok_cb, info_cb = send_interaction_callback(ix_id, ix_token, cb_payload, callback_fn=callback_fn)
+            if typing_keepalive is not None:
+                typing_keepalive.start_or_reset(cfg)
+            ev_rec = {
+                "id": f"ix-{ix_id}",
+                "ts": now_iso,
+                "author": author,
+                "content": f"[Select: {', '.join(labels)}] ({custom_id}={','.join(values)})",
+                "images": [],
+                "audio": [],
+                "files": [],
+                "event_type": "select_menu",
+                "custom_id": custom_id,
+                "values": values,
+                "labels": labels,
+                "message_id": msg_id,
+            }
+            if notify_fn is not None:
+                notify_fn("in", ev_rec["content"], 0, 0)
+            else:
+                _island_toast("in", ev_rec["content"], 0, 0, 0)
+            inbox_rec = append_inbox_message(ev_rec, cfg["inbox_file"])
+            return {
+                "action": "enqueued_select_menu",
+                "ok": ok_cb,
+                "custom_id": custom_id,
+                "values": values,
+                "labels": labels,
+                "callback_payload": cb_payload,
+                "callback_info": info_cb,
+                "inbox_record": inbox_rec,
+            }
+
         label = _find_button_label(orig_components, custom_id) or custom_id
 
-        # Route A: modal:* -> ACK immediately with type 9 (MODAL popup)
+        # Route A0: Dynamic on-the-fly modal registry lookup FIRST (before built-in modal:*)
+        dyn_spec = lookup_dynamic_modal(custom_id, cfg.get("dynamic_modals_file"))
+        if dyn_spec is not None:
+            modal_payload = build_dynamic_modal_callback(dyn_spec)
+            ok_cb, info_cb = send_interaction_callback(ix_id, ix_token, modal_payload, callback_fn=callback_fn)
+            return {
+                "action": "opened_dynamic_modal",
+                "ok": ok_cb,
+                "custom_id": custom_id,
+                "callback_payload": modal_payload,
+                "callback_info": info_cb,
+            }
+        if custom_id.startswith("dmodal:"):
+            # Graceful fallback when dynamic modal TTL expired or was cleared
+            cb_payload = {
+                "type": 4,
+                "data": {
+                    "content": "這個表單已過期 請直接打字告訴我",
+                    "flags": 64,
+                },
+            }
+            ok_cb, info_cb = send_interaction_callback(ix_id, ix_token, cb_payload, callback_fn=callback_fn)
+            return {
+                "action": "dynamic_modal_expired",
+                "ok": ok_cb,
+                "custom_id": custom_id,
+                "callback_payload": cb_payload,
+                "callback_info": info_cb,
+            }
+
+        # Route A: built-in modal:* -> ACK immediately with type 9 (MODAL popup)
         if custom_id.startswith("modal:"):
             modal_payload = build_modal_callback(custom_id)
             ok_cb, info_cb = send_interaction_callback(ix_id, ix_token, modal_payload, callback_fn=callback_fn)
@@ -2723,11 +3178,18 @@ def process_gateway_interaction(
             content = f"[Modal {custom_id}] {summary_str}"
         else:
             title_map = {
-                "modal:onboard_client": "✦ 已收到開通新客戶表單",
-                "modal:quick_task": "✦ 已收到派發任務表單",
+                "modal:onboard_client": "已收到開通新客戶表單",
+                "modal:quick_task": "已收到派發任務表單",
             }
+            dyn_spec = lookup_dynamic_modal(custom_id, cfg.get("dynamic_modals_file"))
+            dyn_title = _strip_button_emojis((dyn_spec or {}).get("title") or "")
+            embed_title = (
+                f"已收到表單：{dyn_title}"
+                if dyn_title
+                else title_map.get(custom_id, f"已收到表單 ({custom_id})")
+            )
             embed = {
-                "title": title_map.get(custom_id, f"✦ 已收到表單 ({custom_id})"),
+                "title": embed_title[:256],
                 "description": "已交給大總管處理中",
                 "color": EMBED_COLOR_SKY,
                 "fields": embed_fields[:10],
@@ -3037,9 +3499,29 @@ class SimpleTLSWebSocket:
 # -----------------------------------------------------------------------------
 # CLI Commands
 # -----------------------------------------------------------------------------
+def _load_modal_specs_from_flags(modal_jsons, modal_files):
+    specs = []
+    for raw in (modal_jsons or []):
+        specs.append(validate_dynamic_modal_spec(json.loads(raw)))
+    for fp in (modal_files or []):
+        if not os.path.isfile(fp):
+            raise ValueError(f"modal file not found: {fp}")
+        obj = json.loads(open(fp, "r", encoding="utf-8").read())
+        if isinstance(obj, list):
+            for item in obj:
+                specs.append(validate_dynamic_modal_spec(item))
+        else:
+            specs.append(validate_dynamic_modal_spec(obj))
+    return specs
+
+
 def cmd_send(args, cfg):
     files = []
     buttons = []
+    selects = []
+    select_jsons = []
+    modal_jsons = []
+    modal_files = []
     components_json_raw = None
     components_file = None
     use_stdin = False
@@ -3059,6 +3541,30 @@ def cmd_send(args, cfg):
             i += 2
         elif tok.startswith("--button="):
             buttons.append(tok.split("=", 1)[1])
+            i += 1
+        elif tok == "--select" and i + 1 < len(args):
+            selects.append(args[i + 1])
+            i += 2
+        elif tok.startswith("--select="):
+            selects.append(tok.split("=", 1)[1])
+            i += 1
+        elif tok == "--select-json" and i + 1 < len(args):
+            select_jsons.append(args[i + 1])
+            i += 2
+        elif tok.startswith("--select-json="):
+            select_jsons.append(tok.split("=", 1)[1])
+            i += 1
+        elif tok == "--modal-json" and i + 1 < len(args):
+            modal_jsons.append(args[i + 1])
+            i += 2
+        elif tok.startswith("--modal-json="):
+            modal_jsons.append(tok.split("=", 1)[1])
+            i += 1
+        elif tok == "--modal-file" and i + 1 < len(args):
+            modal_files.append(os.path.abspath(os.path.expanduser(args[i + 1])))
+            i += 2
+        elif tok.startswith("--modal-file="):
+            modal_files.append(os.path.abspath(os.path.expanduser(tok.split("=", 1)[1])))
             i += 1
         elif tok == "--components-json" and i + 1 < len(args):
             components_json_raw = args[i + 1]
@@ -3092,18 +3598,23 @@ def cmd_send(args, cfg):
         print(f"Error: --reply-to requires a numeric Discord message ID, got '{reply_to}'", file=sys.stderr)
         return 1
 
+    try:
+        modal_specs = _load_modal_specs_from_flags(modal_jsons, modal_files)
+    except Exception as exc:
+        print(f"Error: invalid dynamic modal spec: {exc}", file=sys.stderr)
+        return 1
+
     components = None
     try:
-        if components_file is not None:
-            if not os.path.isfile(components_file):
-                raise ValueError(f"components file not found: {components_file}")
-            components = validate_components_payload(json.loads(open(components_file, "r", encoding="utf-8").read()))
-        elif components_json_raw is not None:
-            components = validate_components_payload(json.loads(components_json_raw))
-        elif buttons:
-            components = build_button_components(buttons)
+        components = build_combined_components(
+            buttons=buttons,
+            selects=selects,
+            select_jsons=select_jsons,
+            components_json_raw=components_json_raw,
+            components_file=components_file,
+        )
     except Exception as exc:
-        print(f"Error: invalid button/components spec: {exc}", file=sys.stderr)
+        print(f"Error: invalid button/select/components spec: {exc}", file=sys.stderr)
         return 1
 
     text = sys.stdin.read() if use_stdin else " ".join(pos)
@@ -3135,6 +3646,8 @@ def cmd_send(args, cfg):
 
     chunks = split_message_chunks(text, MAX_CHUNK_CHARS) if text else [""]
     ensure_data_dirs(cfg)
+    if modal_specs:
+        register_dynamic_modals(modal_specs, cfg["dynamic_modals_file"])
     sent_img_files = [fp for fp in files if os.path.splitext(fp)[1].lower() in ALLOWED_IMG_EXTS]
     sent_aud_files = [fp for fp in files if os.path.splitext(fp)[1].lower() in ALLOWED_AUDIO_EXTS]
     sent_doc_files = [
@@ -3522,6 +4035,380 @@ def cmd_sync(args, cfg):
     return 0
 
 
+def cmd_edit(args, cfg, *, patch_fn=None):
+    """Edit an existing #chief Discord message in-place via PATCH /channels/{cid}/messages/{mid}."""
+    if not args:
+        print("Error: edit requires numeric <message_id>", file=sys.stderr)
+        return 1
+    message_id = str(args[0] or "").strip()
+    if not message_id.isdigit():
+        print(f"Error: edit requires numeric message_id, got '{message_id}'", file=sys.stderr)
+        return 1
+
+    buttons = []
+    selects = []
+    select_jsons = []
+    modal_jsons = []
+    modal_files = []
+    components_json_raw = None
+    components_file = None
+    clear_components = False
+    embed_title = None
+    embed_desc = None
+    embed_color = None
+    use_stdin = False
+    pos = []
+    i = 1
+    while i < len(args):
+        tok = args[i]
+        if tok == "--embed-title" and i + 1 < len(args):
+            embed_title = args[i + 1]
+            i += 2
+        elif tok.startswith("--embed-title="):
+            embed_title = tok.split("=", 1)[1]
+            i += 1
+        elif tok == "--embed-desc" and i + 1 < len(args):
+            embed_desc = args[i + 1]
+            i += 2
+        elif tok.startswith("--embed-desc="):
+            embed_desc = tok.split("=", 1)[1]
+            i += 1
+        elif tok == "--embed-color" and i + 1 < len(args):
+            embed_color = args[i + 1]
+            i += 2
+        elif tok.startswith("--embed-color="):
+            embed_color = tok.split("=", 1)[1]
+            i += 1
+        elif tok == "--button" and i + 1 < len(args):
+            buttons.append(args[i + 1])
+            i += 2
+        elif tok.startswith("--button="):
+            buttons.append(tok.split("=", 1)[1])
+            i += 1
+        elif tok == "--select" and i + 1 < len(args):
+            selects.append(args[i + 1])
+            i += 2
+        elif tok.startswith("--select="):
+            selects.append(tok.split("=", 1)[1])
+            i += 1
+        elif tok == "--select-json" and i + 1 < len(args):
+            select_jsons.append(args[i + 1])
+            i += 2
+        elif tok.startswith("--select-json="):
+            select_jsons.append(tok.split("=", 1)[1])
+            i += 1
+        elif tok == "--modal-json" and i + 1 < len(args):
+            modal_jsons.append(args[i + 1])
+            i += 2
+        elif tok.startswith("--modal-json="):
+            modal_jsons.append(tok.split("=", 1)[1])
+            i += 1
+        elif tok == "--modal-file" and i + 1 < len(args):
+            modal_files.append(os.path.abspath(os.path.expanduser(args[i + 1])))
+            i += 2
+        elif tok.startswith("--modal-file="):
+            modal_files.append(os.path.abspath(os.path.expanduser(tok.split("=", 1)[1])))
+            i += 1
+        elif tok == "--components-json" and i + 1 < len(args):
+            components_json_raw = args[i + 1]
+            i += 2
+        elif tok.startswith("--components-json="):
+            components_json_raw = tok.split("=", 1)[1]
+            i += 1
+        elif tok == "--components-file" and i + 1 < len(args):
+            components_file = os.path.abspath(os.path.expanduser(args[i + 1]))
+            i += 2
+        elif tok.startswith("--components-file="):
+            components_file = os.path.abspath(os.path.expanduser(tok.split("=", 1)[1]))
+            i += 1
+        elif tok == "--clear-components":
+            clear_components = True
+            i += 1
+        elif tok == "--stdin":
+            use_stdin = True
+            i += 1
+        elif tok.startswith("-"):
+            print(f"Error: unknown option '{tok}'", file=sys.stderr)
+            return 1
+        else:
+            pos.append(tok)
+            i += 1
+
+    try:
+        modal_specs = _load_modal_specs_from_flags(modal_jsons, modal_files)
+    except Exception as exc:
+        print(f"Error: invalid dynamic modal spec: {exc}", file=sys.stderr)
+        return 1
+
+    components = None
+    try:
+        if not clear_components:
+            components = build_combined_components(
+                buttons=buttons,
+                selects=selects,
+                select_jsons=select_jsons,
+                components_json_raw=components_json_raw,
+                components_file=components_file,
+            )
+    except Exception as exc:
+        print(f"Error: invalid button/select/components spec: {exc}", file=sys.stderr)
+        return 1
+
+    color_int = EMBED_COLOR_SKY
+    if embed_color is not None:
+        try:
+            color_int = parse_hex_color(embed_color)
+        except Exception as exc:
+            print(f"Error: {exc}", file=sys.stderr)
+            return 1
+
+    payload = {}
+    text = (sys.stdin.read() if use_stdin else " ".join(pos)).strip()
+    if text:
+        payload["content"] = text[:2000]
+    if embed_title is not None or embed_desc is not None:
+        emb = {"color": color_int}
+        if embed_title is not None:
+            emb["title"] = str(embed_title)[:256]
+        if embed_desc is not None:
+            emb["description"] = str(embed_desc)[:4000]
+        payload["embeds"] = [emb]
+    if clear_components:
+        payload["components"] = []
+    elif components is not None:
+        payload["components"] = components
+
+    if not payload:
+        print("Error: edit requires at least one of TEXT/--stdin, --embed-*, --button/--select, or --clear-components", file=sys.stderr)
+        return 1
+
+    if patch_fn is None and not (cfg.get("token") and cfg.get("channel_id")):
+        print("Error: DISCORD_BOT_TOKEN + DISCORD_CHANNEL_ID required for edit", file=sys.stderr)
+        return 1
+
+    ensure_data_dirs(cfg)
+    if modal_specs:
+        register_dynamic_modals(modal_specs, cfg["dynamic_modals_file"])
+
+    url = f"{DISCORD_API}/channels/{cfg['channel_id']}/messages/{message_id}"
+    if patch_fn is not None:
+        patch_fn(url, cfg.get("token"), payload)
+    else:
+        discord_patch_request(url, cfg["token"], payload)
+    print(json.dumps({"ok": True, "edited": True, "message_id": message_id}, ensure_ascii=False))
+    return 0
+
+
+def cmd_progress(args, cfg, *, send_fn=None, patch_fn=None):
+    """Manage in-place live progress cards in #chief: progress start|update."""
+    if not args or args[0] not in ("start", "update"):
+        print("Error: progress requires subcommand 'start' or 'update'", file=sys.stderr)
+        return 1
+    action = args[0]
+    key = ""
+    title = None
+    detail = ""
+    steps_raw = None
+    state = "working" if action == "start" else ""
+    step_done = None
+    buttons = []
+    selects = []
+    select_jsons = []
+    modal_jsons = []
+    modal_files = []
+    clear_components = False
+
+    i = 1
+    while i < len(args):
+        tok = args[i]
+        if tok == "--key" and i + 1 < len(args):
+            key = args[i + 1].strip()
+            i += 2
+        elif tok.startswith("--key="):
+            key = tok.split("=", 1)[1].strip()
+            i += 1
+        elif tok == "--title" and i + 1 < len(args):
+            title = args[i + 1]
+            i += 2
+        elif tok.startswith("--title="):
+            title = tok.split("=", 1)[1]
+            i += 1
+        elif tok == "--detail" and i + 1 < len(args):
+            detail = args[i + 1]
+            i += 2
+        elif tok.startswith("--detail="):
+            detail = tok.split("=", 1)[1]
+            i += 1
+        elif tok == "--steps" and i + 1 < len(args):
+            steps_raw = args[i + 1]
+            i += 2
+        elif tok.startswith("--steps="):
+            steps_raw = tok.split("=", 1)[1]
+            i += 1
+        elif tok == "--state" and i + 1 < len(args):
+            state = args[i + 1].strip().lower()
+            i += 2
+        elif tok.startswith("--state="):
+            state = tok.split("=", 1)[1].strip().lower()
+            i += 1
+        elif tok == "--step-done" and i + 1 < len(args):
+            step_done = args[i + 1].strip()
+            i += 2
+        elif tok.startswith("--step-done="):
+            step_done = tok.split("=", 1)[1].strip()
+            i += 1
+        elif tok == "--button" and i + 1 < len(args):
+            buttons.append(args[i + 1])
+            i += 2
+        elif tok.startswith("--button="):
+            buttons.append(tok.split("=", 1)[1])
+            i += 1
+        elif tok == "--select" and i + 1 < len(args):
+            selects.append(args[i + 1])
+            i += 2
+        elif tok.startswith("--select="):
+            selects.append(tok.split("=", 1)[1])
+            i += 1
+        elif tok == "--select-json" and i + 1 < len(args):
+            select_jsons.append(args[i + 1])
+            i += 2
+        elif tok.startswith("--select-json="):
+            select_jsons.append(tok.split("=", 1)[1])
+            i += 1
+        elif tok == "--modal-json" and i + 1 < len(args):
+            modal_jsons.append(args[i + 1])
+            i += 2
+        elif tok.startswith("--modal-json="):
+            modal_jsons.append(tok.split("=", 1)[1])
+            i += 1
+        elif tok == "--modal-file" and i + 1 < len(args):
+            modal_files.append(os.path.abspath(os.path.expanduser(args[i + 1])))
+            i += 2
+        elif tok.startswith("--modal-file="):
+            modal_files.append(os.path.abspath(os.path.expanduser(tok.split("=", 1)[1])))
+            i += 1
+        elif tok == "--clear-components":
+            clear_components = True
+            i += 1
+        else:
+            print(f"Error: unknown progress option '{tok}'", file=sys.stderr)
+            return 1
+
+    if not key:
+        print("Error: progress requires --key <key>", file=sys.stderr)
+        return 1
+
+    try:
+        modal_specs = _load_modal_specs_from_flags(modal_jsons, modal_files)
+    except Exception as exc:
+        print(f"Error: invalid dynamic modal spec: {exc}", file=sys.stderr)
+        return 1
+
+    components = None
+    try:
+        if not clear_components:
+            components = build_combined_components(buttons=buttons, selects=selects, select_jsons=select_jsons)
+    except Exception as exc:
+        print(f"Error: invalid button/select spec: {exc}", file=sys.stderr)
+        return 1
+
+    step_done_int = None
+    if step_done is not None:
+        if not step_done.isdigit():
+            print(f"Error: --step-done requires non-negative integer, got '{step_done}'", file=sys.stderr)
+            return 1
+        step_done_int = int(step_done)
+
+    ensure_data_dirs(cfg)
+    cards = load_progress_cards(cfg["progress_cards_file"])
+    now_ts = time.time()
+
+    if action == "start":
+        if not (title and title.strip()):
+            print("Error: progress start requires --title <title>", file=sys.stderr)
+            return 1
+        if send_fn is None and not (cfg.get("token") and cfg.get("channel_id")):
+            print("Error: DISCORD_BOT_TOKEN + DISCORD_CHANNEL_ID required for progress start", file=sys.stderr)
+            return 1
+        steps = [s.strip() for s in (steps_raw or "").split("|") if s.strip()]
+        embed = build_progress_embed(title, "working", detail=detail, steps=steps, step_done=step_done_int or 0)
+        extra = build_send_extra_payload(embeds=[embed], components=components)
+        if modal_specs:
+            register_dynamic_modals(modal_specs, cfg["dynamic_modals_file"])
+        url = f"{DISCORD_API}/channels/{cfg['channel_id']}/messages"
+        if send_fn is not None:
+            _, resp = send_fn(url, cfg.get("token"), "", extra_payload=extra)
+        else:
+            _, resp = discord_send_request(url, cfg["token"], "", extra_payload=extra)
+        mid = str((resp or {}).get("id") or "")
+        if not mid:
+            print("Error: Discord did not return message_id for progress card", file=sys.stderr)
+            return 1
+        cards[key] = {
+            "message_id": mid,
+            "title": _strip_button_emojis(title) or title.strip(),
+            "steps": steps,
+            "step_done": step_done_int or 0,
+            "state": "working",
+            "created_ts": now_ts,
+            "updated_ts": now_ts,
+        }
+        save_progress_cards(cards, cfg["progress_cards_file"], now=now_ts)
+        if send_fn is None:
+            signal_reply_cleanup(cfg)
+        print(json.dumps({"ok": True, "key": key, "message_id": mid, "state": "working"}, ensure_ascii=False))
+        return 0
+
+    # action == "update"
+    if state not in PROGRESS_STATES:
+        print(f"Error: invalid --state '{state}' (allowed: {', '.join(PROGRESS_STATES.keys())})", file=sys.stderr)
+        return 1
+    entry = cards.get(key)
+    if not isinstance(entry, dict) or not str(entry.get("message_id") or "").isdigit():
+        print(f"Error: unknown progress card key '{key}'", file=sys.stderr)
+        return 1
+    if patch_fn is None and not (cfg.get("token") and cfg.get("channel_id")):
+        print("Error: DISCORD_BOT_TOKEN + DISCORD_CHANNEL_ID required for progress update", file=sys.stderr)
+        return 1
+
+    mid = str(entry["message_id"])
+    eff_title = title.strip() if (title and title.strip()) else str(entry.get("title") or key)
+    eff_steps = (
+        [s.strip() for s in steps_raw.split("|") if s.strip()]
+        if steps_raw is not None
+        else list(entry.get("steps") or [])
+    )
+    eff_done = step_done_int if step_done_int is not None else int(entry.get("step_done") or 0)
+    if state == "done" and eff_steps:
+        eff_done = len(eff_steps)
+    embed = build_progress_embed(eff_title, state, detail=detail, steps=eff_steps, step_done=eff_done)
+    payload = {"embeds": [embed]}
+    if clear_components:
+        payload["components"] = []
+    elif components is not None:
+        payload["components"] = components
+
+    if modal_specs:
+        register_dynamic_modals(modal_specs, cfg["dynamic_modals_file"])
+    url = f"{DISCORD_API}/channels/{cfg['channel_id']}/messages/{mid}"
+    if patch_fn is not None:
+        patch_fn(url, cfg.get("token"), payload)
+    else:
+        discord_patch_request(url, cfg["token"], payload)
+
+    entry.update({
+        "title": _strip_button_emojis(eff_title) or eff_title,
+        "steps": eff_steps,
+        "step_done": eff_done,
+        "state": state,
+        "updated_ts": now_ts,
+    })
+    cards[key] = entry
+    save_progress_cards(cards, cfg["progress_cards_file"], now=now_ts)
+    print(json.dumps({"ok": True, "key": key, "message_id": mid, "state": state}, ensure_ascii=False))
+    return 0
+
+
 def cmd_panel(args, cfg):
     """Post the cold-Catppuccin native quick-action button panel to #chief."""
     if not (cfg.get("token") and cfg.get("channel_id")):
@@ -3871,7 +4758,7 @@ def cmd_daemon(cfg):
                                 )
                                 act = res.get("action")
                                 if act != "ignored_channel":
-                                    if act in ("enqueued_button", "enqueued_modal_submit", "lead_marked_and_enqueued"):
+                                    if act in ("enqueued_button", "enqueued_select_menu", "enqueued_modal_submit", "lead_marked_and_enqueued"):
                                         runtime_state["messages_in"] += 1
                                     _flush_health()
                                     log_info(
@@ -3929,6 +4816,8 @@ def cmd_selftest():
             "health_file": os.path.join(td, "health.json"),
             "pending_seen_file": os.path.join(td, "pending-seen.json"),
             "typing_stop_file": os.path.join(td, "typing-stop.ts"),
+            "dynamic_modals_file": os.path.join(td, "dynamic-modals.json"),
+            "progress_cards_file": os.path.join(td, "progress-cards.json"),
             "target": "assistant:1.1",
         }
         ensure_data_dirs(cfg)
@@ -4698,6 +5587,197 @@ def cmd_selftest():
         }, cfg, bot_user_id="222", callback_fn=mock_cb)
         assert r_ix_bot["action"] == "ignored_bot"
 
+        # 17. Dynamic On-the-Fly Modals Registry (TTL 72h, 0600, type 9 pre-fill, type 5 submit, expired fallback, invalid reject)
+        dyn_spec = {
+            "custom_id": "dmodal:tweak_copy_01",
+            "title": "微調開場文案",
+            "fields": [
+                {
+                    "custom_id": "opener",
+                    "label": "開場白內容",
+                    "style": "paragraph",
+                    "required": True,
+                    "placeholder": "輸入要調整的開場白",
+                    "value": "預設預填的開場白文字",
+                },
+                {
+                    "custom_id": "tone",
+                    "label": "語氣備註",
+                    "style": "short",
+                    "required": False,
+                    "value": "自然口語",
+                },
+            ],
+        }
+        reg_ok = register_dynamic_modals([dyn_spec], cfg["dynamic_modals_file"], ttl_s=72 * 3600)
+        assert len(reg_ok) == 1 and os.path.isfile(cfg["dynamic_modals_file"])
+        assert (os.stat(cfg["dynamic_modals_file"]).st_mode & 0o777) == 0o600
+
+        # Positive 17a: button click matching dmodal:* opens type 9 MODAL with pre-filled values
+        dyn_btn_row = build_button_components(["改文字|primary|dmodal:tweak_copy_01"])
+        r_dmod_open = process_gateway_interaction({
+            "id": "9101", "token": "ix_dmod_tok_1", "type": 3,
+            "channel_id": cfg["channel_id"],
+            "member": {"user": {"id": "333", "global_name": "syuan", "bot": False}},
+            "data": {"custom_id": "dmodal:tweak_copy_01", "component_type": 2},
+            "message": {"id": "8101", "components": dyn_btn_row},
+        }, cfg, bot_user_id="222", callback_fn=mock_cb, notify_fn=mock_notify)
+        assert r_dmod_open["action"] == "opened_dynamic_modal" and r_dmod_open["ok"] is True
+        cb9_dyn = cb_log[-1][2]
+        assert cb9_dyn["type"] == 9 and cb9_dyn["data"]["title"] == "微調開場文案"
+        assert cb9_dyn["data"]["components"][0]["components"][0]["value"] == "預設預填的開場白文字"
+        assert cb9_dyn["data"]["components"][1]["components"][0]["value"] == "自然口語"
+
+        # Positive 17b: MODAL_SUBMIT type 5 redacts secrets, emits cold-Catppuccin embed (zero emojis), starts typing & enqueues
+        dyn_ka_ticks = []
+        dyn_ka = TypingKeepalive(
+            typing_fn=lambda c: dyn_ka_ticks.append(1) or True,
+            interval_s=0.05,
+            max_secs=0.3,
+        )
+        fake_dyn_sec = "AIzaSyFAKE_DYNAMIC_MODAL_SECRET_999"
+        register_secret(fake_dyn_sec)
+        r_dmod_sub = process_gateway_interaction({
+            "id": "9102", "token": "ix_dmod_tok_2", "type": 5,
+            "channel_id": cfg["channel_id"],
+            "member": {"user": {"id": "333", "global_name": "syuan", "bot": False}},
+            "data": {
+                "custom_id": "dmodal:tweak_copy_01",
+                "components": [
+                    {"type": 1, "components": [{"type": 4, "custom_id": "opener", "value": f"新文案 tok={fake_dyn_sec}"}]},
+                    {"type": 1, "components": [{"type": 4, "custom_id": "tone", "value": "直接"}]},
+                ],
+            },
+        }, cfg, bot_user_id="222", callback_fn=mock_cb, typing_keepalive=dyn_ka, notify_fn=mock_notify)
+        dyn_ka.stop()
+        assert r_dmod_sub["action"] == "enqueued_modal_submit"
+        cb4_dyn = cb_log[-1][2]
+        assert cb4_dyn["type"] == 4 and cb4_dyn["data"]["embeds"][0]["color"] == EMBED_COLOR_SKY
+        assert not _has_button_emoji(cb4_dyn["data"]["embeds"][0]["title"])
+        cb4_dyn_dump = json.dumps(cb4_dyn, ensure_ascii=False)
+        assert fake_dyn_sec not in cb4_dyn_dump and "[REDACTED" in cb4_dyn_dump
+        assert r_dmod_sub["inbox_record"]["event_type"] == "modal_submit"
+        assert r_dmod_sub["inbox_record"]["custom_id"] == "dmodal:tweak_copy_01"
+
+        # Negative 17c: expired/missing dynamic modal returns graceful type 4 ephemeral fallback instead of crashing
+        register_dynamic_modals([{"custom_id": "dmodal:expired_01", "title": "舊表單", "fields": [{"custom_id": "a", "label": "A"}]}],
+                                cfg["dynamic_modals_file"], ttl_s=1.0, now=1000.0)
+        assert lookup_dynamic_modal("dmodal:expired_01", cfg["dynamic_modals_file"], now=2000.0) is None
+        r_dmod_exp = process_gateway_interaction({
+            "id": "9103", "token": "ix_dmod_tok_3", "type": 3,
+            "channel_id": cfg["channel_id"],
+            "member": {"user": {"id": "333", "global_name": "syuan", "bot": False}},
+            "data": {"custom_id": "dmodal:missing_999", "component_type": 2},
+            "message": {"id": "8102", "components": []},
+        }, cfg, bot_user_id="222", callback_fn=mock_cb, notify_fn=mock_notify)
+        assert r_dmod_exp["action"] == "dynamic_modal_expired"
+        assert cb_log[-1][2]["type"] == 4 and "過期" in cb_log[-1][2]["data"]["content"]
+
+        # Negative 17d: invalid dynamic modal specs (0 fields, >5 fields, bad style) strictly rejected
+        for bad_modal in (
+            {"custom_id": "dmodal:empty", "title": "空", "fields": []},
+            {"custom_id": "dmodal:too_many", "title": "太多", "fields": [{"custom_id": f"f{k}", "label": f"L{k}"} for k in range(6)]},
+            {"custom_id": "dmodal:bad_style", "title": "錯", "fields": [{"custom_id": "f1", "label": "L1", "style": "huge"}]},
+        ):
+            assert cmd_send(["--modal-json", json.dumps(bad_modal), "hi"], cfg) == 1
+
+        # 18. Native Discord String Select Menus (type=3, zero emojis, INTERACTION_CREATE component_type=3)
+        sel_row = parse_select_spec("pick:model|選擇模型|方案A=opt_a:穩定首選;方案B=opt_b:快速測試;方案C=opt_c")
+        assert sel_row["type"] == 1 and sel_row["components"][0]["type"] == 3
+        assert len(sel_row["components"][0]["options"]) == 3
+        assert sel_row["components"][0]["options"][0]["description"] == "穩定首選"
+        assert not _has_button_emoji(sel_row["components"][0]["placeholder"])
+
+        # Positive 18a: INTERACTION_CREATE component_type=3 emits type 7 disabled '已選：<label>' + enqueues select_menu
+        r_sel = process_gateway_interaction({
+            "id": "9201", "token": "ix_sel_tok_1", "type": 3,
+            "channel_id": cfg["channel_id"],
+            "member": {"user": {"id": "333", "global_name": "syuan", "bot": False}},
+            "data": {"custom_id": "pick:model", "component_type": 3, "values": ["opt_b"]},
+            "message": {"id": "8201", "components": [sel_row]},
+        }, cfg, bot_user_id="222", callback_fn=mock_cb, notify_fn=mock_notify)
+        assert r_sel["action"] == "enqueued_select_menu" and cb_log[-1][2]["type"] == 7
+        sel_after = cb_log[-1][2]["data"]["components"][0]["components"][0]
+        assert sel_after["disabled"] is True and sel_after["placeholder"] == "已選：方案B"
+        assert not _has_button_emoji(sel_after["placeholder"])
+        sel_inb = r_sel["inbox_record"]
+        assert sel_inb["id"] == "ix-9201" and sel_inb["event_type"] == "select_menu"
+        assert sel_inb["values"] == ["opt_b"] and sel_inb["labels"] == ["方案B"]
+        assert sel_inb["content"] == "[Select: 方案B] (pick:model=opt_b)"
+
+        # Negative 18b: wrong channel, bot actor, malformed --select, and emoji in select label/placeholder rejected
+        r_sel_wrong = process_gateway_interaction({
+            "id": "9202", "token": "ix_sel_tok_2", "type": 3,
+            "channel_id": "999999999999999999",
+            "member": {"user": {"id": "333", "bot": False}},
+            "data": {"custom_id": "pick:model", "component_type": 3, "values": ["opt_a"]},
+        }, cfg, bot_user_id="222", callback_fn=mock_cb)
+        assert r_sel_wrong["action"] == "ignored_channel"
+
+        r_sel_bot = process_gateway_interaction({
+            "id": "9203", "token": "ix_sel_tok_3", "type": 3,
+            "channel_id": cfg["channel_id"],
+            "member": {"user": {"id": "222", "bot": True}},
+            "data": {"custom_id": "pick:model", "component_type": 3, "values": ["opt_a"]},
+        }, cfg, bot_user_id="222", callback_fn=mock_cb)
+        assert r_sel_bot["action"] == "ignored_bot"
+
+        assert cmd_send(["--select", "broken_no_pipes", "hi"], cfg) == 1
+        assert cmd_send(["--select", "pick:bad|選一個|🚀 方案A=opt_a", "hi"], cfg) == 1
+        assert cmd_send(["--select", "pick:bad|⚡ 選一個|方案A=opt_a", "hi"], cfg) == 1
+
+        # 19. In-Place Edit & Live Progress Cards (start -> working/verifying/done/failed PATCH, zero orange, zero emojis)
+        prog_sent = []
+        prog_patched = []
+        def mock_prog_send(url, token, content, extra_payload=None):
+            prog_sent.append((url, extra_payload))
+            return 200, {"id": "777001"}
+        def mock_prog_patch(url, token, payload):
+            prog_patched.append((url, payload))
+            return 200, {"id": "777001"}
+
+        assert cmd_progress([
+            "start", "--key", "deploy-v2", "--title", "升級 Discord UI 引擎",
+            "--detail", "正在實作動態表單與選單", "--steps", "寫入程式碼|跑自測|重啟驗證",
+        ], cfg, send_fn=mock_prog_send) == 0
+        assert len(prog_sent) == 1 and os.path.isfile(cfg["progress_cards_file"])
+        assert (os.stat(cfg["progress_cards_file"]).st_mode & 0o777) == 0o600
+        start_emb = prog_sent[0][1]["embeds"][0]
+        assert start_emb["color"] == EMBED_COLOR_BLUE and start_emb["color"] != FORBIDDEN_ORANGE_COLOR
+        assert "[>] 寫入程式碼" in start_emb["description"] and "[ ] 跑自測" in start_emb["description"]
+        assert not _has_button_emoji(start_emb["title"]) and not _has_button_emoji(start_emb["description"])
+
+        for st_name, expected_color, step_n in (
+            ("verifying", EMBED_COLOR_LAV, 1),
+            ("done", EMBED_COLOR_TEAL, 3),
+            ("failed", EMBED_COLOR_PINK, 1),
+        ):
+            assert cmd_progress([
+                "update", "--key", "deploy-v2", "--state", st_name,
+                "--detail", f"stage={st_name}", "--step-done", str(step_n),
+            ], cfg, patch_fn=mock_prog_patch) == 0
+            p_url, p_body = prog_patched[-1]
+            assert p_url.endswith("/messages/777001")
+            emb_u = p_body["embeds"][0]
+            assert emb_u["color"] == expected_color and emb_u["color"] != FORBIDDEN_ORANGE_COLOR
+            assert not _has_button_emoji(emb_u["title"]) and not _has_button_emoji(emb_u["description"])
+        assert "[x] 重啟驗證" in prog_patched[1][1]["embeds"][0]["description"]
+        assert "[!] 跑自測" in prog_patched[2][1]["embeds"][0]["description"]
+
+        # Positive 19b: cmd_edit PATCHes exact message_id with embed + clear-components
+        edit_patches = []
+        assert cmd_edit([
+            "777001", "更新後內文", "--embed-title", "狀態更新", "--embed-color", "#94e2d5", "--clear-components",
+        ], cfg, patch_fn=lambda u, t, p: edit_patches.append((u, p)) or (200, {"id": "777001"})) == 0
+        assert edit_patches[0][0].endswith("/messages/777001")
+        assert edit_patches[0][1]["components"] == [] and edit_patches[0][1]["embeds"][0]["color"] == EMBED_COLOR_TEAL
+
+        # Negative 19c: non-numeric edit id, forbidden orange color, unknown progress key, invalid progress state rejected
+        assert cmd_edit(["not-a-num", "hi"], cfg, patch_fn=mock_prog_patch) == 1
+        assert cmd_edit(["777001", "--embed-title", "bad", "--embed-color", "#" + "fab" + "387"], cfg, patch_fn=mock_prog_patch) == 1
+        assert cmd_progress(["update", "--key", "nonexistent-key", "--state", "done"], cfg, patch_fn=mock_prog_patch) == 1
+        assert cmd_progress(["update", "--key", "deploy-v2", "--state", "bogus_state"], cfg, patch_fn=mock_prog_patch) == 1
+
     print(json.dumps({
         "ok": True,
         "selftest": "PASS",
@@ -4720,6 +5800,9 @@ def cmd_selftest():
             "deep_health_check_pass_stale_ack_and_inbox_lag_fail",
             "live_presence_seen_receipt_auto_clear_and_typing_keepalive_ceiling",
             "native_buttons_modals_interaction_create_and_security_guards",
+            "dynamic_modals_registry_ttl_prefill_expired_fallback_and_validation",
+            "native_string_select_menus_zero_emojis_and_security_guards",
+            "inplace_edit_and_live_progress_cards_cold_catppuccin_guards",
         ],
     }, ensure_ascii=False))
     return 0
@@ -4729,7 +5812,9 @@ def main():
     args = sys.argv[1:]
     if not args or args[0] in ("-h", "--help", "help"):
         print(
-            "Usage: chief-discord.py <send [--button 'label|style|custom_id' ...] [--components-json JSON | --components-file PATH] [--file PATH ...] [--reply-to MSG_ID] [--stdin | TEXT] | "
+            "Usage: chief-discord.py <send [--button 'label|style|custom_id' ...] [--select 'id|ph|lbl=val[:desc];...' ...] [--select-json JSON] [--modal-json JSON] [--modal-file PATH] [--components-json JSON | --components-file PATH] [--file PATH ...] [--reply-to MSG_ID] [--stdin | TEXT] | "
+            "edit <msg_id> [TEXT | --stdin] [--embed-title T] [--embed-desc D] [--embed-color HEX] [--button ...] [--select ...] [--modal-json JSON] [--clear-components] | "
+            "progress <start|update> --key K ... | "
             "panel | speak [--engine auto|gemini|edge] [--gemini-voice V] [--style S] [--voice V] [--rate R] [--pitch P] [--also-text] [--stdin | TEXT] | "
             "typing-stop | health [--json] | history [N] [--json] | sync [N] | install-token --stdin | install-gemini-key --stdin [--voice V] | daemon | --selftest>",
             file=sys.stderr,
@@ -4743,6 +5828,10 @@ def main():
     cfg = load_config()
     if sub == "send":
         return cmd_send(args[1:], cfg)
+    if sub == "edit":
+        return cmd_edit(args[1:], cfg)
+    if sub == "progress":
+        return cmd_progress(args[1:], cfg)
     if sub == "panel":
         return cmd_panel(args[1:], cfg)
     if sub == "speak":
