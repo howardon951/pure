@@ -12,8 +12,10 @@ import glob
 import json
 import os
 import re
+import selectors
 import shlex
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -21,10 +23,12 @@ import tempfile
 import time
 
 PASSTHROUGH_SUBCOMMANDS = {
+    "acp",
     "usage",
     "login",
     "logout",
     "help",
+    "models",
     "update",
     "changelog",
     "install",
@@ -38,6 +42,31 @@ PASSTHROUGH_SUBCOMMANDS = {
     "mic-serve",
 }
 
+VALUE_FLAGS = {
+    "--add-dir",
+    "--agent",
+    "--conversation",
+    "-r",
+    "--resume",
+    "--effort",
+    "--hub-port",
+    "-i",
+    "--prompt-interactive",
+    "--input-format",
+    "--json-schema",
+    "--log-file",
+    "--mode",
+    "--model",
+    "-m",
+    "--output-format",
+    "-p",
+    "--print",
+    "--prompt",
+    "--print-timeout",
+    "--project",
+    "--settings",
+}
+
 QUOTA_OR_AUTH_ERROR_RE = re.compile(
     r"("
     r"quota\s*exceeded|"
@@ -46,8 +75,8 @@ QUOTA_OR_AUTH_ERROR_RE = re.compile(
     r"rate[_\s-]?limit|"
     r"too\s*many\s*requests|"
     r"resource_exhausted|"
-    r"http\s*429|"
-    r"\b429\b|"
+    r"http\s*(?:status\s*)?429\b|"
+    r"status(?:[_\s-]?code)?[:=\s]+429\b|"
     r"out\s*of.*quota|"
     r"usage\s*limit|"
     r"exhausted.*quota|"
@@ -55,16 +84,16 @@ QUOTA_OR_AUTH_ERROR_RE = re.compile(
     r"authentication\s*failed|"
     r"invalid.*token|"
     r"token.*expired|"
-    r"http\s*401|"
+    r"http\s*(?:status\s*)?401\b|"
+    r"status(?:[_\s-]?code)?[:=\s]+401\b|"
     r"oauth.*fail|"
     r"sign[_\s-]?in\s*required|"
     r"not\s*logged\s*in|"
     r"service\s*unavailable|"
-    r"http\s*503|"
-    r"\b503\b|"
-    r"\btimeout\b|"
-    r"timed?\s*out|"
+    r"http\s*(?:status\s*)?503\b|"
+    r"status(?:[_\s-]?code)?[:=\s]+503\b|"
     r"connection\s*(?:timeout|timed?\s*out|reset|refused)|"
+    r"(?:request|network|rpc|api|upstream)\s*(?:timeout|timed?\s*out)|"
     r"deadline\s*exceeded"
     r")",
     re.IGNORECASE,
@@ -166,56 +195,91 @@ def load_backup_api_key(silent: bool = False) -> str:
     return ""
 
 
-def merge_settings_arg(args: list[str], model_provider: str) -> tuple[list[str], bool]:
-    """Return new args with modelProvider cleanly injected into --settings."""
-    new_args = list(args)
-    settings_idx = -1
-    for i, a in enumerate(new_args):
-        if a == "--settings":
-            settings_idx = i
-            break
-        elif a.startswith("--settings="):
-            settings_idx = i
-            break
+def find_subcommand(args: list[str]) -> str:
+    """Return the first positional subcommand token, skipping values of VALUE_FLAGS."""
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            return ""
+        if a in VALUE_FLAGS:
+            i += 2
+            continue
+        if a.startswith("-"):
+            i += 1
+            continue
+        return a
+    return ""
 
-    if settings_idx != -1:
-        if new_args[settings_idx].startswith("--settings="):
-            val = new_args[settings_idx].split("=", 1)[1].strip()
-            merged = _merge_json_or_file(val, model_provider)
-            new_args[settings_idx] = f"--settings={merged}"
-        else:
-            if settings_idx + 1 < len(new_args):
-                val = new_args[settings_idx + 1].strip()
-                merged = _merge_json_or_file(val, model_provider)
-                new_args[settings_idx + 1] = merged
-            else:
-                new_args.append(json.dumps({"modelProvider": model_provider}))
-        return new_args, True
 
-    # No caller --settings passed
-    new_args.extend(["--settings", json.dumps({"modelProvider": model_provider})])
-    return new_args, False
+def _load_settings_dict(val: str) -> dict:
+    """Parse an inline JSON object or JSON file path into a dict (empty dict if invalid/non-dict)."""
+    s = val.strip()
+    if s.startswith("{") and s.endswith("}"):
+        try:
+            d = json.loads(s)
+            if isinstance(d, dict):
+                return d
+        except Exception:
+            return {}
+    elif s and os.path.isfile(s):
+        try:
+            with open(s, "r", encoding="utf-8") as f:
+                d = json.load(f)
+            if isinstance(d, dict):
+                return d
+        except Exception:
+            return {}
+    return {}
 
 
 def _merge_json_or_file(val: str, model_provider: str) -> str:
-    """Merge modelProvider into a JSON string or return original if file path."""
-    if val.startswith("{") and val.endswith("}"):
-        try:
-            d = json.loads(val)
-            d["modelProvider"] = model_provider
-            return json.dumps(d)
-        except Exception:
-            pass
-    elif os.path.isfile(val):
-        # Passed as file path: merge inside dict
-        try:
-            with open(val, "r", encoding="utf-8") as f:
-                d = json.load(f)
-            d["modelProvider"] = model_provider
-            return json.dumps(d)
-        except Exception:
-            pass
-    return json.dumps({"modelProvider": model_provider})
+    """Merge modelProvider into a JSON object string or JSON file path."""
+    d = _load_settings_dict(val)
+    d["modelProvider"] = model_provider
+    return json.dumps(d)
+
+
+def merge_settings_arg(args: list[str], model_provider: str) -> tuple[list[str], bool]:
+    """Return new args with modelProvider cleanly injected/merged into a single --settings arg."""
+    merged_dict: dict = {}
+    cleaned: list[str] = []
+    first_pos = -1
+    had_settings = False
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            cleaned.extend(args[i:])
+            break
+        if a == "--settings":
+            had_settings = True
+            if first_pos == -1:
+                first_pos = len(cleaned)
+            if i + 1 < len(args):
+                merged_dict.update(_load_settings_dict(args[i + 1]))
+                i += 2
+            else:
+                i += 1
+            continue
+        if a.startswith("--settings="):
+            had_settings = True
+            if first_pos == -1:
+                first_pos = len(cleaned)
+            merged_dict.update(_load_settings_dict(a.split("=", 1)[1]))
+            i += 1
+            continue
+        cleaned.append(a)
+        i += 1
+
+    merged_dict["modelProvider"] = model_provider
+    payload = json.dumps(merged_dict)
+    if had_settings and first_pos != -1:
+        cleaned[first_pos:first_pos] = ["--settings", payload]
+        return cleaned, True
+
+    cleaned.extend(["--settings", payload])
+    return cleaned, False
 
 
 def log_fallback_event(reason: str, exit_code: int, model_map: str = "", custom_key: str = ""):
@@ -248,25 +312,56 @@ def log_fallback_event(reason: str, exit_code: int, model_map: str = "", custom_
         print(f"[agy-safe] warning: failed to log fallback event: {e}", file=sys.stderr)
 
 
+def extract_requested_model(args: list[str]) -> str:
+    """Return the explicitly requested model name from -m/--model args, or '' if unset."""
+    model = ""
+    i = 0
+    while i < len(args):
+        a = args[i]
+        if a == "--":
+            break
+        if a in ("-m", "--model"):
+            if i + 1 < len(args):
+                model = args[i + 1].strip()
+                i += 2
+                continue
+        elif a.startswith("--model="):
+            model = a.split("=", 1)[1].strip()
+        elif a.startswith("-m="):
+            model = a.split("=", 1)[1].strip()
+        i += 1
+    return model
+
+
 def rewrite_model_for_api_mode(args: list[str]) -> tuple[list[str], str]:
     """Map unsupported provider models to a Gemini API model for fallback."""
     fallback_model = os.environ.get("AGY_FALLBACK_MODEL", "gemini-3.8-flash").strip()
     new_args = list(args)
     mapped = ""
-    for i, a in enumerate(new_args):
+    i = 0
+    while i < len(new_args):
+        a = new_args[i]
+        if a == "--":
+            break
         if a in ("-m", "--model"):
             if i + 1 < len(new_args):
                 curr = new_args[i + 1].strip()
-                if not curr.lower().startswith("gemini"):
+                if curr and not curr.lower().startswith("gemini"):
                     new_args[i + 1] = fallback_model
                     mapped = f"{curr} -> {fallback_model}"
-            break
+                i += 2
+                continue
         elif a.startswith("--model="):
             curr = a.split("=", 1)[1].strip()
-            if not curr.lower().startswith("gemini"):
+            if curr and not curr.lower().startswith("gemini"):
                 new_args[i] = f"--model={fallback_model}"
                 mapped = f"{curr} -> {fallback_model}"
-            break
+        elif a.startswith("-m="):
+            curr = a.split("=", 1)[1].strip()
+            if curr and not curr.lower().startswith("gemini"):
+                new_args[i] = f"-m={fallback_model}"
+                mapped = f"{curr} -> {fallback_model}"
+        i += 1
     return new_args, mapped
 
 
@@ -300,106 +395,209 @@ def rewrite_interactive_args(args: list[str], elapsed_sec: float) -> list[str]:
     return new_args
 
 
+_ACTIVE_CHILD: subprocess.Popen | None = None
+_TEMP_LOG_TO_CLEAN: str = ""
+
+
+def _cleanup_temp_log(path: str = ""):
+    global _TEMP_LOG_TO_CLEAN
+    target = path or _TEMP_LOG_TO_CLEAN
+    if target:
+        try:
+            if os.path.exists(target):
+                os.unlink(target)
+        except OSError:
+            pass
+        if target == _TEMP_LOG_TO_CLEAN:
+            _TEMP_LOG_TO_CLEAN = ""
+
+
+def _terminate_child(proc: subprocess.Popen | None):
+    if proc is None or proc.poll() is not None:
+        return
+    try:
+        proc.terminate()
+        try:
+            proc.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            proc.kill()
+            try:
+                proc.wait(timeout=1)
+            except Exception:
+                pass
+    except OSError:
+        pass
+
+
+def _handle_sigterm(_signum, _frame):
+    _terminate_child(_ACTIVE_CHILD)
+    _cleanup_temp_log()
+    sys.exit(143)
+
+
 def run_child(
     cmd_args: list[str],
     env: dict,
     is_interactive: bool,
     log_path: str = "",
-) -> tuple[int, str]:
-    """Execute agy child process.
+) -> tuple[int, str, str]:
+    """Execute agy child process cleanly, keeping stdout/stderr strictly separated.
 
-    If non-interactive: stream output live to parent stdout/stderr and capture tail.
-    If interactive on a real TTY: inherit stdin/stdout/stderr directly.
+    Returns (exit_code, captured_stderr, captured_stdout).
     """
+    global _ACTIVE_CHILD
     if is_interactive:
+        p = subprocess.Popen(cmd_args, env=env)
+        _ACTIVE_CHILD = p
         try:
-            rc = subprocess.call(cmd_args, env=env)
+            rc = p.wait()
+            return rc, "", ""
         except KeyboardInterrupt:
-            return 130, ""
-        return rc, ""
+            _terminate_child(p)
+            return 130, "", ""
+        finally:
+            _ACTIVE_CHILD = None
 
-    # Non-interactive or piped: stream live while capturing tail bytes
-    captured_chunks = []
-    total_captured = 0
-    max_capture = 65536  # 64 KiB buffer
+    # Non-interactive or piped: stream stdout->stdout and stderr->stderr live without mixing!
+    stderr_chunks: list[bytes] = []
+    stdout_chunks: list[bytes] = []
+    stderr_total = 0
+    stdout_total = 0
+    max_capture = 65536  # 64 KiB cap per stream
 
     p = subprocess.Popen(
         cmd_args,
         env=env,
         stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
+        stderr=subprocess.PIPE,
         bufsize=0,
     )
+    _ACTIVE_CHILD = p
 
+    sel = selectors.DefaultSelector()
     try:
-        assert p.stdout is not None
-        while True:
-            chunk = p.stdout.read(1024)
-            if not chunk:
-                break
-            sys.stdout.buffer.write(chunk)
-            sys.stdout.buffer.flush()
-            if total_captured < max_capture:
-                captured_chunks.append(chunk)
-                total_captured += len(chunk)
+        assert p.stdout is not None and p.stderr is not None
+        os.set_blocking(p.stdout.fileno(), False)
+        os.set_blocking(p.stderr.fileno(), False)
+        sel.register(p.stdout, selectors.EVENT_READ, "stdout")
+        sel.register(p.stderr, selectors.EVENT_READ, "stderr")
+
+        while sel.get_map():
+            for key, _ in sel.select(timeout=0.2):
+                stream_name = key.data
+                fd = key.fileobj.fileno()
+                try:
+                    chunk = os.read(fd, 4096)
+                except BlockingIOError:
+                    continue
+                if not chunk:
+                    sel.unregister(key.fileobj)
+                    try:
+                        key.fileobj.close()
+                    except OSError:
+                        pass
+                    continue
+                if stream_name == "stdout":
+                    sys.stdout.buffer.write(chunk)
+                    sys.stdout.buffer.flush()
+                    if stdout_total < max_capture:
+                        stdout_chunks.append(chunk)
+                        stdout_total += len(chunk)
+                else:
+                    sys.stderr.buffer.write(chunk)
+                    sys.stderr.buffer.flush()
+                    if stderr_total < max_capture:
+                        stderr_chunks.append(chunk)
+                        stderr_total += len(chunk)
         p.wait()
         rc = p.returncode
     except KeyboardInterrupt:
-        p.terminate()
-        try:
-            p.wait(timeout=2)
-        except subprocess.TimeoutExpired:
-            p.kill()
-        return 130, ""
+        _terminate_child(p)
+        return 130, "", ""
     except Exception as e:
+        _terminate_child(p)
         rc = 1
-        captured_chunks.append(f"\n[agy-safe error: {e}]".encode("utf-8"))
+        stderr_chunks.append(f"\n[agy-safe error: {e}]".encode("utf-8"))
+    finally:
+        sel.close()
+        _ACTIVE_CHILD = None
 
-    captured_str = b"".join(captured_chunks).decode("utf-8", "replace")
-    return rc, captured_str
+    return (
+        rc,
+        b"".join(stderr_chunks).decode("utf-8", "replace"),
+        b"".join(stdout_chunks).decode("utf-8", "replace"),
+    )
 
 
 BILLING_URL = "https://aistudio.google.com/usage"
+SPEND_URL = "https://aistudio.google.com/spend"
 
 
 def _is_valid_https_url(url: str) -> bool:
     if not isinstance(url, str) or not url.startswith("https://"):
         return False
-    if "`" in url or any(ch.isspace() or ord(ch) < 32 for ch in url):
+    if any(ch.isspace() or ord(ch) < 32 or ch in "`()<>\"'" for ch in url):
         return False
     host = url[len("https://"):].split("/", 1)[0].split("?", 1)[0]
-    return bool(host)
+    return bool(host) and "." in host
 
 
-def load_api_billing_url() -> str:
-    """Resolve AI Studio billing/usage URL from env or local config file, falling back to BILLING_URL."""
-    env_url = os.environ.get("AGY_API_BILLING_URL", "").strip()
+def _load_local_https_url(
+    env_var: str,
+    file_env_var: str,
+    default_file: str,
+    default_url: str,
+) -> tuple[str, bool]:
+    """Load a private HTTPS URL from env or a strict 0600 non-symlink file, else fallback."""
+    env_url = os.environ.get(env_var, "").strip()
     if _is_valid_https_url(env_url):
-        return env_url
+        return env_url, True
 
-    url_file = os.environ.get(
-        "AGY_API_BILLING_URL_FILE",
-        os.path.expanduser("~/.config/pure/api-billing-url"),
-    )
+    url_file = os.environ.get(file_env_var, os.path.expanduser(default_file))
     if not url_file:
-        return BILLING_URL
+        return default_url, False
 
     try:
         st = os.lstat(url_file)
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-            return BILLING_URL
+            return default_url, False
         if st.st_uid != os.getuid():
-            return BILLING_URL
+            return default_url, False
+        if (st.st_mode & 0o077) != 0:
+            return default_url, False
         with open(url_file, "r", encoding="utf-8", errors="replace") as f:
             for raw in f:
                 line = raw.strip()
                 if not line or line.startswith("#"):
                     continue
-                return line if _is_valid_https_url(line) else BILLING_URL
+                if _is_valid_https_url(line):
+                    return line, True
+                return default_url, False
     except OSError:
-        return BILLING_URL
+        return default_url, False
 
-    return BILLING_URL
+    return default_url, False
+
+
+def load_api_billing_url() -> str:
+    """Resolve AI Studio usage URL from env or local 0600 file, falling back to BILLING_URL."""
+    url, _ = _load_local_https_url(
+        "AGY_API_BILLING_URL",
+        "AGY_API_BILLING_URL_FILE",
+        "~/.config/pure/api-billing-url",
+        BILLING_URL,
+    )
+    return url
+
+
+def load_api_spend_url() -> tuple[str, bool]:
+    """Resolve AI Studio spend/balance URL from env or local 0600 file, returning (url, configured)."""
+    return _load_local_https_url(
+        "AGY_API_SPEND_URL",
+        "AGY_API_SPEND_URL_FILE",
+        "~/.config/pure/api-spend-url",
+        SPEND_URL,
+    )
 
 
 def _safe_nonneg_int(val) -> int:
@@ -469,12 +667,12 @@ def scan_local_24h_tokens(now_ts: float = None) -> dict:
         try:
             if os.path.getmtime(path) < cutoff:
                 continue
-            with open(path, "r", encoding="utf-8", errors="replace") as f:
-                for line in f:
-                    if "PLANNER_RESPONSE" not in line:
+            with open(path, "rb") as f:
+                for raw_line in f:
+                    if b'"PLANNER_RESPONSE"' not in raw_line:
                         continue
                     try:
-                        entry = json.loads(line)
+                        entry = json.loads(raw_line)
                     except (TypeError, ValueError):
                         continue
                     if not isinstance(entry, dict) or entry.get("type") != "PLANNER_RESPONSE":
@@ -519,6 +717,7 @@ def build_api_usage_report() -> tuple[dict | None, int]:
         print(f"[agy-safe] cannot read local fallback log: {type(e).__name__}", file=sys.stderr)
         return None, 1
 
+    spend_url, spend_url_configured = load_api_spend_url()
     report = {
         "fallback_attempts": count,
         "latest_fallback_at": latest or None,
@@ -527,12 +726,14 @@ def build_api_usage_report() -> tuple[dict | None, int]:
         "backup_key_configured": bool(load_backup_api_key(silent=True)),
         "local_24h_tokens": scan_local_24h_tokens(),
         "billing_url": load_api_billing_url(),
+        "spend_url": spend_url,
+        "spend_url_configured": spend_url_configured,
     }
     return report, 0
 
 
 def format_usage_telemetry_block(report: dict) -> str:
-    """Format crisp 3-line Gemini API (Local Telemetry) block for `agy-safe usage`."""
+    """Format crisp Gemini API (Local Telemetry) block for `agy-safe usage`."""
     key_txt = "ready (0600)" if report.get("backup_key_configured") else "missing"
     fb = _safe_nonneg_int(report.get("fallback_attempts"))
     loc = report.get("local_24h_tokens") or {}
@@ -541,11 +742,13 @@ def format_usage_telemetry_block(report: dict) -> str:
     out_s = _fmt_compact_tokens(loc.get("output_tokens"))
     steps = _safe_nonneg_int(loc.get("steps"))
     billing = report.get("billing_url") or load_api_billing_url()
+    spend = report.get("spend_url") or load_api_spend_url()[0]
     return (
         "Gemini API (Local Telemetry):\n"
         f"  Backup key: {key_txt} | Fallbacks: {fb}\n"
-        f"  Local 24h tokens: in={in_s} / cache={cache_s} / out={out_s} ({steps} steps)\n"
-        f"  Billing: {billing}"
+        f"  Local 24h tokens (all local sessions): in={in_s} / cache={cache_s} / out={out_s} ({steps} steps)\n"
+        f"  Billing: {billing}\n"
+        f"  Spend:   {spend}"
     )
 
 
@@ -570,8 +773,9 @@ def api_usage_report(json_output=False):
         if latest:
             print(f"Most recent fallback: {latest}")
         print(f"Backup key: {key_txt}")
-        print(f"Local 24h tokens: in={in_s} / cache={cache_s} / out={out_s} ({steps} steps)")
+        print(f"Local 24h tokens (all local sessions): in={in_s} / cache={cache_s} / out={out_s} ({steps} steps)")
         print(f"Billing: {report['billing_url']}")
+        print(f"Spend:   {report['spend_url']}")
     return 0
 
 
@@ -615,14 +819,31 @@ def resolve_preflight_min_pct() -> int:
     return max(0, min(50, val))
 
 
-def check_preflight_gemini_exhausted(
+def _group_matches_target_pool(grp: dict, target_pool: str) -> bool:
+    name = str(grp.get("name") or "").lower()
+    buckets = grp.get("buckets") or []
+    bucket_ids = [str(b.get("id") or "").lower() for b in buckets if isinstance(b, dict)]
+    if target_pool == "3p":
+        return (
+            "claude" in name
+            or "gpt" in name
+            or any(bid.startswith("3p-") for bid in bucket_ids)
+        )
+    return "gemini" in name or any(bid.startswith("gemini-") for bid in bucket_ids)
+
+
+def check_preflight_quota_exhausted(
     agy_bin: str,
     sub_env: dict,
+    requested_model: str = "",
     timeout: float = 5.0,
     min_pct: int | None = None,
-) -> bool:
-    """Fast non-blocking check: return True iff any Gemini subscription quota bucket is <= min_pct%."""
+) -> tuple[bool, str]:
+    """Model-aware pre-flight check: return (exhausted, pool_label) for the requested model's quota pool."""
     threshold = resolve_preflight_min_pct() if min_pct is None else max(0, min(50, int(min_pct)))
+    req_l = (requested_model or "").strip().lower()
+    target_pool = "3p" if (req_l and not req_l.startswith("gemini")) else "gemini"
+    pool_label = "Claude/GPT" if target_pool == "3p" else "Gemini"
     try:
         r = subprocess.run(
             [agy_bin, "--settings", '{"modelProvider": ""}', "usage", "--json"],
@@ -632,18 +853,17 @@ def check_preflight_gemini_exhausted(
             timeout=timeout,
         )
         if r.returncode != 0 or not (r.stdout or "").strip():
-            return False
+            return False, pool_label
         data = json.loads(r.stdout)
         if not isinstance(data, dict):
-            return False
+            return False, pool_label
         groups = ((data.get("command") or {}).get("data") or {}).get("groups")
         if not isinstance(groups, list):
-            return False
+            return False, pool_label
         for grp in groups:
             if not isinstance(grp, dict):
                 continue
-            name = str(grp.get("name") or "").lower()
-            if "gemini" not in name:
+            if not _group_matches_target_pool(grp, target_pool):
                 continue
             for bucket in grp.get("buckets") or []:
                 if not isinstance(bucket, dict):
@@ -654,15 +874,35 @@ def check_preflight_gemini_exhausted(
                 try:
                     frac = float(rem)
                     if int(round(frac * 100.0)) <= threshold:
-                        return True
+                        return True, pool_label
                 except (TypeError, ValueError, OverflowError):
                     continue
-        return False
+        return False, pool_label
     except Exception:
-        return False
+        return False, pool_label
+
+
+def check_preflight_gemini_exhausted(
+    agy_bin: str,
+    sub_env: dict,
+    timeout: float = 5.0,
+    min_pct: int | None = None,
+    requested_model: str = "",
+) -> bool:
+    """Backwards-compatible bool wrapper around check_preflight_quota_exhausted()."""
+    exhausted, _ = check_preflight_quota_exhausted(
+        agy_bin,
+        sub_env,
+        requested_model=requested_model,
+        timeout=timeout,
+        min_pct=min_pct,
+    )
+    return exhausted
 
 
 def main():
+    global _TEMP_LOG_TO_CLEAN
+    signal.signal(signal.SIGTERM, _handle_sigterm)
     raw_args = sys.argv[1:]
 
     if raw_args and raw_args[0] == "api-usage":
@@ -695,12 +935,8 @@ def main():
     if agy_mode_env == "api":
         explicit_api_mode = True
 
-    # 2. Check for passthrough subcommands
-    first_non_flag = ""
-    for a in clean_args:
-        if not a.startswith("-"):
-            first_non_flag = a
-            break
+    # 2. Flag-aware subcommand detection (never hijacks values of -p/-i/--model/--settings)
+    first_non_flag = find_subcommand(clean_args)
 
     agy_bin = resolve_agy_bin()
 
@@ -712,7 +948,6 @@ def main():
         sub_env.pop("GEMINI_BACKUP_API_KEY", None)
         sub_args, _ = merge_settings_arg(clean_args, "")
         # agy root command accepts --settings BEFORE subcommands! If placed after "usage", Go flag parser fails.
-        # Ensure --settings arguments come before "usage"
         pre_args = []
         post_args = []
         skip_next = False
@@ -785,7 +1020,7 @@ def main():
         if key:
             api_env["GEMINI_API_KEY"] = key
         api_args, _ = merge_settings_arg(clean_args, "gemini")
-        rc = subprocess.call([agy_bin] + api_args, env=api_env)
+        rc, _, _ = run_child([agy_bin] + api_args, env=api_env, is_interactive=True)
         sys.exit(rc)
 
     # 4. Default Subscription-First Mode
@@ -809,31 +1044,35 @@ def main():
     if want_preflight:
         preflight_key = load_backup_api_key(silent=True)
         preflight_min_pct = resolve_preflight_min_pct()
-        if preflight_key and check_preflight_gemini_exhausted(
-            agy_bin, sub_env, timeout=5.0, min_pct=preflight_min_pct
-        ):
-            api_args, _ = merge_settings_arg(clean_args, "gemini")
-            api_args, model_map = rewrite_model_for_api_mode(api_args)
-            api_env = os.environ.copy()
-            api_env["GEMINI_API_KEY"] = preflight_key
-            log_fallback_event(
-                reason=f"preflight_quota_low (<= {preflight_min_pct}%)",
-                exit_code=0,
-                model_map=model_map,
-                custom_key=preflight_key,
+        requested_model = extract_requested_model(clean_args)
+        if preflight_key:
+            pf_exhausted, pf_pool = check_preflight_quota_exhausted(
+                agy_bin,
+                sub_env,
+                requested_model=requested_model,
+                timeout=5.0,
+                min_pct=preflight_min_pct,
             )
-            masked_msg = (
-                f"[agy-safe] preflight quota check: Gemini subscription quota <= {preflight_min_pct}%; "
-                "launching directly with Gemini API Key"
-            )
-            if model_map:
-                masked_msg += f" (model: {model_map})"
-            print(masked_msg, file=sys.stderr)
-            try:
-                rc_pre = subprocess.call([agy_bin] + api_args, env=api_env)
-            except KeyboardInterrupt:
-                sys.exit(130)
-            sys.exit(rc_pre)
+            if pf_exhausted:
+                api_args, _ = merge_settings_arg(clean_args, "gemini")
+                api_args, model_map = rewrite_model_for_api_mode(api_args)
+                api_env = os.environ.copy()
+                api_env["GEMINI_API_KEY"] = preflight_key
+                log_fallback_event(
+                    reason=f"preflight_quota_low ({pf_pool} <= {preflight_min_pct}%)",
+                    exit_code=0,
+                    model_map=model_map,
+                    custom_key=preflight_key,
+                )
+                masked_msg = (
+                    f"[agy-safe] preflight quota check: {pf_pool} subscription quota <= {preflight_min_pct}%; "
+                    "launching directly with Gemini API Key"
+                )
+                if model_map:
+                    masked_msg += f" (model: {model_map})"
+                print(masked_msg, file=sys.stderr)
+                rc_pre, _, _ = run_child([agy_bin] + api_args, env=api_env, is_interactive=True)
+                sys.exit(rc_pre)
 
     # Attempt 1 (Subscription)
     sub_args, _ = merge_settings_arg(clean_args, "")
@@ -846,56 +1085,47 @@ def main():
             fd, temp_log_path = tempfile.mkstemp(prefix="agy-sub-", suffix=".log")
             os.close(fd)
             os.chmod(temp_log_path, 0o600)
+            _TEMP_LOG_TO_CLEAN = temp_log_path
             sub_args.extend(["--log-file", temp_log_path])
         except Exception:
             temp_log_path = ""
 
     # Detect interactivity
     is_non_interactive = has_print_flag or not sys.stdin.isatty() or not sys.stdout.isatty()
-
     is_interactive = not is_non_interactive
 
     t0 = time.time()
+    log_content = ""
     try:
-        rc1, captured_tail = run_child(
+        rc1, captured_stderr, captured_stdout = run_child(
             [agy_bin] + sub_args,
             env=sub_env,
             is_interactive=is_interactive,
             log_path=temp_log_path,
         )
+        if temp_log_path and os.path.exists(temp_log_path):
+            try:
+                with open(temp_log_path, "r", encoding="utf-8", errors="replace") as f:
+                    log_content = f.read()
+            except Exception:
+                pass
     finally:
-        pass
+        _cleanup_temp_log(temp_log_path)
 
     elapsed = time.time() - t0
 
     if rc1 == 0:
-        if temp_log_path and os.path.exists(temp_log_path):
-            try:
-                os.unlink(temp_log_path)
-            except OSError:
-                pass
         sys.exit(0)
 
     # Signal interrupts (SIGINT=130, SIGTERM=143)
     if rc1 in (130, 143):
-        if temp_log_path and os.path.exists(temp_log_path):
-            try:
-                os.unlink(temp_log_path)
-            except OSError:
-                pass
         sys.exit(rc1)
 
     # 5. Inspect Failure for Quota / Rate-limit / Auth Errors
-    log_content = ""
-    if temp_log_path and os.path.exists(temp_log_path):
-        try:
-            with open(temp_log_path, "r", encoding="utf-8", errors="replace") as f:
-                log_content = f.read()
-            os.unlink(temp_log_path)
-        except Exception:
-            pass
-
-    diagnostic_text = (captured_tail + "\n" + log_content).strip()
+    # Scan ONLY stderr + --log-file so normal LLM stdout discussing 429/timeout never triggers paid fallback.
+    # Fall back to stdout ONLY when both stderr and log_content are completely empty.
+    primary_diag = (captured_stderr + "\n" + log_content).strip()
+    diagnostic_text = primary_diag if primary_diag else captured_stdout.strip()
     match = QUOTA_OR_AUTH_ERROR_RE.search(diagnostic_text)
 
     if not match:
@@ -903,7 +1133,6 @@ def main():
         sys.exit(rc1)
 
     # Quota or Auth failure detected -> Attempt 2 (API Key Fallback)
-    # Find the line containing the match
     matched_lines = [ln.strip() for ln in diagnostic_text.splitlines() if QUOTA_OR_AUTH_ERROR_RE.search(ln)]
     reason_raw = matched_lines[0] if matched_lines else match.group(0)
     reason = redact_secrets(reason_raw)[:240]
@@ -937,10 +1166,7 @@ def main():
     print(masked_msg, file=sys.stderr)
 
     # Attempt 2 execution — STRICTLY 1 ATTEMPT, ZERO INFINITE RETRIES
-    try:
-        rc2 = subprocess.call([agy_bin] + api_args, env=api_env)
-    except KeyboardInterrupt:
-        sys.exit(130)
+    rc2, _, _ = run_child([agy_bin] + api_args, env=api_env, is_interactive=True)
 
     if rc2 != 0:
         print(f"[agy-safe] API key fallback completed with exit code {rc2}", file=sys.stderr)
@@ -1058,6 +1284,21 @@ elif env_mode == "leak_probe":
         sys.exit(1)
 elif env_mode == "sigint":
     sys.exit(130)
+elif env_mode == "stdout_false_positive":
+    print("Analysis: your server returned HTTP 429 and pytest hit a timeout in test_net.py")
+    print("SyntaxError: invalid syntax in script.py", file=sys.stderr)
+    sys.exit(1)
+elif env_mode == "stderr_bare_numbers":
+    print("Found 429 rows and 503 columns; local timeout variable = 30", file=sys.stderr)
+    sys.exit(1)
+elif env_mode == "sleep_sigterm":
+    import time
+    pid_f = os.environ.get("FAKE_AGY_PID_FILE", "")
+    if pid_f:
+        with open(pid_f, "w", encoding="utf-8") as fp:
+            fp.write(str(os.getpid()))
+    time.sleep(30)
+    sys.exit(0)
 else:
     sys.exit(0)
 """
@@ -1067,7 +1308,7 @@ else:
 
     self_py = os.path.abspath(__file__)
     passed = 0
-    total = 24
+    total = 31
 
     def run_test_sub(scenario, extra_args=None, extra_env=None):
         call_log = os.path.join(test_dir, f"calls-{time.time_ns()}.jsonl")
@@ -1080,9 +1321,11 @@ else:
         env.pop("AGY_PREFLIGHT_QUOTA", None)
         env.pop("AGY_PREFLIGHT_MIN_PCT", None)
         env.pop("AGY_API_BILLING_URL", None)
+        env.pop("AGY_API_SPEND_URL", None)
         env.pop("FAKE_AGY_USAGE_JSON", None)
         env.pop("FAKE_AGY_USAGE_TEXT", None)
         env["AGY_API_BILLING_URL_FILE"] = os.path.join(test_dir, "missing-billing-url")
+        env["AGY_API_SPEND_URL_FILE"] = os.path.join(test_dir, "missing-spend-url")
         env["AGY_BRAIN_DIR"] = os.path.join(test_dir, "empty-brain")
         env["AGY_BIN"] = fake_agy
         env["AGY_BACKUP_KEY_FILE"] = fake_key_file
@@ -1325,28 +1568,57 @@ else:
         print("  [PASS] 21. usage --json attaches api_usage and usage text mode appends local telemetry block")
         passed += 1
 
-        # Check 22: Proactive pre-flight quota check (positive): Gemini 0.03 (<= 3% floor) -> direct API key launch + preflight_quota_low log
-        preflight_log = os.path.join(test_dir, "preflight-pos.log")
-        low_quota_json = json.dumps({
+        # Check 22: Model-aware pre-flight quota check:
+        # 22a: Claude worker stays on subscription when Gemini=3% but Claude/GPT=50% (NO hijack!)
+        # 22b: Claude worker switches to Gemini API key ONLY when Claude/GPT <= 3%
+        # 22c: Default/Gemini worker switches to Gemini API key when Gemini <= 3% (including 0.034 -> 3%)
+        preflight_claude_keep_log = os.path.join(test_dir, "preflight-claude-keep.log")
+        mixed_quota_json = json.dumps({
             "command": {"name": "usage", "data": {"groups": [
-                {"name": "Gemini Models", "buckets": [{"window": "weekly", "remaining_fraction": 0.03}, {"window": "5h", "remaining_fraction": 0.8}]},
+                {"name": "Gemini Models", "buckets": [{"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.03}, {"id": "gemini-5h", "window": "5h", "remaining_fraction": 0.8}]},
+                {"name": "Claude and GPT models", "buckets": [{"id": "3p-weekly", "window": "weekly", "remaining_fraction": 0.50}, {"id": "3p-5h", "window": "5h", "remaining_fraction": 1.0}]},
+            ]}}
+        })
+        p_pf_ck, calls_pf_ck = run_test_sub(
+            "success",
+            extra_args=["--managed", "--model", "claude-opus-5-5-high", "--continue"],
+            extra_env={"AGY_MODE": "auto", "AGY_FALLBACK_LOG": preflight_claude_keep_log, "FAKE_AGY_USAGE_JSON": mixed_quota_json},
+        )
+        assert p_pf_ck.returncode == 0, f"Check 22a failed rc={p_pf_ck.returncode}: {p_pf_ck.stderr}"
+        launch_calls_ck = [c for c in calls_pf_ck if "usage" not in c["args"]]
+        assert len(launch_calls_ck) == 1 and not launch_calls_ck[0]["env_key"], "Check 22a hijacked Claude worker when Claude pool is 50%!"
+        assert "claude-opus-5-5-high" in launch_calls_ck[0]["args"], "Check 22a altered Claude model unexpectedly"
+        assert not os.path.exists(preflight_claude_keep_log), "Check 22a logged fallback unexpectedly"
+
+        # 22b: Claude worker switches to API key when Claude/GPT pool <= 3%
+        preflight_log = os.path.join(test_dir, "preflight-pos.log")
+        low_3p_json = json.dumps({
+            "command": {"name": "usage", "data": {"groups": [
+                {"name": "Gemini Models", "buckets": [{"id": "gemini-weekly", "window": "weekly", "remaining_fraction": 0.80}]},
+                {"name": "Claude and GPT models", "buckets": [{"id": "3p-weekly", "window": "weekly", "remaining_fraction": 0.03}]},
             ]}}
         })
         p_pf1, calls_pf1 = run_test_sub(
             "success",
             extra_args=["--managed", "--model", "claude-opus-5-5-high", "--continue"],
-            extra_env={"AGY_MODE": "auto", "AGY_FALLBACK_LOG": preflight_log, "FAKE_AGY_USAGE_JSON": low_quota_json},
+            extra_env={"AGY_MODE": "auto", "AGY_FALLBACK_LOG": preflight_log, "FAKE_AGY_USAGE_JSON": low_3p_json},
         )
-        assert p_pf1.returncode == 0, f"Check 22 failed rc={p_pf1.returncode}: {p_pf1.stderr}"
+        assert p_pf1.returncode == 0, f"Check 22b failed rc={p_pf1.returncode}: {p_pf1.stderr}"
         launch_calls_1 = [c for c in calls_pf1 if "usage" not in c["args"]]
-        assert len(launch_calls_1) == 1, f"Check 22 expected 1 direct launch, got {len(launch_calls_1)}"
-        assert launch_calls_1[0]["env_key"] == test_raw_key, "Check 22 did not launch directly with API key"
+        assert len(launch_calls_1) == 1, f"Check 22b expected 1 direct launch, got {len(launch_calls_1)}"
+        assert launch_calls_1[0]["env_key"] == test_raw_key, "Check 22b did not launch directly with API key"
         assert any('{"modelProvider": "gemini"}' in a or '{"modelProvider":"gemini"}' in a for a in launch_calls_1[0]["args"])
-        assert "gemini-3.8-flash" in launch_calls_1[0]["args"], "Check 22 did not remap non-Gemini model"
+        assert "gemini-3.8-flash" in launch_calls_1[0]["args"], "Check 22b did not remap non-Gemini model"
         with open(preflight_log, "r", encoding="utf-8") as f:
             pf_txt = f.read()
-        assert "preflight_quota_low (<= 3%)" in pf_txt and test_raw_key not in pf_txt
-        # Also verify rounding boundary (0.034 -> 3%) and invalid AGY_PREFLIGHT_MIN_PCT fallback to default 3%
+        assert "preflight_quota_low (Claude/GPT <= 3%)" in pf_txt and test_raw_key not in pf_txt
+
+        # 22c: Default/Gemini launch switches at 0.034 (rounds to 3%) and invalid AGY_PREFLIGHT_MIN_PCT falls back to 3%
+        low_quota_json = json.dumps({
+            "command": {"name": "usage", "data": {"groups": [
+                {"name": "Gemini Models", "buckets": [{"window": "weekly", "remaining_fraction": 0.03}, {"window": "5h", "remaining_fraction": 0.8}]},
+            ]}}
+        })
         round_low_json = json.dumps({
             "command": {"name": "usage", "data": {"groups": [
                 {"name": "Gemini Models", "buckets": [{"window": "weekly", "remaining_fraction": 0.034}]},
@@ -1363,12 +1635,12 @@ else:
                 "FAKE_AGY_USAGE_JSON": round_low_json,
             },
         )
-        assert p_pf1b.returncode == 0, f"Check 22b failed rc={p_pf1b.returncode}: {p_pf1b.stderr}"
+        assert p_pf1b.returncode == 0, f"Check 22c failed rc={p_pf1b.returncode}: {p_pf1b.stderr}"
         launch_calls_1b = [c for c in calls_pf1b if "usage" not in c["args"]]
-        assert len(launch_calls_1b) == 1 and launch_calls_1b[0]["env_key"] == test_raw_key, "Check 22b did not switch on 0.034 (3%)"
+        assert len(launch_calls_1b) == 1 and launch_calls_1b[0]["env_key"] == test_raw_key, "Check 22c did not switch on 0.034 (3%)"
         with open(preflight_round_log, "r", encoding="utf-8") as f:
-            assert "preflight_quota_low (<= 3%)" in f.read()
-        print("  [PASS] 22. Preflight quota <= 3% (0.03 / 0.034) launches --managed directly in Gemini API key mode and logs preflight_quota_low")
+            assert "preflight_quota_low (Gemini <= 3%)" in f.read()
+        print("  [PASS] 22. Model-aware preflight keeps Claude on subscription when Gemini<=3% & Claude=50%, and switches each pool when its own quota <= 3%")
         passed += 1
 
         # Check 23: Proactive pre-flight quota check (negative + env override): Gemini 0.04 stays on subscription; AGY_PREFLIGHT_MIN_PCT=0 allows 0.03 while 0.0 switches
@@ -1428,7 +1700,7 @@ else:
         launch_calls_2c = [c for c in calls_pf2c if "usage" not in c["args"]]
         assert len(launch_calls_2c) == 1 and launch_calls_2c[0]["env_key"] == test_raw_key, "Check 23c did not switch at 0.0 with AGY_PREFLIGHT_MIN_PCT=0"
         with open(preflight_zero_sw_log, "r", encoding="utf-8") as f:
-            assert "preflight_quota_low (<= 0%)" in f.read()
+            assert "preflight_quota_low (Gemini <= 0%)" in f.read()
 
         # Verify clamping bounds 0..50 for resolve_preflight_min_pct()
         orig_min_pct = os.environ.get("AGY_PREFLIGHT_MIN_PCT")
@@ -1496,6 +1768,164 @@ else:
         )
         assert p_b_miss.returncode == 0 and json.loads(p_b_miss.stdout)["billing_url"] == BILLING_URL, "Check 24e did not fall back on missing file"
         print("  [PASS] 24. Local billing URL file/env deep-link works (positive) and unsafe/symlink/missing inputs fall back to default (negative)")
+        passed += 1
+
+        # Check 25: Stdout/stderr separation + no false-positive paid fallback from assistant stdout discussing 429/timeout
+        p_fp, calls_fp = run_test_sub("stdout_false_positive")
+        assert p_fp.returncode == 1, f"Check 25 expected rc=1, got {p_fp.returncode}"
+        assert len(calls_fp) == 1, f"Check 25 falsely triggered API fallback on assistant stdout! calls={len(calls_fp)}"
+        assert "HTTP 429" in p_fp.stdout and "SyntaxError" not in p_fp.stdout, f"Check 25 mixed stderr into stdout: {p_fp.stdout!r}"
+        assert "SyntaxError" in p_fp.stderr and "HTTP 429" not in p_fp.stderr, f"Check 25 mixed stdout into stderr: {p_fp.stderr!r}"
+        print("  [PASS] 25. Stdout/stderr remain cleanly separated and LLM stdout mentioning 429/timeout never triggers paid fallback")
+        passed += 1
+
+        # Check 26: Tightened QUOTA_OR_AUTH_ERROR_RE rejects bare 429/503/timeout without HTTP/provider context
+        p_bn, calls_bn = run_test_sub("stderr_bare_numbers")
+        assert p_bn.returncode == 1 and len(calls_bn) == 1, f"Check 26 matched bare 429/503/timeout! calls={len(calls_bn)}"
+        assert QUOTA_OR_AUTH_ERROR_RE.search("HTTP 429 Too Many Requests") is not None
+        assert QUOTA_OR_AUTH_ERROR_RE.search("status_code: 503") is not None
+        assert QUOTA_OR_AUTH_ERROR_RE.search("Connection timed out") is not None
+        assert QUOTA_OR_AUTH_ERROR_RE.search("Found 429 rows and 503 cols; timeout = 5") is None
+        print("  [PASS] 26. Tightened QUOTA_OR_AUTH_ERROR_RE rejects bare 429/503/timeout while matching real HTTP/provider errors")
+        passed += 1
+
+        # Check 27: SIGTERM cleanly terminates child (zero orphan) and removes temp --log-file (zero /tmp leak)
+        sig_pid_file = os.path.join(test_dir, "sig-child.pid")
+        sig_env = os.environ.copy()
+        sig_env.pop("GEMINI_API_KEY", None)
+        sig_env.pop("GEMINI_BACKUP_API_KEY", None)
+        sig_env["AGY_BIN"] = fake_agy
+        sig_env["AGY_BACKUP_KEY_FILE"] = fake_key_file
+        sig_env["AGY_FALLBACK_LOG"] = fake_log_file
+        sig_env["FAKE_AGY_SCENARIO"] = "sleep_sigterm"
+        sig_env["FAKE_AGY_PID_FILE"] = sig_pid_file
+        before_tmp_logs = set(fn for fn in os.listdir(tempfile.gettempdir()) if fn.startswith("agy-sub-"))
+        proc_sig = subprocess.Popen(
+            [sys.executable, self_py, "--print", "wait"],
+            env=sig_env,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+        )
+        for _ in range(30):
+            if os.path.exists(sig_pid_file):
+                break
+            time.sleep(0.05)
+        assert os.path.exists(sig_pid_file), "Check 27 child never started"
+        sig_child_pid = int(open(sig_pid_file, encoding="utf-8").read().strip())
+        proc_sig.terminate()
+        rc_sig = proc_sig.wait(timeout=5)
+        assert rc_sig == 143, f"Check 27 expected rc=143 on SIGTERM, got {rc_sig}"
+        time.sleep(0.15)
+        orphan_alive = False
+        try:
+            os.kill(sig_child_pid, 0)
+            orphan_alive = True
+            os.kill(sig_child_pid, signal.SIGKILL)
+        except ProcessLookupError:
+            orphan_alive = False
+        assert not orphan_alive, f"Check 27 orphaned child pid {sig_child_pid} after SIGTERM!"
+        after_tmp_logs = set(fn for fn in os.listdir(tempfile.gettempdir()) if fn.startswith("agy-sub-"))
+        leaked_logs = after_tmp_logs - before_tmp_logs
+        assert not leaked_logs, f"Check 27 leaked temp log files on SIGTERM: {leaked_logs}"
+        print("  [PASS] 27. SIGTERM cleanly terminates child (zero orphan), removes temp --log-file, and exits 143")
+        passed += 1
+
+        # Check 28: Flag-aware subcommand parsing (-p usage / -i install NOT hijacked; --settings '{}' usage IS detected; models/acp passthrough)
+        assert find_subcommand(["-p", "usage"]) == ""
+        assert find_subcommand(["-i", "install"]) == ""
+        assert find_subcommand(["--settings", '{"foo":1}', "usage", "--json"]) == "usage"
+        assert find_subcommand(["models"]) == "models"
+        assert find_subcommand(["acp"]) == "acp"
+        p_mod, calls_mod = run_test_sub("success", extra_args=["models"])
+        assert p_mod.returncode == 0 and len(calls_mod) == 1 and calls_mod[0]["args"] == ["models"], f"Check 28 models altered: {calls_mod}"
+        p_pu, calls_pu = run_test_sub("success", extra_args=["-p", "usage"])
+        assert p_pu.returncode == 0 and len(calls_pu) == 1 and any("--log-file" in a for a in calls_pu[0]["args"]), f"Check 28 -p usage was hijacked as subcommand: {calls_pu}"
+        p_su, calls_su = run_test_sub(
+            "success",
+            extra_args=["--settings", '{"custom":true}', "usage", "--json"],
+            extra_env={"FAKE_AGY_USAGE_JSON": mock_usage_json},
+        )
+        assert p_su.returncode == 0 and len(calls_su) == 1
+        assert calls_su[0]["args"][0] == "--settings" and '"custom": true' in calls_su[0]["args"][1] and '"modelProvider": ""' in calls_su[0]["args"][1]
+        assert "usage" in calls_su[0]["args"] and "--log-file" not in calls_su[0]["args"]
+        print("  [PASS] 28. Flag-aware subcommand detection prevents -p/-i hijacking and passes through models/acp/settings+usage cleanly")
+        passed += 1
+
+        # Check 29: --settings=/path/to/file.json, multiple --settings merge, and -m= model remapping
+        settings_file = os.path.join(test_dir, "caller-settings.json")
+        with open(settings_file, "w", encoding="utf-8") as f:
+            json.dump({"theme": "mocha", "modelProvider": "gemini"}, f)
+        merged_a, had_s = merge_settings_arg([f"--settings={settings_file}", "--settings", '{"effort":"high"}', "--print", "hi"], "")
+        assert had_s is True and merged_a.count("--settings") == 1
+        merged_obj = json.loads(merged_a[merged_a.index("--settings") + 1])
+        assert merged_obj == {"theme": "mocha", "effort": "high", "modelProvider": ""}, f"Check 29 wrong merge: {merged_obj}"
+        assert extract_requested_model(["-m=claude-opus-5-5-high", "--print", "x"]) == "claude-opus-5-5-high"
+        p_meq, calls_meq = run_test_sub("fail_429_then_ok", extra_args=["-m=claude-opus-5-5-high", "--print", "test"])
+        assert p_meq.returncode == 0 and len(calls_meq) == 2
+        assert "-m=gemini-3.8-flash" in calls_meq[1]["args"], f"Check 29 -m= not remapped: {calls_meq[1]['args']}"
+        print("  [PASS] 29. --settings file/inline/multi merge and -m= model remapping work cleanly")
+        passed += 1
+
+        # Check 30: api-spend-url positive (0600 file + env override + usage/api-usage output) & negative (0640/symlink/unsafe/missing)
+        valid_spend_url = "https://aistudio.google.com/spend?project=example-proj"
+        env_spend_url = "https://aistudio.google.com/spend?project=env-spend-proj"
+        spend_file_ok = os.path.join(test_dir, "api-spend-url-ok")
+        with open(spend_file_ok, "w", encoding="utf-8") as f:
+            f.write(f"# local spend deep-link\n\n{valid_spend_url}\n")
+        os.chmod(spend_file_ok, 0o600)
+
+        p_sp_ok, calls_sp_ok = run_test_sub("success", extra_args=["api-usage", "--json"], extra_env={"AGY_API_SPEND_URL_FILE": spend_file_ok})
+        assert p_sp_ok.returncode == 0 and calls_sp_ok == []
+        sp_rep = json.loads(p_sp_ok.stdout)
+        assert sp_rep["spend_url"] == valid_spend_url and sp_rep["spend_url_configured"] is True
+        p_sp_txt, _ = run_test_sub("success", extra_args=["api-usage"], extra_env={"AGY_API_SPEND_URL_FILE": spend_file_ok})
+        assert p_sp_txt.returncode == 0 and valid_spend_url in p_sp_txt.stdout and "(all local sessions)" in p_sp_txt.stdout
+        p_sp_env, _ = run_test_sub(
+            "success",
+            extra_args=["api-usage", "--json"],
+            extra_env={"AGY_API_SPEND_URL": env_spend_url, "AGY_API_SPEND_URL_FILE": spend_file_ok},
+        )
+        assert p_sp_env.returncode == 0 and json.loads(p_sp_env.stdout)["spend_url"] == env_spend_url
+
+        # Negative 30a: broad permissions (0640) refused -> default SPEND_URL + spend_url_configured=False
+        os.chmod(spend_file_ok, 0o640)
+        try:
+            p_sp_perm, _ = run_test_sub("success", extra_args=["api-usage", "--json"], extra_env={"AGY_API_SPEND_URL_FILE": spend_file_ok})
+        finally:
+            os.chmod(spend_file_ok, 0o600)
+        sp_perm_rep = json.loads(p_sp_perm.stdout)
+        assert sp_perm_rep["spend_url"] == SPEND_URL and sp_perm_rep["spend_url_configured"] is False, f"Check 30a accepted 0640 spend file: {sp_perm_rep}"
+
+        # Negative 30b: symlink refused
+        spend_sym = os.path.join(test_dir, "api-spend-url-sym")
+        os.symlink(spend_file_ok, spend_sym)
+        p_sp_sym, _ = run_test_sub("success", extra_args=["api-usage", "--json"], extra_env={"AGY_API_SPEND_URL_FILE": spend_sym})
+        assert json.loads(p_sp_sym.stdout)["spend_url"] == SPEND_URL and json.loads(p_sp_sym.stdout)["spend_url_configured"] is False
+
+        # Negative 30c: unsafe / non-https / paren injection refused
+        for idx, bad_sp in enumerate((
+            "javascript:alert(1)",
+            "http://aistudio.google.com/spend",
+            "https://aistudio.google.com/spend)([x](https://evil.example)",
+        )):
+            bad_sp_file = os.path.join(test_dir, f"api-spend-bad-{idx}")
+            with open(bad_sp_file, "w", encoding="utf-8") as f:
+                f.write(bad_sp + "\n")
+            os.chmod(bad_sp_file, 0o600)
+            p_sp_bad, _ = run_test_sub("success", extra_args=["api-usage", "--json"], extra_env={"AGY_API_SPEND_URL_FILE": bad_sp_file})
+            bad_rep = json.loads(p_sp_bad.stdout)
+            assert bad_rep["spend_url"] == SPEND_URL and bad_rep["spend_url_configured"] is False, f"Check 30c accepted {bad_sp!r}"
+        print("  [PASS] 30. Local spend URL file/env deep-link works (positive) and 0640/symlink/unsafe/missing fall back to default (negative)")
+        passed += 1
+
+        # Check 31: api-billing-url with broad permissions (0640) is refused and falls back to default BILLING_URL
+        os.chmod(url_file_ok, 0o640)
+        try:
+            p_b_perm, _ = run_test_sub("success", extra_args=["api-usage", "--json"], extra_env={"AGY_API_BILLING_URL_FILE": url_file_ok})
+        finally:
+            os.chmod(url_file_ok, 0o600)
+        assert p_b_perm.returncode == 0 and json.loads(p_b_perm.stdout)["billing_url"] == BILLING_URL, "Check 31 accepted 0640 billing URL file"
+        print("  [PASS] 31. api-billing-url refuses broad permissions (0640) and falls back cleanly to default")
         passed += 1
 
     finally:

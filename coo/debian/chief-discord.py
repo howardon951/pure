@@ -3637,18 +3637,41 @@ def build_debug_embed(cfg, runtime_state=None, error_lines_override=None):
     }
 
 
+def _resolve_agy_safe_bin():
+    """Locate agy-safe reliably even under stripped systemd PATH (no ~/.local/bin)."""
+    cand = shutil.which("agy-safe")
+    if cand:
+        return cand
+    for fallback in (
+        os.path.expanduser("~/.config/debian/agy-safe"),
+        os.path.expanduser("~/.local/bin/agy-safe"),
+        "/usr/local/bin/agy-safe",
+    ):
+        if os.path.isfile(fallback) and os.access(fallback, os.X_OK):
+            return fallback
+    return None
+
+
+def _sanitize_https_url(raw, default):
+    """Return strict clickable https:// URL (no whitespace, backticks, parens, or scheme injection), else default."""
+    s = str(raw or "").strip().strip("`<>")
+    if not s:
+        return default
+    if not s.startswith("https://"):
+        if "://" in s or ":" in s.split("/", 1)[0]:
+            return default
+        s = "https://" + s.lstrip("/")
+    if any(ch.isspace() or ord(ch) < 32 or ch in "`()<>\"'" for ch in s):
+        return default
+    host = s[len("https://"):].split("/", 1)[0].split("?", 1)[0]
+    if not host or "." not in host:
+        return default
+    return s
+
+
 def fetch_agy_api_usage_json(timeout=5):
     """Execute `agy-safe api-usage --json` (zero shell=True) and return parsed dict or None."""
-    agy_safe_bin = shutil.which("agy-safe")
-    if not agy_safe_bin:
-        for cand in (
-            os.path.expanduser("~/.local/bin/agy-safe"),
-            os.path.expanduser("~/.config/debian/agy-safe"),
-            "/usr/local/bin/agy-safe",
-        ):
-            if os.path.isfile(cand) and os.access(cand, os.X_OK):
-                agy_safe_bin = cand
-                break
+    agy_safe_bin = _resolve_agy_safe_bin()
     if not agy_safe_bin:
         return None
     try:
@@ -3667,7 +3690,28 @@ def fetch_agy_api_usage_json(timeout=5):
 
 
 def fetch_agy_usage_json(timeout=12):
-    """Execute `agy usage --json` (zero shell=True) and return parsed JSON dict."""
+    """Execute `agy-safe usage --json` (single-process preferred, zero shell=True) with direct `agy` fallback."""
+    sub_env = os.environ.copy()
+    sub_env.pop("GEMINI_API_KEY", None)
+    sub_env.pop("GEMINI_BACKUP_API_KEY", None)
+
+    agy_safe_bin = _resolve_agy_safe_bin()
+    if agy_safe_bin:
+        try:
+            r_safe = subprocess.run(
+                [agy_safe_bin, "usage", "--json"],
+                env=sub_env,
+                capture_output=True,
+                text=True,
+                timeout=timeout,
+            )
+            if r_safe.returncode == 0 and (r_safe.stdout or "").strip():
+                parsed_safe = json.loads(r_safe.stdout)
+                if isinstance(parsed_safe, dict):
+                    return parsed_safe
+        except Exception:
+            pass
+
     agy_bin = shutil.which("agy")
     if not agy_bin:
         for cand in (os.path.expanduser("~/.local/bin/agy"), "/usr/local/bin/agy"):
@@ -3678,6 +3722,7 @@ def fetch_agy_usage_json(timeout=12):
         raise RuntimeError("agy binary not found in PATH or ~/.local/bin/agy")
     r = subprocess.run(
         [agy_bin, "--settings", "{\"modelProvider\":\"\"}", "usage", "--json"],
+        env=sub_env,
         capture_output=True,
         text=True,
         timeout=timeout,
@@ -3799,17 +3844,18 @@ def build_usage_embed(usage_fn=None, api_usage_fn=None):
             in_txt = _fmt_compact_tokens(loc.get("input_tokens"))
             cache_txt = _fmt_compact_tokens(loc.get("cache_read_tokens"))
             out_txt = _fmt_compact_tokens(loc.get("output_tokens"))
-            billing_raw = str(api_usage.get("billing_url") or "").strip().strip("`<>")
-            if not billing_raw:
-                billing_url = "https://aistudio.google.com/usage"
-            elif re.match(r"^https?://", billing_raw):
-                billing_url = billing_raw
-            else:
-                billing_url = "https://" + billing_raw.lstrip("/")
+            billing_url = _sanitize_https_url(
+                api_usage.get("billing_url"),
+                "https://aistudio.google.com/usage",
+            )
+            spend_url = _sanitize_https_url(
+                api_usage.get("spend_url"),
+                "https://aistudio.google.com/spend",
+            )
             api_lines = [
                 f"備援金鑰：{key_lbl} · 備援觸發：{fb_cnt} 次",
-                f"本機 24h：輸入 {in_txt} · 快取 {cache_txt} · 輸出 {out_txt}",
-                f"帳單：[AI Studio 用量頁]({billing_url})",
+                f"本機 24h（全階段）：輸入 {in_txt} · 快取 {cache_txt} · 輸出 {out_txt}",
+                f"帳單：[AI Studio 用量]({billing_url}) · [消費與餘額]({spend_url})",
             ]
             fields.append({
                 "name": "Gemini API 備援與本機 24h 實測",
@@ -7793,14 +7839,16 @@ def cmd_selftest():
         err_emb_2 = build_usage_embed(usage_fn=lambda: {"broken": True})
         assert err_emb_2["color"] == EMBED_COLOR_PINK and "查詢失敗" in err_emb_2["title"]
 
-        # Positive 20d: build_usage_embed with api_usage renders Gemini API telemetry field (clickable URL, zero backticks, zero emojis, zero orange)
+        # Positive 20d: build_usage_embed with api_usage renders Gemini API telemetry field (clickable Usage + Spend URLs, zero backticks, zero emojis, zero orange)
         api_pos_emb = build_usage_embed(
             usage_fn=lambda: mock_usage_sample,
             api_usage_fn=lambda: {
                 "backup_key_configured": True,
                 "fallback_attempts": 2,
                 "local_24h_tokens": {"input_tokens": 1_250_000, "cache_read_tokens": 420_000, "output_tokens": 18_500, "steps": 33},
-                "billing_url": "https://aistudio.google.com/usage",
+                "billing_url": "https://aistudio.google.com/usage?project=example-proj",
+                "spend_url": "https://aistudio.google.com/spend?project=example-proj",
+                "spend_url_configured": True,
             },
         )
         assert api_pos_emb["color"] != FORBIDDEN_ORANGE_COLOR
@@ -7810,22 +7858,19 @@ def cmd_selftest():
             "Gemini API 備援與本機 24h 實測",
             "已就緒 (0600)",
             "2 次",
+            "本機 24h（全階段）",
             "輸入 1.2M",
             "快取 420.0K",
             "輸出 18.5K",
-            "帳單：[AI Studio 用量頁](https://aistudio.google.com/usage)",
-            "https://aistudio.google.com/usage",
+            "帳單：[AI Studio 用量](https://aistudio.google.com/usage?project=example-proj) · [消費與餘額](https://aistudio.google.com/spend?project=example-proj)",
         ):
             assert must_have in api_pos_dump, f"missing '{must_have}' in api_usage embed: {api_pos_dump}"
-        assert re.search(r"(?:\[[^\]]+\]\(https://aistudio\.google\.com/usage\)|(?<!`)https://aistudio\.google\.com/usage)", api_field_val), (
-            f"billing URL not clickable in api_usage field: {api_field_val}"
-        )
         assert "`https://" not in api_field_val and "`http://" not in api_field_val, (
             f"backtick-wrapped URL leaked into api_usage field: {api_field_val}"
         )
         assert not _has_button_emoji(api_pos_dump), f"emoji leaked into api_usage embed: {api_pos_dump}"
 
-        # Negative 20d-url: backticked or scheme-less billing_url is normalized to clickable https:// without backticks
+        # Negative 20d-url: backticked/scheme-less URLs normalize cleanly; unsafe/non-https/Markdown-injection URLs fall back to safe HTTPS defaults
         api_norm_emb = build_usage_embed(
             usage_fn=lambda: mock_usage_sample,
             api_usage_fn=lambda: {
@@ -7833,13 +7878,28 @@ def cmd_selftest():
                 "fallback_attempts": 0,
                 "local_24h_tokens": {},
                 "billing_url": "`aistudio.google.com/usage`",
+                "spend_url": "javascript:alert(1)",
             },
         )
         api_norm_val = next(f["value"] for f in api_norm_emb["fields"] if f["name"] == "Gemini API 備援與本機 24h 實測")
-        assert "帳單：[AI Studio 用量頁](https://aistudio.google.com/usage)" in api_norm_val, (
-            f"scheme-less/backticked billing_url not normalized: {api_norm_val}"
+        assert "帳單：[AI Studio 用量](https://aistudio.google.com/usage) · [消費與餘額](https://aistudio.google.com/spend)" in api_norm_val, (
+            f"URL sanitization failed: {api_norm_val}"
         )
         assert "`https://" not in api_norm_val and "`aistudio" not in api_norm_val, f"backticks leaked: {api_norm_val}"
+        assert _sanitize_https_url("http://aistudio.google.com/spend", "https://aistudio.google.com/spend") == "https://aistudio.google.com/spend"
+        assert _sanitize_https_url("https://aistudio.google.com/spend)([x](https://evil.example)", "https://aistudio.google.com/spend") == "https://aistudio.google.com/spend"
+        # Stripped-PATH resolution check: _resolve_agy_safe_bin() still finds agy-safe without ~/.local/bin on PATH
+        _orig_path_20 = os.environ.get("PATH")
+        try:
+            os.environ["PATH"] = "/usr/local/sbin:/usr/local/bin:/usr/sbin:/usr/bin:/sbin:/bin"
+            _resolved_safe = _resolve_agy_safe_bin()
+            if os.path.isfile(os.path.expanduser("~/.config/debian/agy-safe")) or os.path.isfile(os.path.expanduser("~/.local/bin/agy-safe")):
+                assert _resolved_safe and os.access(_resolved_safe, os.X_OK), f"failed to resolve agy-safe under stripped PATH: {_resolved_safe}"
+        finally:
+            if _orig_path_20 is None:
+                os.environ.pop("PATH", None)
+            else:
+                os.environ["PATH"] = _orig_path_20
 
         # Negative 20e: failing or None api_usage_fn gracefully omits telemetry field without breaking subscription embed
         for bad_api_fn in (lambda: None, lambda: (_ for _ in ()).throw(RuntimeError("api-usage unavailable"))):

@@ -589,26 +589,35 @@ def is_ai_pane_fast(cmd, title, prev_known):
 
 
 def build_descendant_ai_map(pane_pids):
-    """Single ps call mapping pane_pid -> detected AI CLI among descendants (catches agy inside bash -lc)."""
+    """Single ps call mapping pane_pid -> detected AI CLI among descendants (catches agy/agy-safe inside bash/python3)."""
     result = {}
     if not pane_pids:
         return result
     try:
-        r = subprocess.run(["ps", "-eo", "pid=,ppid=,comm="], capture_output=True, text=True, timeout=1.5)
+        r = subprocess.run(["ps", "-eo", "pid=,ppid=,comm=,args="], capture_output=True, text=True, timeout=1.5)
         if r.returncode != 0:
             return result
     except Exception:
         return result
 
     children = {}
-    comms = {}
+    detected = {}
+    wrapper_comms = {"python", "python3", "node", "bash", "sh", "env"}
     for ln in r.stdout.splitlines():
-        parts = ln.strip().split(None, 2)
+        parts = ln.strip().split(None, 3)
         if len(parts) < 3:
             continue
         pid, ppid, comm = parts[0], parts[1], parts[2].strip().lower()
+        args_str = parts[3].lower() if len(parts) >= 4 else ""
         children.setdefault(ppid, []).append(pid)
-        comms[pid] = comm
+        if comm in AI_CMDS:
+            detected[pid] = comm
+        elif comm in wrapper_comms and args_str:
+            for tok in args_str.split()[:4]:
+                base = os.path.basename(tok.strip("'\""))
+                if base in AI_CMDS:
+                    detected[pid] = base
+                    break
 
     for root_pid in pane_pids:
         if not root_pid:
@@ -618,10 +627,11 @@ def build_descendant_ai_map(pane_pids):
         found = ""
         while stack:
             cur = stack.pop()
-            c = comms.get(cur, "")
-            if c in AI_CMDS:
+            c = detected.get(cur, "")
+            if c:
                 found = c
-                break
+                if c != "agy-safe":
+                    break
             for ch in children.get(cur, ()):
                 if ch not in seen:
                     seen.add(ch)

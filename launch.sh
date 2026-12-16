@@ -40,6 +40,8 @@ pack_assistant_memory() {
   [ -f "$HOME/.local/state/tmux-ai/usage.log" ] && items+=(".local/state/tmux-ai/usage.log")
   [ -f "$HOME/.config/pure/fleet-hosts.tsv" ] && items+=(".config/pure/fleet-hosts.tsv")
   [ -f "$HOME/.config/pure/gemini-api.env" ] && items+=(".config/pure/gemini-api.env")
+  [ -f "$HOME/.config/pure/api-billing-url" ] && items+=(".config/pure/api-billing-url")
+  [ -f "$HOME/.config/pure/api-spend-url" ] && items+=(".config/pure/api-spend-url")
   [ -e "$HOME/.gemini/config/plugins/syuan-core/rules/VOICE.local.md" ] && items+=(".gemini/config/plugins/syuan-core/rules/VOICE.local.md")
   if [ "${#items[@]}" -eq 0 ]; then
     echo "[pure] 找不到可備份的記憶檔（~/.local/state/assistant 或 usage.log）。" >&2

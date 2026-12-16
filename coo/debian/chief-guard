@@ -29,6 +29,14 @@ fi
 
 AGY_CMD="${CHIEF_GUARD_AGY_CMD:-$(command -v agy-safe || command -v agy || true)}"
 if [[ -z "$AGY_CMD" ]]; then
+  for _cand in "$HOME/.local/bin/agy-safe" "$HOME/.config/debian/agy-safe" "$HOME/.local/bin/agy" /usr/local/bin/agy; do
+    if [[ -x "$_cand" ]]; then
+      AGY_CMD="$_cand"
+      break
+    fi
+  done
+fi
+if [[ -z "$AGY_CMD" ]]; then
   printf '\n[chief-guard] agy/agy-safe not found in PATH. Dropping to shell.\n'
   if [[ "${CHIEF_GUARD_NO_SHELL:-0}" == "1" ]]; then
     exit 1
@@ -104,8 +112,12 @@ while true; do
   if (( RAPID_EXITS >= MAX_RAPID_EXITS )); then
     MSG="[chief-guard] Circuit breaker tripped: Chief exited rapidly ${RAPID_EXITS}x consecutively (threshold <${RAPID_THRESHOLD}s, last rc=${RC}). Stopping auto-resume loop."
     printf '\n%s\n' "$MSG"
-    mkdir -p "$(dirname "$ERR_LOG")" 2>/dev/null || true
-    printf '%s %s\n' "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" "$MSG" >> "$ERR_LOG" 2>/dev/null || true
+    mkdir -p -m 700 "$(dirname "$ERR_LOG")" 2>/dev/null || true
+    (
+      umask 077
+      printf '%s %s\n' "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" "$MSG" >> "$ERR_LOG"
+      chmod 600 "$ERR_LOG" 2>/dev/null || true
+    ) 2>/dev/null || true
     if [[ "${CHIEF_GUARD_NO_SHELL:-0}" == "1" ]]; then
       exit 1
     fi
@@ -113,6 +125,9 @@ while true; do
   fi
 
   read -r -a BACKOFF_ARR <<< "$BACKOFF_SCHEDULE"
+  if (( ${#BACKOFF_ARR[@]} == 0 )); then
+    BACKOFF_ARR=(3)
+  fi
   BACKOFF_IDX=$(( RAPID_EXITS - 1 ))
   if (( BACKOFF_IDX < 0 )); then
     BACKOFF_IDX=0
