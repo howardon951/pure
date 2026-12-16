@@ -1332,9 +1332,9 @@ def cmd_clear_errors():
 def build_dispatch_inner(cli_l, prompt_s):
     if cli_l in ("agy", "agy-safe"):
         return (
-            f"if command -v agy-safe >/dev/null 2>&1; then agy-safe --dangerously-skip-permissions -i {shlex.quote(prompt_s)}; elif command -v agy >/dev/null 2>&1; then agy --dangerously-skip-permissions -i {shlex.quote(prompt_s)}; fi; exec bash -l"
+            f"if command -v agy-safe >/dev/null 2>&1; then agy-safe --managed -i {shlex.quote(prompt_s)}; elif command -v agy >/dev/null 2>&1; then agy --dangerously-skip-permissions -i {shlex.quote(prompt_s)}; fi; exec bash -l"
             if prompt_s
-            else "if command -v agy-safe >/dev/null 2>&1; then agy-safe --dangerously-skip-permissions; elif command -v agy >/dev/null 2>&1; then agy --dangerously-skip-permissions; fi; exec bash -l"
+            else "if command -v agy-safe >/dev/null 2>&1; then agy-safe --managed; elif command -v agy >/dev/null 2>&1; then agy --dangerously-skip-permissions; fi; exec bash -l"
         )
     if cli_l == "claude":
         return (

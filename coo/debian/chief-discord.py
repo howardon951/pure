@@ -3637,6 +3637,35 @@ def build_debug_embed(cfg, runtime_state=None, error_lines_override=None):
     }
 
 
+def fetch_agy_api_usage_json(timeout=5):
+    """Execute `agy-safe api-usage --json` (zero shell=True) and return parsed dict or None."""
+    agy_safe_bin = shutil.which("agy-safe")
+    if not agy_safe_bin:
+        for cand in (
+            os.path.expanduser("~/.local/bin/agy-safe"),
+            os.path.expanduser("~/.config/debian/agy-safe"),
+            "/usr/local/bin/agy-safe",
+        ):
+            if os.path.isfile(cand) and os.access(cand, os.X_OK):
+                agy_safe_bin = cand
+                break
+    if not agy_safe_bin:
+        return None
+    try:
+        r = subprocess.run(
+            [agy_safe_bin, "api-usage", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        if r.returncode != 0 or not (r.stdout or "").strip():
+            return None
+        parsed = json.loads(r.stdout)
+        return parsed if isinstance(parsed, dict) else None
+    except Exception:
+        return None
+
+
 def fetch_agy_usage_json(timeout=12):
     """Execute `agy usage --json` (zero shell=True) and return parsed JSON dict."""
     agy_bin = shutil.which("agy")
@@ -3659,7 +3688,12 @@ def fetch_agy_usage_json(timeout=12):
     raw = (r.stdout or "").strip()
     if not raw:
         raise RuntimeError("agy usage returned empty output")
-    return json.loads(raw)
+    data = json.loads(raw)
+    if isinstance(data, dict) and "api_usage" not in data:
+        api_rep = fetch_agy_api_usage_json(timeout=min(5, timeout))
+        if isinstance(api_rep, dict):
+            data["api_usage"] = api_rep
+    return data
 
 
 def _format_reset_taipei(reset_time):
@@ -3685,7 +3719,19 @@ def _usage_ascii_bar(frac, width=10):
     return "#" * filled + "-" * (width - filled)
 
 
-def build_usage_embed(usage_fn=None):
+def _fmt_compact_tokens(val):
+    try:
+        n = max(0, int(val or 0))
+    except (TypeError, ValueError):
+        n = 0
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.1f}M"
+    if n >= 1_000:
+        return f"{n / 1_000:.1f}K"
+    return str(n)
+
+
+def build_usage_embed(usage_fn=None, api_usage_fn=None):
     """Build cold Catppuccin Mocha Discord Embed for !usage / usage (ZERO emojis, ZERO orange)."""
     try:
         data = (usage_fn or fetch_agy_usage_json)()
@@ -3728,6 +3774,43 @@ def build_usage_embed(usage_fn=None):
 
         if not fields:
             raise ValueError("no usage buckets found")
+
+        # Best-effort Gemini API local telemetry field (gracefully omitted if unavailable/failing)
+        api_usage = None
+        if api_usage_fn is not None:
+            try:
+                cand = api_usage_fn()
+                if isinstance(cand, dict):
+                    api_usage = cand
+            except Exception:
+                api_usage = None
+        elif isinstance(data.get("api_usage"), dict):
+            api_usage = data["api_usage"]
+        elif usage_fn is None:
+            api_usage = fetch_agy_api_usage_json(timeout=5)
+
+        if isinstance(api_usage, dict):
+            key_lbl = "已就緒 (0600)" if api_usage.get("backup_key_configured") else "未設定"
+            try:
+                fb_cnt = max(0, int(api_usage.get("fallback_attempts") or 0))
+            except (TypeError, ValueError):
+                fb_cnt = 0
+            loc = api_usage.get("local_24h_tokens") if isinstance(api_usage.get("local_24h_tokens"), dict) else {}
+            in_txt = _fmt_compact_tokens(loc.get("input_tokens"))
+            cache_txt = _fmt_compact_tokens(loc.get("cache_read_tokens"))
+            out_txt = _fmt_compact_tokens(loc.get("output_tokens"))
+            billing_raw = str(api_usage.get("billing_url") or "https://aistudio.google.com/usage").strip()
+            billing_disp = re.sub(r"^https?://", "", billing_raw) or "aistudio.google.com/usage"
+            api_lines = [
+                f"備援金鑰：{key_lbl} · 備援觸發：{fb_cnt} 次",
+                f"本機 24h：輸入 {in_txt} · 快取 {cache_txt} · 輸出 {out_txt}",
+                f"帳單：{billing_disp}",
+            ]
+            fields.append({
+                "name": "Gemini API 備援與本機 24h 實測",
+                "value": "\n".join(_strip_button_emojis(ln) for ln in api_lines)[:1024],
+                "inline": False,
+            })
 
         if min_frac <= 0.15:
             color = EMBED_COLOR_PINK
@@ -7704,6 +7787,28 @@ def cmd_selftest():
         assert err_emb_1["color"] == EMBED_COLOR_PINK and fake_u_sec not in err_emb_1["description"] and "[REDACTED" in err_emb_1["description"]
         err_emb_2 = build_usage_embed(usage_fn=lambda: {"broken": True})
         assert err_emb_2["color"] == EMBED_COLOR_PINK and "查詢失敗" in err_emb_2["title"]
+
+        # Positive 20d: build_usage_embed with api_usage renders Gemini API telemetry field (zero emojis, zero orange)
+        api_pos_emb = build_usage_embed(
+            usage_fn=lambda: mock_usage_sample,
+            api_usage_fn=lambda: {
+                "backup_key_configured": True,
+                "fallback_attempts": 2,
+                "local_24h_tokens": {"input_tokens": 1_250_000, "cache_read_tokens": 420_000, "output_tokens": 18_500, "steps": 33},
+                "billing_url": "https://aistudio.google.com/usage",
+            },
+        )
+        assert api_pos_emb["color"] != FORBIDDEN_ORANGE_COLOR
+        api_pos_dump = json.dumps(api_pos_emb, ensure_ascii=False)
+        for must_have in ("Gemini API 備援與本機 24h 實測", "已就緒 (0600)", "2 次", "輸入 1.2M", "快取 420.0K", "輸出 18.5K", "帳單：aistudio.google.com/usage"):
+            assert must_have in api_pos_dump, f"missing '{must_have}' in api_usage embed: {api_pos_dump}"
+        assert not _has_button_emoji(api_pos_dump), f"emoji leaked into api_usage embed: {api_pos_dump}"
+
+        # Negative 20e: failing or None api_usage_fn gracefully omits telemetry field without breaking subscription embed
+        for bad_api_fn in (lambda: None, lambda: (_ for _ in ()).throw(RuntimeError("api-usage unavailable"))):
+            api_neg_emb = build_usage_embed(usage_fn=lambda: mock_usage_sample, api_usage_fn=bad_api_fn)
+            assert api_neg_emb["title"] == "AI 額度狀態" and api_neg_emb["color"] != FORBIDDEN_ORANGE_COLOR
+            assert all(f["name"] != "Gemini API 備援與本機 24h 實測" for f in api_neg_emb["fields"])
 
         # 23. Zero-LLM Real-Time Progress Watcher (tmux + transcript extractors, spinner rotation, 2s change / 5s heartbeat, 429 backoff, no-clobber guard)
         import io as _io

@@ -112,7 +112,7 @@ def resolve_agy_bin() -> str:
     return "agy"
 
 
-def load_backup_api_key() -> str:
+def load_backup_api_key(silent: bool = False) -> str:
     """Load backup Gemini API key from environment or ~/.config/pure/gemini-api.env."""
     for env_var in ("GEMINI_API_KEY", "GEMINI_BACKUP_API_KEY"):
         val = os.environ.get(env_var, "").strip()
@@ -130,16 +130,19 @@ def load_backup_api_key() -> str:
     try:
         st = os.lstat(key_file)
         if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
-            print(f"[agy-safe] warning: backup key file is not a regular file: {key_file}", file=sys.stderr)
+            if not silent:
+                print(f"[agy-safe] warning: backup key file is not a regular file: {key_file}", file=sys.stderr)
             return ""
         if st.st_uid != os.getuid():
-            print(f"[agy-safe] warning: backup key file is not owned by the current user: {key_file}", file=sys.stderr)
+            if not silent:
+                print(f"[agy-safe] warning: backup key file is not owned by the current user: {key_file}", file=sys.stderr)
             return ""
         if (st.st_mode & 0o077) != 0:
-            print(
-                f"[agy-safe] warning: refusing backup key file with permissions broader than 0600 ({oct(st.st_mode)[-4:]})",
-                file=sys.stderr,
-            )
+            if not silent:
+                print(
+                    f"[agy-safe] warning: refusing backup key file with permissions broader than 0600 ({oct(st.st_mode)[-4:]})",
+                    file=sys.stderr,
+                )
             return ""
         with open(key_file, "r", encoding="utf-8", errors="replace") as f:
             for line in f:
@@ -157,7 +160,8 @@ def load_backup_api_key() -> str:
                     # Single raw key line
                     return line
     except Exception as e:
-        print(f"[agy-safe] warning: failed to read {key_file}: {e}", file=sys.stderr)
+        if not silent:
+            print(f"[agy-safe] warning: failed to read {key_file}: {e}", file=sys.stderr)
 
     return ""
 
@@ -355,8 +359,101 @@ def run_child(
     return rc, captured_str
 
 
-def api_usage_report(json_output=False):
-    """Report local fallback attempts without calling agy or any network API."""
+BILLING_URL = "https://aistudio.google.com/usage"
+
+
+def _safe_nonneg_int(val) -> int:
+    try:
+        n = int(val)
+        return n if n > 0 else 0
+    except (TypeError, ValueError):
+        return 0
+
+
+def _fmt_compact_tokens(n: int) -> str:
+    n = _safe_nonneg_int(n)
+    if n >= 1_000_000:
+        return f"{n / 1_000_000:.1f}M"
+    if n >= 1_000:
+        return f"{n / 1_000:.1f}K"
+    return str(n)
+
+
+def _parse_iso_timestamp(ts: str):
+    if not isinstance(ts, str):
+        return None
+    s = ts.strip()
+    if not s:
+        return None
+    try:
+        dt = datetime.datetime.fromisoformat(s.replace("Z", "+00:00"))
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=datetime.timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def scan_local_24h_tokens(now_ts: float = None) -> dict:
+    """Fast scan of local agy brain transcripts for PLANNER_RESPONSE tokens in last 24h."""
+    totals = {
+        "input_tokens": 0,
+        "cache_read_tokens": 0,
+        "output_tokens": 0,
+        "steps": 0,
+    }
+    brain_dir = os.environ.get(
+        "AGY_BRAIN_DIR",
+        os.path.expanduser("~/.gemini/antigravity-cli/brain"),
+    )
+    if not brain_dir or not os.path.isdir(brain_dir):
+        return totals
+
+    now = time.time() if now_ts is None else now_ts
+    cutoff = now - 86400.0
+
+    candidates = set()
+    try:
+        for pattern in (
+            os.path.join(brain_dir, "*", ".system_generated", "logs", "transcript.jsonl"),
+            os.path.join(brain_dir, "*", "*.jsonl"),
+        ):
+            for path in glob.glob(pattern):
+                if os.path.basename(path) == "transcript_full.jsonl":
+                    continue
+                candidates.add(os.path.normpath(path))
+    except OSError:
+        return totals
+
+    for path in candidates:
+        try:
+            if os.path.getmtime(path) < cutoff:
+                continue
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    if "PLANNER_RESPONSE" not in line:
+                        continue
+                    try:
+                        entry = json.loads(line)
+                    except (TypeError, ValueError):
+                        continue
+                    if not isinstance(entry, dict) or entry.get("type") != "PLANNER_RESPONSE":
+                        continue
+                    ts = _parse_iso_timestamp(entry.get("created_at"))
+                    if ts is None or ts < cutoff:
+                        continue
+                    totals["input_tokens"] += _safe_nonneg_int(entry.get("input_tokens"))
+                    totals["cache_read_tokens"] += _safe_nonneg_int(entry.get("cache_read_tokens"))
+                    totals["output_tokens"] += _safe_nonneg_int(entry.get("output_tokens"))
+                    totals["steps"] += 1
+        except OSError:
+            continue
+
+    return totals
+
+
+def build_api_usage_report() -> tuple[dict | None, int]:
+    """Build local Gemini API telemetry report without calling agy or any network API."""
     log_file = os.environ.get(
         "AGY_FALLBACK_LOG",
         os.path.expanduser("~/.local/state/tmux-ai/agy-fallback.log"),
@@ -370,7 +467,7 @@ def api_usage_report(json_output=False):
                     entry = json.loads(line)
                 except (TypeError, ValueError):
                     continue
-                if entry.get("event") != "agy_fallback":
+                if not isinstance(entry, dict) or entry.get("event") != "agy_fallback":
                     continue
                 count += 1
                 ts = str(entry.get("ts") or "")
@@ -380,22 +477,127 @@ def api_usage_report(json_output=False):
         pass
     except OSError as e:
         print(f"[agy-safe] cannot read local fallback log: {type(e).__name__}", file=sys.stderr)
-        return 1
+        return None, 1
 
     report = {
         "fallback_attempts": count,
         "latest_fallback_at": latest or None,
         "token_usage": None,
         "cost": None,
+        "backup_key_configured": bool(load_backup_api_key(silent=True)),
+        "local_24h_tokens": scan_local_24h_tokens(),
+        "billing_url": BILLING_URL,
     }
+    return report, 0
+
+
+def format_usage_telemetry_block(report: dict) -> str:
+    """Format crisp 3-line Gemini API (Local Telemetry) block for `agy-safe usage`."""
+    key_txt = "ready (0600)" if report.get("backup_key_configured") else "missing"
+    fb = _safe_nonneg_int(report.get("fallback_attempts"))
+    loc = report.get("local_24h_tokens") or {}
+    in_s = _fmt_compact_tokens(loc.get("input_tokens"))
+    cache_s = _fmt_compact_tokens(loc.get("cache_read_tokens"))
+    out_s = _fmt_compact_tokens(loc.get("output_tokens"))
+    steps = _safe_nonneg_int(loc.get("steps"))
+    billing = report.get("billing_url") or BILLING_URL
+    return (
+        "Gemini API (Local Telemetry):\n"
+        f"  Backup key: {key_txt} | Fallbacks: {fb}\n"
+        f"  Local 24h tokens: in={in_s} / cache={cache_s} / out={out_s} ({steps} steps)\n"
+        f"  Billing: {billing}"
+    )
+
+
+def api_usage_report(json_output=False):
+    """Report local fallback attempts and local 24h telemetry without calling agy or any network API."""
+    report, rc = build_api_usage_report()
+    if rc != 0 or report is None:
+        return rc
+
     if json_output:
         print(json.dumps(report, ensure_ascii=False))
     else:
+        count = report["fallback_attempts"]
+        latest = report["latest_fallback_at"] or ""
+        key_txt = "ready (0600)" if report["backup_key_configured"] else "missing"
+        loc = report["local_24h_tokens"]
+        in_s = _fmt_compact_tokens(loc.get("input_tokens"))
+        cache_s = _fmt_compact_tokens(loc.get("cache_read_tokens"))
+        out_s = _fmt_compact_tokens(loc.get("output_tokens"))
+        steps = _safe_nonneg_int(loc.get("steps"))
         print(f"Gemini API fallback attempts: {count}")
         if latest:
             print(f"Most recent fallback: {latest}")
-        print("Token and cost totals: unavailable (this installation does not record API usage telemetry).")
+        print(f"Backup key: {key_txt}")
+        print(f"Local 24h tokens: in={in_s} / cache={cache_s} / out={out_s} ({steps} steps)")
+        print(f"Billing: {report['billing_url']}")
     return 0
+
+
+def apply_managed_permission_mode(args: list[str], managed: bool) -> list[str]:
+    """Apply centralized AGY_PERMISSION_MODE for `--managed` launches."""
+    if not managed:
+        return list(args)
+
+    mode = (os.environ.get("AGY_PERMISSION_MODE", "full") or "full").strip().lower()
+    if mode not in ("full", "auto", "strict"):
+        raise ValueError(
+            f"invalid AGY_PERMISSION_MODE={mode!r} (expected: full, auto, strict)"
+        )
+
+    has_explicit = any(
+        a in ("--mode", "--dangerously-skip-permissions") or a.startswith("--mode=")
+        for a in args
+    )
+    if has_explicit:
+        return list(args)
+
+    if mode == "full":
+        return ["--dangerously-skip-permissions"] + list(args)
+    if mode == "auto":
+        return ["--mode", "auto"] + list(args)
+    return ["--mode", "accept-edits"] + list(args)
+
+
+def check_preflight_gemini_exhausted(agy_bin: str, sub_env: dict, timeout: float = 5.0) -> bool:
+    """Fast non-blocking check: return True iff Gemini subscription quota has any bucket <= 0.0."""
+    try:
+        r = subprocess.run(
+            [agy_bin, "--settings", '{"modelProvider": ""}', "usage", "--json"],
+            env=sub_env,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+        )
+        if r.returncode != 0 or not (r.stdout or "").strip():
+            return False
+        data = json.loads(r.stdout)
+        if not isinstance(data, dict):
+            return False
+        groups = ((data.get("command") or {}).get("data") or {}).get("groups")
+        if not isinstance(groups, list):
+            return False
+        for grp in groups:
+            if not isinstance(grp, dict):
+                continue
+            name = str(grp.get("name") or "").lower()
+            if "gemini" not in name:
+                continue
+            for bucket in grp.get("buckets") or []:
+                if not isinstance(bucket, dict):
+                    continue
+                rem = bucket.get("remaining_fraction")
+                if rem is None:
+                    continue
+                try:
+                    if float(rem) <= 0.0:
+                        return True
+                except (TypeError, ValueError):
+                    continue
+        return False
+    except Exception:
+        return False
 
 
 def main():
@@ -414,8 +616,11 @@ def main():
     # 1. Parse wrapper-specific mode flags
     clean_args = []
     explicit_api_mode = False
+    is_managed = False
     for a in raw_args:
-        if a in ("--api-fallback-only", "--agy-mode=api"):
+        if a == "--managed":
+            is_managed = True
+        elif a in ("--api-fallback-only", "--agy-mode=api"):
             explicit_api_mode = True
         elif a.startswith("--agy-mode="):
             val = a.split("=", 1)[1].strip().lower()
@@ -424,7 +629,8 @@ def main():
         else:
             clean_args.append(a)
 
-    if os.environ.get("AGY_MODE", "").strip().lower() == "api":
+    agy_mode_env = os.environ.get("AGY_MODE", "").strip().lower()
+    if agy_mode_env == "api":
         explicit_api_mode = True
 
     # 2. Check for passthrough subcommands
@@ -460,7 +666,32 @@ def main():
             else:
                 post_args.append(a)
         final_usage_args = pre_args + post_args
+        want_json = "--json" in post_args
+        if want_json:
+            r = subprocess.run([agy_bin] + final_usage_args, env=sub_env, capture_output=True, text=True)
+            if r.stderr:
+                sys.stderr.write(r.stderr)
+            if r.returncode == 0 and (r.stdout or "").strip():
+                try:
+                    parsed = json.loads(r.stdout)
+                except (TypeError, ValueError):
+                    parsed = None
+                if isinstance(parsed, dict):
+                    report, report_rc = build_api_usage_report()
+                    if report_rc == 0 and report is not None:
+                        parsed["api_usage"] = report
+                    print(json.dumps(parsed, ensure_ascii=False))
+                    sys.exit(0)
+            if r.stdout:
+                sys.stdout.write(r.stdout)
+            sys.exit(r.returncode)
+
         rc = subprocess.call([agy_bin] + final_usage_args, env=sub_env)
+        if rc == 0:
+            report, report_rc = build_api_usage_report()
+            if report_rc == 0 and report is not None:
+                print()
+                print(format_usage_telemetry_block(report))
         sys.exit(rc)
 
     if (
@@ -471,6 +702,13 @@ def main():
     ):
         rc = subprocess.call([agy_bin] + clean_args)
         sys.exit(rc)
+
+    # Apply centralized permission mode for --managed launches (default: full -> --dangerously-skip-permissions)
+    try:
+        clean_args = apply_managed_permission_mode(clean_args, is_managed)
+    except ValueError as e:
+        print(f"[agy-safe] error: {e}", file=sys.stderr)
+        sys.exit(1)
 
     # Check caller env for existing API keys
     # GEMINI_API_KEY means explicit direct mode; GEMINI_BACKUP_API_KEY is backup-only.
@@ -488,10 +726,48 @@ def main():
         rc = subprocess.call([agy_bin] + api_args, env=api_env)
         sys.exit(rc)
 
-    # 4. Default Subscription-First Mode (Attempt 1)
+    # 4. Default Subscription-First Mode
     sub_env = os.environ.copy()
     sub_env.pop("GEMINI_API_KEY", None)
     sub_env.pop("GEMINI_BACKUP_API_KEY", None)
+
+    has_print_flag = any(
+        a in ("-p", "--print", "--prompt") or a.startswith("--prompt=")
+        for a in clean_args
+    )
+
+    # Proactive pre-flight quota check for --managed (or AGY_PREFLIGHT_QUOTA=1) interactive boots
+    preflight_env = os.environ.get("AGY_PREFLIGHT_QUOTA", "").strip()
+    want_preflight = (
+        preflight_env != "0"
+        and not has_print_flag
+        and (is_managed or preflight_env == "1")
+        and agy_mode_env in ("", "auto")
+    )
+    if want_preflight:
+        preflight_key = load_backup_api_key(silent=True)
+        if preflight_key and check_preflight_gemini_exhausted(agy_bin, sub_env, timeout=5.0):
+            api_args, _ = merge_settings_arg(clean_args, "gemini")
+            api_args, model_map = rewrite_model_for_api_mode(api_args)
+            api_env = os.environ.copy()
+            api_env["GEMINI_API_KEY"] = preflight_key
+            log_fallback_event(
+                reason="preflight_quota_exhausted",
+                exit_code=0,
+                model_map=model_map,
+                custom_key=preflight_key,
+            )
+            masked_msg = "[agy-safe] preflight quota check: Gemini subscription quota at 0%; launching directly with Gemini API Key"
+            if model_map:
+                masked_msg += f" (model: {model_map})"
+            print(masked_msg, file=sys.stderr)
+            try:
+                rc_pre = subprocess.call([agy_bin] + api_args, env=api_env)
+            except KeyboardInterrupt:
+                sys.exit(130)
+            sys.exit(rc_pre)
+
+    # Attempt 1 (Subscription)
     sub_args, _ = merge_settings_arg(clean_args, "")
 
     # Check log file arg
@@ -507,12 +783,7 @@ def main():
             temp_log_path = ""
 
     # Detect interactivity
-    is_non_interactive = any(
-        a in ("-p", "--print")
-        or a.startswith("--prompt=")
-        or a == "--prompt"
-        for a in clean_args
-    ) or not sys.stdin.isatty() or not sys.stdout.isatty()
+    is_non_interactive = has_print_flag or not sys.stdin.isatty() or not sys.stdout.isatty()
 
     is_interactive = not is_non_interactive
 
@@ -656,6 +927,13 @@ for i, a in enumerate(args):
     elif a.startswith("--log-file="):
         log_file = a.split("=", 1)[1]
 
+if "usage" in args and os.environ.get("FAKE_AGY_USAGE_JSON"):
+    print(os.environ["FAKE_AGY_USAGE_JSON"])
+    sys.exit(0)
+if "usage" in args and os.environ.get("FAKE_AGY_USAGE_TEXT"):
+    print(os.environ["FAKE_AGY_USAGE_TEXT"])
+    sys.exit(0)
+
 if env_mode == "success":
     sys.exit(0)
 elif env_mode == "fail_429_then_ok":
@@ -721,7 +999,7 @@ else:
 
     self_py = os.path.abspath(__file__)
     passed = 0
-    total = 16
+    total = 23
 
     def run_test_sub(scenario, extra_args=None, extra_env=None):
         call_log = os.path.join(test_dir, f"calls-{time.time_ns()}.jsonl")
@@ -730,6 +1008,11 @@ else:
         env.pop("GEMINI_API_KEY", None)
         env.pop("GEMINI_BACKUP_API_KEY", None)
         env.pop("AGY_MODE", None)
+        env.pop("AGY_PERMISSION_MODE", None)
+        env.pop("AGY_PREFLIGHT_QUOTA", None)
+        env.pop("FAKE_AGY_USAGE_JSON", None)
+        env.pop("FAKE_AGY_USAGE_TEXT", None)
+        env["AGY_BRAIN_DIR"] = os.path.join(test_dir, "empty-brain")
         env["AGY_BIN"] = fake_agy
         env["AGY_BACKUP_KEY_FILE"] = fake_key_file
         env["AGY_FALLBACK_LOG"] = fake_log_file
@@ -881,6 +1164,139 @@ else:
         assert p.returncode == 1 and len(calls) == 1, "Check 16 used a backup key readable by other users"
         assert "refusing backup key file" in p.stderr, "Check 16 did not explain the secure rejection"
         print("  [PASS] 16. Backup key with group/world permissions is refused")
+        passed += 1
+
+        # Check 17: --managed default (AGY_PERMISSION_MODE=full) injects --dangerously-skip-permissions and strips --managed
+        p, calls = run_test_sub("success", extra_args=["--managed", "--print", "hello"])
+        assert p.returncode == 0 and len(calls) == 1, f"Check 17 failed rc={p.returncode} calls={len(calls)}"
+        assert "--dangerously-skip-permissions" in calls[0]["args"], f"Check 17 missing skip-permissions: {calls[0]['args']}"
+        assert "--managed" not in calls[0]["args"], "Check 17 leaked --managed to agy"
+        print("  [PASS] 17. --managed default (full) injects --dangerously-skip-permissions and strips --managed")
+        passed += 1
+
+        # Check 18: --managed honors auto / strict modes and never overrides explicit --mode
+        p_auto, calls_auto = run_test_sub("success", extra_args=["--managed", "--print", "hi"], extra_env={"AGY_PERMISSION_MODE": "auto"})
+        assert p_auto.returncode == 0 and len(calls_auto) == 1
+        assert calls_auto[0]["args"][:2] == ["--mode", "auto"]
+        assert "--dangerously-skip-permissions" not in calls_auto[0]["args"]
+        p_strict, calls_strict = run_test_sub("success", extra_args=["--managed", "--print", "hi"], extra_env={"AGY_PERMISSION_MODE": "strict"})
+        assert p_strict.returncode == 0 and len(calls_strict) == 1
+        assert calls_strict[0]["args"][:2] == ["--mode", "accept-edits"]
+        assert "--dangerously-skip-permissions" not in calls_strict[0]["args"]
+        p_exp, calls_exp = run_test_sub("success", extra_args=["--managed", "--mode", "plan", "--print", "hi"])
+        assert p_exp.returncode == 0 and len(calls_exp) == 1
+        assert "--dangerously-skip-permissions" not in calls_exp[0]["args"]
+        assert "--mode" in calls_exp[0]["args"] and "plan" in calls_exp[0]["args"]
+        print("  [PASS] 18. --managed honors auto/strict modes and respects explicit --mode")
+        passed += 1
+
+        # Check 19: --managed with invalid AGY_PERMISSION_MODE=bogus exits 1 without invoking agy
+        p_bad, calls_bad = run_test_sub("success", extra_args=["--managed", "--print", "hi"], extra_env={"AGY_PERMISSION_MODE": "bogus"})
+        assert p_bad.returncode == 1 and calls_bad == [], f"Check 19 expected rc=1 and 0 calls, got rc={p_bad.returncode} calls={len(calls_bad)}"
+        assert "AGY_PERMISSION_MODE" in p_bad.stderr, f"Check 19 missing error message: {p_bad.stderr}"
+        print("  [PASS] 19. --managed rejects invalid AGY_PERMISSION_MODE=bogus with rc=1 and 0 calls")
+        passed += 1
+
+        # Check 20: api-usage --json parses synthetic AGY_BRAIN_DIR accurately (positive) and handles missing/corrupt cleanly (negative)
+        syn_brain = os.path.join(test_dir, "brain")
+        logs_dir = os.path.join(syn_brain, "conv-1", ".system_generated", "logs")
+        os.makedirs(logs_dir, exist_ok=True)
+        now_dt = datetime.datetime.now(datetime.timezone.utc)
+        recent_iso = (now_dt - datetime.timedelta(hours=1)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        old_iso = (now_dt - datetime.timedelta(hours=30)).strftime("%Y-%m-%dT%H:%M:%SZ")
+        with open(os.path.join(logs_dir, "transcript.jsonl"), "w", encoding="utf-8") as f:
+            f.write(json.dumps({"type": "PLANNER_RESPONSE", "created_at": recent_iso, "input_tokens": 1200, "cache_read_tokens": 300, "output_tokens": 45}) + "\n")
+            f.write(json.dumps({"type": "PLANNER_RESPONSE", "created_at": recent_iso, "input_tokens": 800, "cache_read_tokens": 200, "output_tokens": 55}) + "\n")
+            f.write(json.dumps({"type": "PLANNER_RESPONSE", "created_at": old_iso, "input_tokens": 99999, "cache_read_tokens": 99999, "output_tokens": 99999}) + "\n")
+            f.write(json.dumps({"type": "USER_INPUT", "created_at": recent_iso, "input_tokens": 5000}) + "\n")
+            f.write("{corrupt json line\n")
+        # Also create transcript_full.jsonl to prove we never double count it
+        with open(os.path.join(logs_dir, "transcript_full.jsonl"), "w", encoding="utf-8") as f:
+            f.write(json.dumps({"type": "PLANNER_RESPONSE", "created_at": recent_iso, "input_tokens": 77777, "cache_read_tokens": 0, "output_tokens": 0}) + "\n")
+
+        p_api, calls_api = run_test_sub("success", extra_args=["api-usage", "--json"], extra_env={"AGY_BRAIN_DIR": syn_brain})
+        assert p_api.returncode == 0 and calls_api == [], f"Check 20a failed rc={p_api.returncode}"
+        rep = json.loads(p_api.stdout)
+        assert rep["backup_key_configured"] is True
+        assert rep["billing_url"] == "https://aistudio.google.com/usage"
+        assert rep["token_usage"] is None and rep["cost"] is None
+        assert rep["local_24h_tokens"] == {"input_tokens": 2000, "cache_read_tokens": 500, "output_tokens": 100, "steps": 2}, f"Check 20a wrong totals: {rep['local_24h_tokens']}"
+        assert test_raw_key not in p_api.stdout and test_raw_key not in p_api.stderr
+
+        # Negative: missing brain dir and corrupt file -> zeros
+        corrupt_brain = os.path.join(test_dir, "corrupt-brain")
+        os.makedirs(os.path.join(corrupt_brain, "c1"), exist_ok=True)
+        with open(os.path.join(corrupt_brain, "c1", "broken.jsonl"), "w", encoding="utf-8") as f:
+            f.write("NOT JSON AT ALL\nPLANNER_RESPONSE {broken\n")
+        p_neg, _ = run_test_sub("success", extra_args=["api-usage", "--json"], extra_env={"AGY_BRAIN_DIR": corrupt_brain, "AGY_BACKUP_KEY_FILE": "/nonexistent/key.env"})
+        assert p_neg.returncode == 0
+        rep_neg = json.loads(p_neg.stdout)
+        assert rep_neg["backup_key_configured"] is False
+        assert rep_neg["local_24h_tokens"] == {"input_tokens": 0, "cache_read_tokens": 0, "output_tokens": 0, "steps": 0}
+        print("  [PASS] 20. api-usage --json sums 24h local transcript tokens accurately and handles corrupt/missing dirs cleanly")
+        passed += 1
+
+        # Check 21: usage --json attaches api_usage and usage text mode appends Gemini API (Local Telemetry)
+        mock_usage_json = json.dumps({
+            "status": "SUCCESS",
+            "command": {"name": "usage", "data": {"groups": [{"name": "Gemini Models", "buckets": [{"window": "weekly", "remaining_fraction": 0.5}]}]}},
+        })
+        p_uj, calls_uj = run_test_sub("success", extra_args=["usage", "--json"], extra_env={"AGY_BRAIN_DIR": syn_brain, "FAKE_AGY_USAGE_JSON": mock_usage_json})
+        assert p_uj.returncode == 0 and len(calls_uj) == 1
+        uj_parsed = json.loads(p_uj.stdout)
+        assert uj_parsed["api_usage"]["local_24h_tokens"]["input_tokens"] == 2000
+        assert uj_parsed["api_usage"]["backup_key_configured"] is True
+        p_ut, calls_ut = run_test_sub("success", extra_args=["usage"], extra_env={"AGY_BRAIN_DIR": syn_brain, "FAKE_AGY_USAGE_TEXT": "Quota:\nGemini Models 50%"})
+        assert p_ut.returncode == 0 and len(calls_ut) == 1
+        assert "Gemini API (Local Telemetry):" in p_ut.stdout
+        assert "Backup key: ready (0600)" in p_ut.stdout
+        assert "https://aistudio.google.com/usage" in p_ut.stdout
+        print("  [PASS] 21. usage --json attaches api_usage and usage text mode appends local telemetry block")
+        passed += 1
+
+        # Check 22: Proactive pre-flight quota check (positive): Gemini 0.0 -> direct API key launch + preflight_quota_exhausted log
+        preflight_log = os.path.join(test_dir, "preflight-pos.log")
+        exhausted_json = json.dumps({
+            "command": {"name": "usage", "data": {"groups": [
+                {"name": "Gemini Models", "buckets": [{"window": "weekly", "remaining_fraction": 0.0}, {"window": "5h", "remaining_fraction": 0.8}]},
+            ]}}
+        })
+        p_pf1, calls_pf1 = run_test_sub(
+            "success",
+            extra_args=["--managed", "--model", "claude-opus-5-5-high", "--continue"],
+            extra_env={"AGY_MODE": "auto", "AGY_FALLBACK_LOG": preflight_log, "FAKE_AGY_USAGE_JSON": exhausted_json},
+        )
+        assert p_pf1.returncode == 0, f"Check 22 failed rc={p_pf1.returncode}: {p_pf1.stderr}"
+        launch_calls_1 = [c for c in calls_pf1 if "usage" not in c["args"]]
+        assert len(launch_calls_1) == 1, f"Check 22 expected 1 direct launch, got {len(launch_calls_1)}"
+        assert launch_calls_1[0]["env_key"] == test_raw_key, "Check 22 did not launch directly with API key"
+        assert any('{"modelProvider": "gemini"}' in a or '{"modelProvider":"gemini"}' in a for a in launch_calls_1[0]["args"])
+        assert "gemini-3.8-flash" in launch_calls_1[0]["args"], "Check 22 did not remap non-Gemini model"
+        with open(preflight_log, "r", encoding="utf-8") as f:
+            pf_txt = f.read()
+        assert "preflight_quota_exhausted" in pf_txt and test_raw_key not in pf_txt
+        print("  [PASS] 22. Preflight quota 0% launches --managed directly in Gemini API key mode and logs preflight_quota_exhausted")
+        passed += 1
+
+        # Check 23: Proactive pre-flight quota check (negative): Gemini 0.03 -> stays in subscription mode
+        preflight_neg_log = os.path.join(test_dir, "preflight-neg.log")
+        healthy_json = json.dumps({
+            "command": {"name": "usage", "data": {"groups": [
+                {"name": "Gemini Models", "buckets": [{"window": "weekly", "remaining_fraction": 0.03}, {"window": "5h", "remaining_fraction": 0.97}]},
+            ]}}
+        })
+        p_pf2, calls_pf2 = run_test_sub(
+            "success",
+            extra_args=["--managed", "--continue"],
+            extra_env={"AGY_MODE": "auto", "AGY_FALLBACK_LOG": preflight_neg_log, "FAKE_AGY_USAGE_JSON": healthy_json},
+        )
+        assert p_pf2.returncode == 0, f"Check 23 failed rc={p_pf2.returncode}: {p_pf2.stderr}"
+        launch_calls_2 = [c for c in calls_pf2 if "usage" not in c["args"]]
+        assert len(launch_calls_2) == 1, f"Check 23 expected 1 subscription launch, got {len(launch_calls_2)}"
+        assert not launch_calls_2[0]["env_key"], "Check 23 unexpectedly used API key when quota > 0%"
+        assert any('{"modelProvider": ""}' in a or '{"modelProvider":""}' in a for a in launch_calls_2[0]["args"])
+        assert not os.path.exists(preflight_neg_log), "Check 23 unexpectedly logged preflight fallback"
+        print("  [PASS] 23. Preflight quota > 0% (3%) keeps --managed in subscription mode cleanly")
         passed += 1
 
     finally:

@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # chief-guard — Single-instance auto-resume wrapper for Chief of Staff (assistant:1).
-# Runs agy inside the current pane (never spawns extra panes/clones) and automatically
-# resumes the latest conversation (`agy --dangerously-skip-permissions --continue`)
+# Runs agy-safe --managed inside the current pane (never spawns extra panes/clones) and automatically
+# resumes the latest conversation (`agy-safe --managed --continue`, AGY_PERMISSION_MODE default full)
 # after a 3-second countdown if agy exits unexpectedly.
 #
 # Intentional exit: press Ctrl+B Ctrl+C during the 3s countdown, or create
@@ -70,10 +70,18 @@ ERR_LOG="${CHIEF_GUARD_ERROR_LOG:-$HOME/.local/state/tmux-ai/errors.log}"
 while true; do
   START_TS="$(date +%s)"
   RC=0
-  if [[ "$FIRST_RUN" -eq 1 && "$MODE" == "boot" ]]; then
-    "$AGY_CMD" --dangerously-skip-permissions -i "$BOOT_PROMPT" || RC=$?
+  if [[ "$(basename "$AGY_CMD")" == "agy-safe" ]]; then
+    if [[ "$FIRST_RUN" -eq 1 && "$MODE" == "boot" ]]; then
+      AGY_PREFLIGHT_QUOTA="${AGY_PREFLIGHT_QUOTA:-1}" "$AGY_CMD" --managed -i "$BOOT_PROMPT" || RC=$?
+    else
+      AGY_PREFLIGHT_QUOTA="${AGY_PREFLIGHT_QUOTA:-1}" "$AGY_CMD" --managed --continue || RC=$?
+    fi
   else
-    "$AGY_CMD" --dangerously-skip-permissions --continue || RC=$?
+    if [[ "$FIRST_RUN" -eq 1 && "$MODE" == "boot" ]]; then
+      "$AGY_CMD" --dangerously-skip-permissions -i "$BOOT_PROMPT" || RC=$?
+    else
+      "$AGY_CMD" --dangerously-skip-permissions --continue || RC=$?
+    fi
   fi
   FIRST_RUN=0
   ELAPSED=$(( $(date +%s) - START_TS ))
