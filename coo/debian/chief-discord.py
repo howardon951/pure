@@ -3648,7 +3648,7 @@ def fetch_agy_usage_json(timeout=12):
     if not agy_bin:
         raise RuntimeError("agy binary not found in PATH or ~/.local/bin/agy")
     r = subprocess.run(
-        [agy_bin, "usage", "--json"],
+        [agy_bin, "--settings", "{\"modelProvider\":\"\"}", "usage", "--json"],
         capture_output=True,
         text=True,
         timeout=timeout,

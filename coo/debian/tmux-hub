@@ -152,7 +152,7 @@ attach_or_switch() {
 agy_boot_cmd() {
   local prompt="$1"
   local inner
-  printf -v inner 'command -v agy >/dev/null 2>&1 && agy --dangerously-skip-permissions -i %q; exec bash -l' "$prompt"
+  printf -v inner '(command -v agy-safe >/dev/null 2>&1 && agy-safe --dangerously-skip-permissions -i %q || (command -v agy >/dev/null 2>&1 && agy --dangerously-skip-permissions -i %q)); exec bash -l' "$prompt" "$prompt"
   printf 'bash -lc %q' "$inner"
 }
 
@@ -248,7 +248,7 @@ SUB   = "\033[38;2;166;173;200m"  # Catppuccin Subtext0  (#a6adc8)
 MUTED = "\033[38;2;108;112;134m"  # Catppuccin Overlay0  (#6c7086)
 
 FIXED_ORDER = {"assistant": 0, "system": 1, "livepilot": 2, "janenut": 3}
-AI_CMDS = {"agy", "claude", "codex", "gemini", "opencode", "aider"}
+AI_CMDS = {"agy", "agy-safe", "claude", "codex", "gemini", "opencode", "aider"}
 
 def pad(s, width, color="", prefix="", suffix=""):
     cut, cur = "", 0
@@ -565,7 +565,7 @@ TEXT  = "\033[38;2;205;214;244m"  # #cdd6f4
 SUB   = "\033[38;2;166;173;200m"  # #a6adc8
 MUTED = "\033[38;2;108;112;134m"  # #6c7086
 
-AI_CMDS = {"agy", "claude", "codex", "gemini", "opencode", "aider"}
+AI_CMDS = {"agy", "agy-safe", "claude", "codex", "gemini", "opencode", "aider"}
 SEP_CHARS = set("─━═-=_~·•╭╮╰╯┌┐└┘├┤┬┴┼│┃║ ")
 ANSI_RE = re.compile(r"\x1b\[[0-9;?]*[ -/]*[@-~]|\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)")
 SPINNER_RE = re.compile(r"[⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏⣷⣯⣟⡿⢿⣻⣽⣾]")
@@ -659,7 +659,7 @@ def detect_child_ai(pane_pid):
                     return comm
                 with open(f"/proc/{pid}/cmdline", "rb") as f:
                     cmdline = f.read().replace(b"\x00", b" ").decode("utf-8", "ignore").lower()
-                for name in ("agy", "claude", "codex", "gemini", "opencode", "aider"):
+                for name in ("agy-safe", "agy", "claude", "codex", "gemini", "opencode", "aider"):
                     if re.search(rf"(?:^|/|\s){name}(?:\s|$)", cmdline):
                         return name
             except OSError:
@@ -761,7 +761,7 @@ import os, re, subprocess
 cache = f"/tmp/agy-usage-cache-{os.getuid()}.txt"
 tmp = f"{cache}.{os.getpid()}.tmp"
 try:
-    r = subprocess.run(["agy", "usage"], capture_output=True, text=True, timeout=12)
+    r = subprocess.run(["agy", "--settings", "{\"modelProvider\":\"\"}", "usage"], capture_output=True, text=True, timeout=12)
     out = re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", r.stdout or "")
     g5 = gw = c5 = cw = None
     for ln in out.splitlines():
@@ -1235,7 +1235,7 @@ ensure_assistant_session() {
     else
       local boot_prompt="Read ~/.config/debian/assistant-brief.md, ~/.local/state/assistant/MEMORY.md, ~/.local/state/assistant/TASKS.md, ~/.local/state/assistant/HANDOFF.md, and ~/hermes/AGENTS.md, then run ~/.config/debian/tmux-ai-engine.py json. Greet me concisely in Traditional Chinese with 1-line status of each active worker/agent and top pending items from TASKS.md. Stay ready to orchestrate."
       local boot_cmd
-      printf -v boot_cmd 'command -v agy >/dev/null 2>&1 && agy --dangerously-skip-permissions -i %q; exec bash -l' "$boot_prompt"
+      printf -v boot_cmd '(command -v agy-safe >/dev/null 2>&1 && agy-safe --dangerously-skip-permissions -i %q || (command -v agy >/dev/null 2>&1 && agy --dangerously-skip-permissions -i %q)); exec bash -l' "$boot_prompt" "$boot_prompt"
       tmux new-session -d -s "assistant" -c "$dir" -n "chief" "bash -lc $(printf '%q' "$boot_cmd")"
     fi
   fi
@@ -1434,7 +1434,7 @@ PY
 
 cmd_quota_view() {
   local raw=""
-  raw="$(agy usage 2>&1 || true)"
+  raw="$(agy --settings '{"modelProvider":""}' usage 2>&1 || true)"
   _refresh_quota_cache "$raw"
   if [[ -t 1 ]]; then
     printf '\033[2J\033[H\n  \033[1m\033[38;2;203;166;247m✦ agy Live Quota\033[0m\n\n%s\n\n' "$raw"
@@ -1449,7 +1449,7 @@ cmd_usage_quota() {
   local days="${1:-7}"
   local u_out="" q_raw=""
   u_out="$("$HOME/.config/debian/tmux-ai-engine.py" usage "$days" 2>&1 || true)"
-  q_raw="$(agy usage 2>&1 || true)"
+  q_raw="$(agy --settings '{"modelProvider":""}' usage 2>&1 || true)"
   _refresh_quota_cache "$q_raw"
   if [[ -t 1 ]]; then
     printf '\033[2J\033[H\n%s\n\n  \033[1m\033[38;2;203;166;247m✦ agy Live Quota\033[0m\n\n%s\n\n' "$u_out" "$q_raw"

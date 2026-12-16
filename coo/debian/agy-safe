@@ -1,0 +1,768 @@
+#!/usr/bin/env python3
+"""agy-safe — Subscription-First + Automatic Gemini API Key Fallback wrapper for agy.
+
+Zero-dependency Python 3 stdlib executable.
+Never modifies ~/.gemini/antigravity-cli/settings.json.
+Never logs or leaks API keys.
+"""
+
+import argparse
+import datetime
+import json
+import os
+import re
+import shlex
+import shutil
+import stat
+import subprocess
+import sys
+import tempfile
+import time
+
+PASSTHROUGH_SUBCOMMANDS = {
+    "usage",
+    "login",
+    "logout",
+    "help",
+    "update",
+    "changelog",
+    "install",
+    "plugin",
+    "plugins",
+    "mcp",
+    "conversations",
+    "agent",
+    "agents",
+    "remote-control",
+    "mic-serve",
+}
+
+QUOTA_OR_AUTH_ERROR_RE = re.compile(
+    r"("
+    r"quota\s*exceeded|"
+    r"weekly\s*limit|"
+    r"five\s*hour\s*limit|"
+    r"rate[_\s-]?limit|"
+    r"too\s*many\s*requests|"
+    r"resource_exhausted|"
+    r"http\s*429|"
+    r"\b429\b|"
+    r"out\s*of.*quota|"
+    r"usage\s*limit|"
+    r"exhausted.*quota|"
+    r"unauthenticated|"
+    r"authentication\s*failed|"
+    r"invalid.*token|"
+    r"token.*expired|"
+    r"http\s*401|"
+    r"oauth.*fail|"
+    r"sign[_\s-]?in\s*required|"
+    r"not\s*logged\s*in"
+    r")",
+    re.IGNORECASE,
+)
+
+SECRET_PATTERNS = [
+    re.compile(r"AIza[0-9A-Za-z_-]{35}"),
+    re.compile(r"AQ\.[0-9A-Za-z_-]{20,}"),
+    re.compile(r"sk-[a-zA-Z0-9_-]{20,}"),
+    re.compile(r"Bearer\s+[a-zA-Z0-9_\-\.]{20,}", re.IGNORECASE),
+]
+
+
+def redact_secrets(text: str, custom_key: str = "") -> str:
+    """Redact API keys, tokens, and credentials from text."""
+    if not text:
+        return ""
+    res = text
+    if custom_key and len(custom_key) >= 8:
+        res = res.replace(custom_key, "[REDACTED_API_KEY]")
+    for pat in SECRET_PATTERNS:
+        res = pat.sub("[REDACTED_SECRET]", res)
+    return res
+
+
+def resolve_agy_bin() -> str:
+    """Locate underlying agy executable, honoring AGY_BIN override."""
+    env_bin = os.environ.get("AGY_BIN", "").strip()
+    if env_bin:
+        return env_bin
+
+    cand = shutil.which("agy")
+    if cand:
+        return cand
+
+    home = os.path.expanduser("~")
+    for fallback in (
+        os.path.join(home, ".local", "bin", "agy"),
+        "/usr/local/bin/agy",
+        "/usr/bin/agy",
+    ):
+        if os.path.isfile(fallback) and os.access(fallback, os.X_OK):
+            return fallback
+
+    return "agy"
+
+
+def load_backup_api_key() -> str:
+    """Load backup Gemini API key from environment or ~/.config/pure/gemini-api.env."""
+    for env_var in ("GEMINI_API_KEY", "GEMINI_BACKUP_API_KEY"):
+        val = os.environ.get(env_var, "").strip()
+        if val:
+            return val
+
+    key_file = os.environ.get(
+        "AGY_BACKUP_KEY_FILE",
+        os.path.expanduser("~/.config/pure/gemini-api.env"),
+    )
+
+    if not os.path.isfile(key_file):
+        return ""
+
+    try:
+        st = os.stat(key_file)
+        if (st.st_mode & 0o077) != 0:
+            print(
+                f"[agy-safe] warning: {key_file} permissions ({oct(st.st_mode)[-4:]}) are broader than 0600",
+                file=sys.stderr,
+            )
+        with open(key_file, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                line = line.strip()
+                if not line or line.startswith("#"):
+                    continue
+                m = re.match(r'^(?:export\s+)?(GEMINI_API_KEY|GEMINI_BACKUP_API_KEY)\s*=\s*(.*)$', line)
+                if m:
+                    raw_val = m.group(2).strip()
+                    if (raw_val.startswith('"') and raw_val.endswith('"')) or (raw_val.startswith("'") and raw_val.endswith("'")):
+                        raw_val = raw_val[1:-1].strip()
+                    if raw_val:
+                        return raw_val
+                elif not line.startswith("export") and "=" not in line:
+                    # Single raw key line
+                    return line
+    except Exception as e:
+        print(f"[agy-safe] warning: failed to read {key_file}: {e}", file=sys.stderr)
+
+    return ""
+
+
+def merge_settings_arg(args: list[str], model_provider: str) -> tuple[list[str], bool]:
+    """Return new args with modelProvider cleanly injected into --settings."""
+    new_args = list(args)
+    settings_idx = -1
+    for i, a in enumerate(new_args):
+        if a == "--settings":
+            settings_idx = i
+            break
+        elif a.startswith("--settings="):
+            settings_idx = i
+            break
+
+    if settings_idx != -1:
+        if new_args[settings_idx].startswith("--settings="):
+            val = new_args[settings_idx].split("=", 1)[1].strip()
+            merged = _merge_json_or_file(val, model_provider)
+            new_args[settings_idx] = f"--settings={merged}"
+        else:
+            if settings_idx + 1 < len(new_args):
+                val = new_args[settings_idx + 1].strip()
+                merged = _merge_json_or_file(val, model_provider)
+                new_args[settings_idx + 1] = merged
+            else:
+                new_args.append(json.dumps({"modelProvider": model_provider}))
+        return new_args, True
+
+    # No caller --settings passed
+    new_args.extend(["--settings", json.dumps({"modelProvider": model_provider})])
+    return new_args, False
+
+
+def _merge_json_or_file(val: str, model_provider: str) -> str:
+    """Merge modelProvider into a JSON string or return original if file path."""
+    if val.startswith("{") and val.endswith("}"):
+        try:
+            d = json.loads(val)
+            d["modelProvider"] = model_provider
+            return json.dumps(d)
+        except Exception:
+            pass
+    elif os.path.isfile(val):
+        # Passed as file path: merge inside dict
+        try:
+            with open(val, "r", encoding="utf-8") as f:
+                d = json.load(f)
+            d["modelProvider"] = model_provider
+            return json.dumps(d)
+        except Exception:
+            pass
+    return json.dumps({"modelProvider": model_provider})
+
+
+def log_fallback_event(reason: str, exit_code: int, model_map: str = "", custom_key: str = ""):
+    """Append audit record to ~/.local/state/tmux-ai/agy-fallback.log (mode 0600)."""
+    log_file = os.environ.get(
+        "AGY_FALLBACK_LOG",
+        os.path.expanduser("~/.local/state/tmux-ai/agy-fallback.log"),
+    )
+    try:
+        os.makedirs(os.path.dirname(log_file), mode=0o700, exist_ok=True)
+        ts = datetime.datetime.now(datetime.timezone.utc).isoformat()
+        entry = {
+            "ts": ts,
+            "event": "agy_fallback",
+            "switch": "subscription -> gemini_api_key",
+            "trigger": redact_secrets(reason, custom_key),
+            "model_mapped": model_map,
+            "attempt1_exit": exit_code,
+        }
+        raw_line = json.dumps(entry, ensure_ascii=False) + "\n"
+        clean_line = redact_secrets(raw_line, custom_key)
+        fd = os.open(log_file, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        try:
+            os.write(fd, clean_line.encode("utf-8"))
+        finally:
+            os.close(fd)
+    except Exception as e:
+        print(f"[agy-safe] warning: failed to log fallback event: {e}", file=sys.stderr)
+
+
+def rewrite_model_for_api_mode(args: list[str]) -> tuple[list[str], str]:
+    """If Attempt 1 specified a non-Gemini model (e.g. claude/gpt), rewrite to gemini-4-neon-high."""
+    fallback_model = os.environ.get("AGY_FALLBACK_MODEL", "gemini-4-neon-high").strip()
+    new_args = list(args)
+    mapped = ""
+    for i, a in enumerate(new_args):
+        if a in ("-m", "--model"):
+            if i + 1 < len(new_args):
+                curr = new_args[i + 1].strip()
+                if not curr.lower().startswith("gemini"):
+                    new_args[i + 1] = fallback_model
+                    mapped = f"{curr} -> {fallback_model}"
+            break
+        elif a.startswith("--model="):
+            curr = a.split("=", 1)[1].strip()
+            if not curr.lower().startswith("gemini"):
+                new_args[i] = f"--model={fallback_model}"
+                mapped = f"{curr} -> {fallback_model}"
+            break
+    return new_args, mapped
+
+
+def rewrite_interactive_args(args: list[str], elapsed_sec: float) -> list[str]:
+    """If interactive ran >= 15s before failing, resume with --continue."""
+    has_resume = any(a in ("--continue", "-c", "--resume", "--conversation") or a.startswith("--conversation=") for a in args)
+    if has_resume or elapsed_sec < 15.0:
+        return args
+
+    new_args = []
+    i = 0
+    prompt_removed = False
+    while i < len(args):
+        a = args[i]
+        if a in ("-i", "--prompt-interactive"):
+            prompt_removed = True
+            if i + 1 < len(args):
+                i += 2
+                continue
+            i += 1
+            continue
+        elif a.startswith("--prompt-interactive="):
+            prompt_removed = True
+            i += 1
+            continue
+        new_args.append(a)
+        i += 1
+
+    if prompt_removed:
+        new_args.append("--continue")
+    return new_args
+
+
+def run_child(
+    cmd_args: list[str],
+    env: dict,
+    is_interactive: bool,
+    log_path: str = "",
+) -> tuple[int, str]:
+    """Execute agy child process.
+
+    If non-interactive: stream output live to parent stdout/stderr and capture tail.
+    If interactive on a real TTY: inherit stdin/stdout/stderr directly.
+    """
+    if is_interactive:
+        try:
+            rc = subprocess.call(cmd_args, env=env)
+        except KeyboardInterrupt:
+            return 130, ""
+        return rc, ""
+
+    # Non-interactive or piped: stream live while capturing tail bytes
+    captured_chunks = []
+    total_captured = 0
+    max_capture = 65536  # 64 KiB buffer
+
+    p = subprocess.Popen(
+        cmd_args,
+        env=env,
+        stdout=subprocess.PIPE,
+        stderr=subprocess.STDOUT,
+        bufsize=0,
+    )
+
+    try:
+        assert p.stdout is not None
+        while True:
+            chunk = p.stdout.read(1024)
+            if not chunk:
+                break
+            sys.stdout.buffer.write(chunk)
+            sys.stdout.buffer.flush()
+            if total_captured < max_capture:
+                captured_chunks.append(chunk)
+                total_captured += len(chunk)
+        p.wait()
+        rc = p.returncode
+    except KeyboardInterrupt:
+        p.terminate()
+        try:
+            p.wait(timeout=2)
+        except subprocess.TimeoutExpired:
+            p.kill()
+        return 130, ""
+    except Exception as e:
+        rc = 1
+        captured_chunks.append(f"\n[agy-safe error: {e}]".encode("utf-8"))
+
+    captured_str = b"".join(captured_chunks).decode("utf-8", "replace")
+    return rc, captured_str
+
+
+def main():
+    raw_args = sys.argv[1:]
+
+    if "--selftest" in raw_args:
+        run_selftest()
+        sys.exit(0)
+
+    # 1. Parse wrapper-specific mode flags
+    clean_args = []
+    explicit_api_mode = False
+    for a in raw_args:
+        if a in ("--api-fallback-only", "--agy-mode=api"):
+            explicit_api_mode = True
+        elif a.startswith("--agy-mode="):
+            val = a.split("=", 1)[1].strip().lower()
+            if val == "api":
+                explicit_api_mode = True
+        else:
+            clean_args.append(a)
+
+    if os.environ.get("AGY_MODE", "").strip().lower() == "api":
+        explicit_api_mode = True
+
+    # 2. Check for passthrough subcommands
+    first_non_flag = ""
+    for a in clean_args:
+        if not a.startswith("-"):
+            first_non_flag = a
+            break
+
+    agy_bin = resolve_agy_bin()
+
+    # Meta-subcommand / usage handling
+    if first_non_flag == "usage":
+        # Force subscription mode (scrub GEMINI_API_KEY)
+        sub_env = os.environ.copy()
+        sub_env.pop("GEMINI_API_KEY", None)
+        sub_env.pop("GEMINI_BACKUP_API_KEY", None)
+        sub_args, _ = merge_settings_arg(clean_args, "")
+        # agy root command accepts --settings BEFORE subcommands! If placed after "usage", Go flag parser fails.
+        # Ensure --settings arguments come before "usage"
+        pre_args = []
+        post_args = []
+        skip_next = False
+        for i, a in enumerate(sub_args):
+            if skip_next:
+                skip_next = False
+                continue
+            if a == "--settings":
+                pre_args.extend([a, sub_args[i + 1]])
+                skip_next = True
+            elif a.startswith("--settings="):
+                pre_args.append(a)
+            else:
+                post_args.append(a)
+        final_usage_args = pre_args + post_args
+        rc = subprocess.call([agy_bin] + final_usage_args, env=sub_env)
+        sys.exit(rc)
+
+    if (
+        first_non_flag in PASSTHROUGH_SUBCOMMANDS
+        or "--help" in clean_args
+        or "-h" in clean_args
+        or "--version" in clean_args
+    ):
+        rc = subprocess.call([agy_bin] + clean_args)
+        sys.exit(rc)
+
+    # Check caller env for existing API keys
+    caller_has_api_key = bool(
+        os.environ.get("GEMINI_API_KEY", "").strip()
+        or os.environ.get("GEMINI_BACKUP_API_KEY", "").strip()
+    )
+    if caller_has_api_key:
+        explicit_api_mode = True
+
+    # 3. Direct API Mode
+    if explicit_api_mode:
+        key = load_backup_api_key()
+        api_env = os.environ.copy()
+        if key:
+            api_env["GEMINI_API_KEY"] = key
+        api_args, _ = merge_settings_arg(clean_args, "gemini")
+        rc = subprocess.call([agy_bin] + api_args, env=api_env)
+        sys.exit(rc)
+
+    # 4. Default Subscription-First Mode (Attempt 1)
+    sub_env = os.environ.copy()
+    sub_env.pop("GEMINI_API_KEY", None)
+    sub_env.pop("GEMINI_BACKUP_API_KEY", None)
+    sub_args, _ = merge_settings_arg(clean_args, "")
+
+    # Check log file arg
+    has_log_file = any(a == "--log-file" or a.startswith("--log-file=") for a in sub_args)
+    temp_log_path = ""
+    if not has_log_file:
+        try:
+            fd, temp_log_path = tempfile.mkstemp(prefix="agy-sub-", suffix=".log")
+            os.close(fd)
+            os.chmod(temp_log_path, 0o600)
+            sub_args.extend(["--log-file", temp_log_path])
+        except Exception:
+            temp_log_path = ""
+
+    # Detect interactivity
+    is_non_interactive = any(
+        a in ("-p", "--print")
+        or a.startswith("--prompt=")
+        or a == "--prompt"
+        for a in clean_args
+    ) or not sys.stdin.isatty() or not sys.stdout.isatty()
+
+    is_interactive = not is_non_interactive
+
+    t0 = time.time()
+    try:
+        rc1, captured_tail = run_child(
+            [agy_bin] + sub_args,
+            env=sub_env,
+            is_interactive=is_interactive,
+            log_path=temp_log_path,
+        )
+    finally:
+        pass
+
+    elapsed = time.time() - t0
+
+    if rc1 == 0:
+        if temp_log_path and os.path.exists(temp_log_path):
+            try:
+                os.unlink(temp_log_path)
+            except OSError:
+                pass
+        sys.exit(0)
+
+    # Signal interrupts (SIGINT=130, SIGTERM=143)
+    if rc1 in (130, 143):
+        if temp_log_path and os.path.exists(temp_log_path):
+            try:
+                os.unlink(temp_log_path)
+            except OSError:
+                pass
+        sys.exit(rc1)
+
+    # 5. Inspect Failure for Quota / Rate-limit / Auth Errors
+    log_content = ""
+    if temp_log_path and os.path.exists(temp_log_path):
+        try:
+            with open(temp_log_path, "r", encoding="utf-8", errors="replace") as f:
+                log_content = f.read()
+            os.unlink(temp_log_path)
+        except Exception:
+            pass
+
+    diagnostic_text = (captured_tail + "\n" + log_content).strip()
+    match = QUOTA_OR_AUTH_ERROR_RE.search(diagnostic_text)
+
+    if not match:
+        # Non-quota failure: syntax error, bogus flag, or normal exit
+        sys.exit(rc1)
+
+    # Quota or Auth failure detected -> Attempt 2 (API Key Fallback)
+    # Find the line containing the match
+    matched_lines = [ln.strip() for ln in diagnostic_text.splitlines() if QUOTA_OR_AUTH_ERROR_RE.search(ln)]
+    reason = matched_lines[0][:240] if matched_lines else match.group(0)
+    backup_key = load_backup_api_key()
+    if not backup_key:
+        print(
+            f"[agy-safe] subscription quota/auth error detected ({reason}), but fallback skipped: no backup API key configured at ~/.config/pure/gemini-api.env",
+            file=sys.stderr,
+        )
+        sys.exit(rc1)
+
+    # Prepare Attempt 2 args
+    api_args, _ = merge_settings_arg(clean_args, "gemini")
+    api_args, model_map = rewrite_model_for_api_mode(api_args)
+    if is_interactive:
+        api_args = rewrite_interactive_args(api_args, elapsed)
+
+    api_env = os.environ.copy()
+    api_env["GEMINI_API_KEY"] = backup_key
+
+    log_fallback_event(
+        reason=f"Attempt 1 exit {rc1}: {reason}",
+        exit_code=rc1,
+        model_map=model_map,
+        custom_key=backup_key,
+    )
+
+    masked_msg = f"[agy-safe] subscription quota/auth failure ({reason}); falling back to Gemini API Key"
+    if model_map:
+        masked_msg += f" (model: {model_map})"
+    print(masked_msg, file=sys.stderr)
+
+    # Attempt 2 execution — STRICTLY 1 ATTEMPT, ZERO INFINITE RETRIES
+    try:
+        rc2 = subprocess.call([agy_bin] + api_args, env=api_env)
+    except KeyboardInterrupt:
+        sys.exit(130)
+
+    if rc2 != 0:
+        print(f"[agy-safe] API key fallback completed with exit code {rc2}", file=sys.stderr)
+
+    sys.exit(rc2)
+
+
+# =============================================================================
+# Hermetic Self-Tests (agy-safe --selftest)
+# =============================================================================
+
+def run_selftest():
+    print("[agy-safe] Running hermetic self-tests...")
+    test_dir = tempfile.mkdtemp(prefix="agy-selftest-")
+    fake_agy = os.path.join(test_dir, "fake-agy.py")
+    fake_key_file = os.path.join(test_dir, "gemini-api.env")
+    fake_log_file = os.path.join(test_dir, "agy-fallback.log")
+
+    test_raw_key = "AIzaSyFakeKey1234567890abcdefTest"
+    test_aq_key = "AQ.FakeTestKey1234567890abcdefTest"
+
+    # Write fake key file
+    with open(fake_key_file, "w", encoding="utf-8") as f:
+        f.write(f'export GEMINI_API_KEY="{test_raw_key}"\n')
+    os.chmod(fake_key_file, 0o600)
+
+    # Fake agy implementation
+    fake_agy_code = """#!/usr/bin/env python3
+import json
+import os
+import sys
+
+args = sys.argv[1:]
+env_mode = os.environ.get("FAKE_AGY_SCENARIO", "success")
+
+# Record execution
+call_record = os.environ.get("FAKE_AGY_CALL_LOG", "")
+if call_record:
+    entry = {
+        "args": args,
+        "env_key": os.environ.get("GEMINI_API_KEY", ""),
+        "has_backup_env": "GEMINI_BACKUP_API_KEY" in os.environ,
+    }
+    with open(call_record, "a", encoding="utf-8") as f:
+        f.write(json.dumps(entry) + "\\n")
+
+# Check --log-file
+log_file = None
+for i, a in enumerate(args):
+    if a == "--log-file" and i + 1 < len(args):
+        log_file = args[i + 1]
+    elif a.startswith("--log-file="):
+        log_file = a.split("=", 1)[1]
+
+if env_mode == "success":
+    sys.exit(0)
+elif env_mode == "fail_429_then_ok":
+    # If GEMINI_API_KEY is present, succeed; else fail 429
+    if os.environ.get("GEMINI_API_KEY"):
+        sys.exit(0)
+    else:
+        err = "HTTP 429: RESOURCE_EXHAUSTED. Quota exceeded for subscription tier with key AIzaSyFakeKey1234567890abcdefTest."
+        if log_file:
+            with open(log_file, "a") as f:
+                f.write(err + "\\n")
+        print(err, file=sys.stderr)
+        sys.exit(1)
+elif env_mode == "fail_auth_then_ok":
+    if os.environ.get("GEMINI_API_KEY"):
+        sys.exit(0)
+    else:
+        err = "Authentication failed: OAuth token expired or sign-in required."
+        if log_file:
+            with open(log_file, "a") as f:
+                f.write(err + "\\n")
+        print(err, file=sys.stderr)
+        sys.exit(1)
+elif env_mode == "fail_bogus_flag":
+    print("Error: unknown flag --bogus", file=sys.stderr)
+    sys.exit(2)
+elif env_mode == "fail_both_429_and_500":
+    if os.environ.get("GEMINI_API_KEY"):
+        print("HTTP 500: Internal Server Error from API key", file=sys.stderr)
+        sys.exit(1)
+    else:
+        print("HTTP 429: RESOURCE_EXHAUSTED quota exceeded", file=sys.stderr)
+        sys.exit(1)
+elif env_mode == "leak_probe":
+    # Emit test secrets on stderr
+    print("leaked_key: AIzaSyFakeKey1234567890abcdefTest AQ.FakeTestKey1234567890abcdefTest", file=sys.stderr)
+    if os.environ.get("GEMINI_API_KEY"):
+        sys.exit(0)
+    else:
+        print("HTTP 429 quota exceeded", file=sys.stderr)
+        sys.exit(1)
+elif env_mode == "sigint":
+    sys.exit(130)
+else:
+    sys.exit(0)
+"""
+    with open(fake_agy, "w", encoding="utf-8") as f:
+        f.write(fake_agy_code)
+    os.chmod(fake_agy, 0o755)
+
+    self_py = os.path.abspath(__file__)
+    passed = 0
+    total = 10
+
+    def run_test_sub(scenario, extra_args=None, extra_env=None):
+        call_log = os.path.join(test_dir, f"calls-{time.time_ns()}.jsonl")
+        env = os.environ.copy()
+        # Clean external env vars so selftest is completely hermetic
+        env.pop("GEMINI_API_KEY", None)
+        env.pop("GEMINI_BACKUP_API_KEY", None)
+        env.pop("AGY_MODE", None)
+        env["AGY_BIN"] = fake_agy
+        env["AGY_BACKUP_KEY_FILE"] = fake_key_file
+        env["AGY_FALLBACK_LOG"] = fake_log_file
+        env["FAKE_AGY_SCENARIO"] = scenario
+        env["FAKE_AGY_CALL_LOG"] = call_log
+        if extra_env:
+            env.update(extra_env)
+
+        cmd = [sys.executable, self_py] + (extra_args or ["--print", "hello"])
+        p = subprocess.run(cmd, env=env, capture_output=True, text=True)
+        calls = []
+        if os.path.exists(call_log):
+            with open(call_log, "r", encoding="utf-8") as f:
+                for line in f:
+                    if line.strip():
+                        calls.append(json.loads(line))
+        return p, calls
+
+    try:
+        # Check 1: Subscription succeeds (rc=0) -> 1 attempt, subscription mode
+        p, calls = run_test_sub("success")
+        assert p.returncode == 0, f"Check 1 failed rc={p.returncode}"
+        assert len(calls) == 1, f"Check 1 call count != 1 ({len(calls)})"
+        assert not calls[0]["env_key"], "Check 1 leaked API key to subscription attempt"
+        assert any('{"modelProvider": ""}' in a or '{"modelProvider":""}' in a for a in calls[0]["args"]), "Check 1 missing modelProvider=''"
+        print("  [PASS] 1. Subscription succeeds (rc=0, 1 attempt, no API key)")
+        passed += 1
+
+        # Check 2: Subscription fails 429 -> falls back to API key mode, succeeds (rc=0), logged with redacted key
+        p, calls = run_test_sub("fail_429_then_ok")
+        assert p.returncode == 0, f"Check 2 failed rc={p.returncode}: {p.stderr}"
+        assert len(calls) == 2, f"Check 2 call count != 2 ({len(calls)})"
+        assert calls[1]["env_key"] == test_raw_key, "Check 2 missing API key in attempt 2"
+        assert os.path.exists(fake_log_file), "Check 2 fallback log missing"
+        with open(fake_log_file, "r", encoding="utf-8") as f:
+            log_txt = f.read()
+        assert test_raw_key not in log_txt, "Check 2 raw key leaked into fallback log!"
+        assert "[REDACTED_API_KEY]" in log_txt or "[REDACTED_SECRET]" in log_txt, "Check 2 redaction marker missing"
+        print("  [PASS] 2. Subscription fails 429 -> auto-fallback to API key mode, succeeds, key redacted in log")
+        passed += 1
+
+        # Check 3: Non-Gemini model claude-opus-5-5-high remaps cleanly to gemini-4-neon-high on API fallback
+        p, calls = run_test_sub("fail_429_then_ok", extra_args=["--model", "claude-opus-5-5-high", "--print", "test"])
+        assert p.returncode == 0, f"Check 3 failed rc={p.returncode}"
+        assert len(calls) == 2, f"Check 3 call count != 2 ({len(calls)})"
+        assert "claude-opus-5-5-high" in calls[0]["args"], "Check 3 attempt 1 missing original model"
+        assert "gemini-4-neon-high" in calls[1]["args"], "Check 3 attempt 2 model not remapped"
+        assert "claude-opus-5-5-high" not in calls[1]["args"], "Check 3 attempt 2 kept third-party model"
+        print("  [PASS] 3. Non-Gemini model remaps cleanly to gemini-4-neon-high on API fallback")
+        passed += 1
+
+        # Check 4: Caller env has GEMINI_API_KEY -> overrides directly into API-key mode (1 attempt)
+        p, calls = run_test_sub("success", extra_env={"GEMINI_API_KEY": "AIzaDirectKeyOverride1234567890abcdef"})
+        assert p.returncode == 0, f"Check 4 failed rc={p.returncode}"
+        assert len(calls) == 1, f"Check 4 call count != 1 ({len(calls)})"
+        assert any('{"modelProvider": "gemini"}' in a or '{"modelProvider":"gemini"}' in a for a in calls[0]["args"]), "Check 4 not in gemini mode"
+        print("  [PASS] 4. Caller env GEMINI_API_KEY overrides directly to API-key mode")
+        passed += 1
+
+        # Check 5: `agy-safe usage --json` forces subscription mode even if GEMINI_API_KEY in env
+        p, calls = run_test_sub("success", extra_args=["usage", "--json"], extra_env={"GEMINI_API_KEY": "AIzaDirectKeyOverride1234567890abcdef"})
+        assert p.returncode == 0, f"Check 5 failed rc={p.returncode}"
+        assert len(calls) == 1, f"Check 5 call count != 1 ({len(calls)})"
+        assert not calls[0]["env_key"], "Check 5 leaked env key to usage subcommand"
+        assert any('{"modelProvider": ""}' in a or '{"modelProvider":""}' in a for a in calls[0]["args"]), "Check 5 usage not forced to subscription"
+        print("  [PASS] 5. usage subcommand forces subscription mode even when GEMINI_API_KEY is present")
+        passed += 1
+
+        # Check 6: Subscription fails with non-quota error (--bogus, rc=2) -> NO fallback (1 attempt only)
+        p, calls = run_test_sub("fail_bogus_flag", extra_args=["--bogus"])
+        assert p.returncode == 2, f"Check 6 expected rc=2, got {p.returncode}"
+        assert len(calls) == 1, f"Check 6 attempted fallback on bogus flag ({len(calls)} calls)"
+        print("  [PASS] 6. Non-quota error does NOT trigger fallback (1 attempt only, returns rc=2)")
+        passed += 1
+
+        # Check 7: Subscription fails 429 when NO backup key exists -> fails cleanly with rc=1 (1 attempt)
+        p, calls = run_test_sub("fail_429_then_ok", extra_env={"AGY_BACKUP_KEY_FILE": "/nonexistent/key.env"})
+        assert p.returncode == 1, f"Check 7 expected rc=1, got {p.returncode}"
+        assert len(calls) == 1, f"Check 7 attempted fallback without key ({len(calls)} calls)"
+        print("  [PASS] 7. 429 without backup key exits cleanly with rc=1 and no retry loop")
+        passed += 1
+
+        # Check 8: Both Subscription (429) AND API key (500) fail -> exactly 2 attempts, no infinite loop
+        p, calls = run_test_sub("fail_both_429_and_500")
+        assert p.returncode == 1, f"Check 8 expected rc=1, got {p.returncode}"
+        assert len(calls) == 2, f"Check 8 call count != 2 ({len(calls)})"
+        print("  [PASS] 8. Both attempts fail -> strictly 2 attempts max (zero infinite retry loop)")
+        passed += 1
+
+        # Check 9: User interrupt (rc=130) -> never triggers fallback (1 attempt only)
+        p, calls = run_test_sub("sigint")
+        assert p.returncode == 130, f"Check 9 expected rc=130, got {p.returncode}"
+        assert len(calls) == 1, f"Check 9 attempted fallback on SIGINT ({len(calls)} calls)"
+        print("  [PASS] 9. User SIGINT (130) never triggers fallback (1 attempt only)")
+        passed += 1
+
+        # Check 10: Secret redaction negative check -> secrets never leak into fallback log
+        p, calls = run_test_sub("leak_probe")
+        assert p.returncode == 0, f"Check 10 failed rc={p.returncode}"
+        with open(fake_log_file, "r", encoding="utf-8") as f:
+            final_log = f.read()
+        assert test_raw_key not in final_log, "Check 10 AIza key leaked into fallback log!"
+        assert test_aq_key not in final_log, "Check 10 AQ key leaked into fallback log!"
+        print("  [PASS] 10. Strict secret redaction verification: zero AIza/AQ tokens leaked into logs")
+        passed += 1
+
+    finally:
+        shutil.rmtree(test_dir, ignore_errors=True)
+
+    print(f"\n[agy-safe] SELFTEST PASS {passed}/{total} checks passed.")
+
+
+if __name__ == "__main__":
+    main()

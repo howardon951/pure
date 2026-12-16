@@ -36,7 +36,10 @@ jobs:
           ffmpeg -version | head -1
 
       - name: Python syntax (py_compile)
-        run: python3 -m py_compile coo/debian/chief-discord.py coo/debian/tmux-ai-engine.py coo/debian/tmux-mcp.py
+        run: python3 -m py_compile coo/debian/chief-discord.py coo/debian/tmux-ai-engine.py coo/debian/tmux-mcp.py coo/debian/agy-safe
+
+      - name: agy-safe wrapper self-tests (offline, hermetic)
+        run: python3 coo/debian/agy-safe --selftest
 
       - name: Shell syntax (bash -n)
         run: |

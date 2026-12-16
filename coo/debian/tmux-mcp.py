@@ -7,7 +7,7 @@ import subprocess
 import sys
 from typing import Any
 
-PROTECTED_CMDS = {"agy", "claude", "codex"}
+PROTECTED_CMDS = {"agy", "agy-safe", "claude", "codex"}
 AI_ENGINE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "tmux-ai-engine.py")
 
 

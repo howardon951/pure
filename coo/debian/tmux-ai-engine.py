@@ -24,7 +24,7 @@ import time
 import traceback
 import unicodedata
 
-AI_CMDS = {"agy", "claude", "codex", "gemini", "opencode", "aider"}
+AI_CMDS = {"agy", "agy-safe", "claude", "codex", "gemini", "opencode", "aider"}
 STATE_FILE = f"/tmp/tmux-ai-state-{os.getuid()}.json"
 CHIEF_UNREAD_FILE = f"/tmp/chief-unread-{os.getuid()}.json"
 LOG_DIR = os.path.join(os.path.expanduser("~"), ".local", "state", "tmux-ai")
@@ -207,6 +207,7 @@ PUBLIC_IPV4_RE = re.compile(
 
 AI_ICONS = {
     "agy": "✦",
+    "agy-safe": "✦",
     "gemini": "✦",
     "claude": "✻",
     "codex": "◎",
@@ -1323,11 +1324,11 @@ def cmd_clear_errors():
 
 
 def build_dispatch_inner(cli_l, prompt_s):
-    if cli_l == "agy":
+    if cli_l in ("agy", "agy-safe"):
         return (
-            f"command -v agy >/dev/null 2>&1 && agy --dangerously-skip-permissions -i {shlex.quote(prompt_s)}; exec bash -l"
+            f"(command -v agy-safe >/dev/null 2>&1 && agy-safe --dangerously-skip-permissions -i {shlex.quote(prompt_s)} || (command -v agy >/dev/null 2>&1 && agy --dangerously-skip-permissions -i {shlex.quote(prompt_s)})); exec bash -l"
             if prompt_s
-            else "command -v agy >/dev/null 2>&1 && agy --dangerously-skip-permissions; exec bash -l"
+            else "(command -v agy-safe >/dev/null 2>&1 && agy-safe --dangerously-skip-permissions || (command -v agy >/dev/null 2>&1 && agy --dangerously-skip-permissions)); exec bash -l"
         )
     if cli_l == "claude":
         return (
@@ -1368,7 +1369,7 @@ def cmd_dispatch(session, name, directory, cli, prompt):
         sys.exit(1)
 
     cli_l = (cli or "").strip().lower()
-    allowed_clis = ("agy", "claude", "codex", "gemini", "shell")
+    allowed_clis = ("agy", "agy-safe", "claude", "codex", "gemini", "shell")
     if cli_l not in allowed_clis:
         print(f"Error: unsupported CLI '{cli}'. Allowed: {', '.join(allowed_clis)}", file=sys.stderr)
         sys.exit(1)

@@ -27,8 +27,9 @@ if command -v flock >/dev/null 2>&1; then
   fi
 fi
 
-if ! command -v agy >/dev/null 2>&1; then
-  printf '\n[chief-guard] agy not found in PATH. Dropping to shell.\n'
+AGY_CMD="$(command -v agy-safe || command -v agy || true)"
+if [[ -z "$AGY_CMD" ]]; then
+  printf '\n[chief-guard] agy/agy-safe not found in PATH. Dropping to shell.\n'
   exec bash -l
 fi
 
@@ -63,9 +64,9 @@ while true; do
   START_TS="$(date +%s)"
   RC=0
   if [[ "$FIRST_RUN" -eq 1 && "$MODE" == "boot" ]]; then
-    agy --dangerously-skip-permissions -i "$BOOT_PROMPT" || RC=$?
+    "$AGY_CMD" --dangerously-skip-permissions -i "$BOOT_PROMPT" || RC=$?
   else
-    agy --dangerously-skip-permissions --continue || RC=$?
+    "$AGY_CMD" --dangerously-skip-permissions --continue || RC=$?
   fi
   FIRST_RUN=0
   ELAPSED=$(( $(date +%s) - START_TS ))
