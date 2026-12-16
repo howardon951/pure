@@ -144,7 +144,10 @@ install_dotfiles_and_tmux() {
     install_dotfile "$PURE_DIR/coo/gemini/plugins/syuan-core/plugin.json" "$HOME/.gemini/config/plugins/syuan-core/plugin.json" 644
   fi
   if [ -x "$HOME/.config/debian/sync-agent-rules.sh" ] && [ -f "$PURE_DIR/coo/gemini/plugins/syuan-core/rules/AGENTS.md" ]; then
-    AGENT_RULES_MASTER="$PURE_DIR/coo/gemini/plugins/syuan-core/rules/AGENTS.md" "$HOME/.config/debian/sync-agent-rules.sh"
+    # Sync ends with its own --check; a drift report (e.g. a pre-existing ~/.gemini/GEMINI.md from Gemini CLI)
+    # must not abort the rest of the install under set -e.
+    AGENT_RULES_MASTER="$PURE_DIR/coo/gemini/plugins/syuan-core/rules/AGENTS.md" "$HOME/.config/debian/sync-agent-rules.sh" \
+      || echo "[pure] 警告：規則檢查未通過（見上方 [FAIL]），其餘安裝繼續進行。" >&2
   fi
   mkdir -p -m 700 "$HOME/.local/state/assistant" "$HOME/.local/state/tmux-ai"
 
