@@ -3799,12 +3799,17 @@ def build_usage_embed(usage_fn=None, api_usage_fn=None):
             in_txt = _fmt_compact_tokens(loc.get("input_tokens"))
             cache_txt = _fmt_compact_tokens(loc.get("cache_read_tokens"))
             out_txt = _fmt_compact_tokens(loc.get("output_tokens"))
-            billing_raw = str(api_usage.get("billing_url") or "https://aistudio.google.com/usage").strip()
-            billing_disp = re.sub(r"^https?://", "", billing_raw) or "aistudio.google.com/usage"
+            billing_raw = str(api_usage.get("billing_url") or "").strip().strip("`<>")
+            if not billing_raw:
+                billing_url = "https://aistudio.google.com/usage"
+            elif re.match(r"^https?://", billing_raw):
+                billing_url = billing_raw
+            else:
+                billing_url = "https://" + billing_raw.lstrip("/")
             api_lines = [
                 f"備援金鑰：{key_lbl} · 備援觸發：{fb_cnt} 次",
                 f"本機 24h：輸入 {in_txt} · 快取 {cache_txt} · 輸出 {out_txt}",
-                f"帳單：{billing_disp}",
+                f"帳單：[AI Studio 用量頁]({billing_url})",
             ]
             fields.append({
                 "name": "Gemini API 備援與本機 24h 實測",
@@ -7788,7 +7793,7 @@ def cmd_selftest():
         err_emb_2 = build_usage_embed(usage_fn=lambda: {"broken": True})
         assert err_emb_2["color"] == EMBED_COLOR_PINK and "查詢失敗" in err_emb_2["title"]
 
-        # Positive 20d: build_usage_embed with api_usage renders Gemini API telemetry field (zero emojis, zero orange)
+        # Positive 20d: build_usage_embed with api_usage renders Gemini API telemetry field (clickable URL, zero backticks, zero emojis, zero orange)
         api_pos_emb = build_usage_embed(
             usage_fn=lambda: mock_usage_sample,
             api_usage_fn=lambda: {
@@ -7800,9 +7805,41 @@ def cmd_selftest():
         )
         assert api_pos_emb["color"] != FORBIDDEN_ORANGE_COLOR
         api_pos_dump = json.dumps(api_pos_emb, ensure_ascii=False)
-        for must_have in ("Gemini API 備援與本機 24h 實測", "已就緒 (0600)", "2 次", "輸入 1.2M", "快取 420.0K", "輸出 18.5K", "帳單：aistudio.google.com/usage"):
+        api_field_val = next(f["value"] for f in api_pos_emb["fields"] if f["name"] == "Gemini API 備援與本機 24h 實測")
+        for must_have in (
+            "Gemini API 備援與本機 24h 實測",
+            "已就緒 (0600)",
+            "2 次",
+            "輸入 1.2M",
+            "快取 420.0K",
+            "輸出 18.5K",
+            "帳單：[AI Studio 用量頁](https://aistudio.google.com/usage)",
+            "https://aistudio.google.com/usage",
+        ):
             assert must_have in api_pos_dump, f"missing '{must_have}' in api_usage embed: {api_pos_dump}"
+        assert re.search(r"(?:\[[^\]]+\]\(https://aistudio\.google\.com/usage\)|(?<!`)https://aistudio\.google\.com/usage)", api_field_val), (
+            f"billing URL not clickable in api_usage field: {api_field_val}"
+        )
+        assert "`https://" not in api_field_val and "`http://" not in api_field_val, (
+            f"backtick-wrapped URL leaked into api_usage field: {api_field_val}"
+        )
         assert not _has_button_emoji(api_pos_dump), f"emoji leaked into api_usage embed: {api_pos_dump}"
+
+        # Negative 20d-url: backticked or scheme-less billing_url is normalized to clickable https:// without backticks
+        api_norm_emb = build_usage_embed(
+            usage_fn=lambda: mock_usage_sample,
+            api_usage_fn=lambda: {
+                "backup_key_configured": False,
+                "fallback_attempts": 0,
+                "local_24h_tokens": {},
+                "billing_url": "`aistudio.google.com/usage`",
+            },
+        )
+        api_norm_val = next(f["value"] for f in api_norm_emb["fields"] if f["name"] == "Gemini API 備援與本機 24h 實測")
+        assert "帳單：[AI Studio 用量頁](https://aistudio.google.com/usage)" in api_norm_val, (
+            f"scheme-less/backticked billing_url not normalized: {api_norm_val}"
+        )
+        assert "`https://" not in api_norm_val and "`aistudio" not in api_norm_val, f"backticks leaked: {api_norm_val}"
 
         # Negative 20e: failing or None api_usage_fn gracefully omits telemetry field without breaking subscription embed
         for bad_api_fn in (lambda: None, lambda: (_ for _ in ()).throw(RuntimeError("api-usage unavailable"))):
