@@ -362,6 +362,46 @@ def run_child(
 BILLING_URL = "https://aistudio.google.com/usage"
 
 
+def _is_valid_https_url(url: str) -> bool:
+    if not isinstance(url, str) or not url.startswith("https://"):
+        return False
+    if "`" in url or any(ch.isspace() or ord(ch) < 32 for ch in url):
+        return False
+    host = url[len("https://"):].split("/", 1)[0].split("?", 1)[0]
+    return bool(host)
+
+
+def load_api_billing_url() -> str:
+    """Resolve AI Studio billing/usage URL from env or local config file, falling back to BILLING_URL."""
+    env_url = os.environ.get("AGY_API_BILLING_URL", "").strip()
+    if _is_valid_https_url(env_url):
+        return env_url
+
+    url_file = os.environ.get(
+        "AGY_API_BILLING_URL_FILE",
+        os.path.expanduser("~/.config/pure/api-billing-url"),
+    )
+    if not url_file:
+        return BILLING_URL
+
+    try:
+        st = os.lstat(url_file)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            return BILLING_URL
+        if st.st_uid != os.getuid():
+            return BILLING_URL
+        with open(url_file, "r", encoding="utf-8", errors="replace") as f:
+            for raw in f:
+                line = raw.strip()
+                if not line or line.startswith("#"):
+                    continue
+                return line if _is_valid_https_url(line) else BILLING_URL
+    except OSError:
+        return BILLING_URL
+
+    return BILLING_URL
+
+
 def _safe_nonneg_int(val) -> int:
     try:
         n = int(val)
@@ -486,7 +526,7 @@ def build_api_usage_report() -> tuple[dict | None, int]:
         "cost": None,
         "backup_key_configured": bool(load_backup_api_key(silent=True)),
         "local_24h_tokens": scan_local_24h_tokens(),
-        "billing_url": BILLING_URL,
+        "billing_url": load_api_billing_url(),
     }
     return report, 0
 
@@ -500,7 +540,7 @@ def format_usage_telemetry_block(report: dict) -> str:
     cache_s = _fmt_compact_tokens(loc.get("cache_read_tokens"))
     out_s = _fmt_compact_tokens(loc.get("output_tokens"))
     steps = _safe_nonneg_int(loc.get("steps"))
-    billing = report.get("billing_url") or BILLING_URL
+    billing = report.get("billing_url") or load_api_billing_url()
     return (
         "Gemini API (Local Telemetry):\n"
         f"  Backup key: {key_txt} | Fallbacks: {fb}\n"
@@ -999,7 +1039,7 @@ else:
 
     self_py = os.path.abspath(__file__)
     passed = 0
-    total = 23
+    total = 24
 
     def run_test_sub(scenario, extra_args=None, extra_env=None):
         call_log = os.path.join(test_dir, f"calls-{time.time_ns()}.jsonl")
@@ -1010,8 +1050,10 @@ else:
         env.pop("AGY_MODE", None)
         env.pop("AGY_PERMISSION_MODE", None)
         env.pop("AGY_PREFLIGHT_QUOTA", None)
+        env.pop("AGY_API_BILLING_URL", None)
         env.pop("FAKE_AGY_USAGE_JSON", None)
         env.pop("FAKE_AGY_USAGE_TEXT", None)
+        env["AGY_API_BILLING_URL_FILE"] = os.path.join(test_dir, "missing-billing-url")
         env["AGY_BRAIN_DIR"] = os.path.join(test_dir, "empty-brain")
         env["AGY_BIN"] = fake_agy
         env["AGY_BACKUP_KEY_FILE"] = fake_key_file
@@ -1297,6 +1339,57 @@ else:
         assert any('{"modelProvider": ""}' in a or '{"modelProvider":""}' in a for a in launch_calls_2[0]["args"])
         assert not os.path.exists(preflight_neg_log), "Check 23 unexpectedly logged preflight fallback"
         print("  [PASS] 23. Preflight quota > 0% (3%) keeps --managed in subscription mode cleanly")
+        passed += 1
+
+        # Check 24: load_api_billing_url() positive (file + env override) & negative (invalid schemes, whitespace/backticks, symlink, missing)
+        valid_url = "https://aistudio.google.com/usage?timeRange=last-28-days&project=example-proj"
+        env_override_url = "https://aistudio.google.com/usage?timeRange=last-7-days&project=env-proj"
+        url_file_ok = os.path.join(test_dir, "api-billing-url-ok")
+        with open(url_file_ok, "w", encoding="utf-8") as f:
+            f.write(f"# local project deep-link\n\n{valid_url}\n")
+        os.chmod(url_file_ok, 0o600)
+
+        # Positive 24a: valid local file sets billing_url cleanly
+        p_b_ok, calls_b_ok = run_test_sub("success", extra_args=["api-usage", "--json"], extra_env={"AGY_API_BILLING_URL_FILE": url_file_ok})
+        assert p_b_ok.returncode == 0 and calls_b_ok == [], f"Check 24a failed rc={p_b_ok.returncode}"
+        assert json.loads(p_b_ok.stdout)["billing_url"] == valid_url, f"Check 24a wrong billing_url: {p_b_ok.stdout}"
+
+        # Positive 24b: AGY_API_BILLING_URL env takes precedence over file
+        p_b_env, _ = run_test_sub(
+            "success",
+            extra_args=["api-usage", "--json"],
+            extra_env={"AGY_API_BILLING_URL": env_override_url, "AGY_API_BILLING_URL_FILE": url_file_ok},
+        )
+        assert p_b_env.returncode == 0 and json.loads(p_b_env.stdout)["billing_url"] == env_override_url, "Check 24b env override failed"
+
+        # Negative 24c: invalid schemes / backticks / whitespace fall back cleanly to default
+        for idx, bad_val in enumerate((
+            "javascript:alert(1)",
+            "http://aistudio.google.com/usage",
+            "https://aistudio.google.com/usage extra",
+            "https://aistudio.google.com/`usage`",
+        )):
+            bad_file = os.path.join(test_dir, f"api-billing-url-bad-{idx}")
+            with open(bad_file, "w", encoding="utf-8") as f:
+                f.write(bad_val + "\n")
+            p_bad_url, _ = run_test_sub("success", extra_args=["api-usage", "--json"], extra_env={"AGY_API_BILLING_URL_FILE": bad_file})
+            assert p_bad_url.returncode == 0
+            assert json.loads(p_bad_url.stdout)["billing_url"] == BILLING_URL, f"Check 24c accepted unsafe URL {bad_val!r}"
+
+        # Negative 24d: symlink to valid file is rejected and falls back cleanly to default
+        url_symlink = os.path.join(test_dir, "api-billing-url-symlink")
+        os.symlink(url_file_ok, url_symlink)
+        p_b_sym, _ = run_test_sub("success", extra_args=["api-usage", "--json"], extra_env={"AGY_API_BILLING_URL_FILE": url_symlink})
+        assert p_b_sym.returncode == 0 and json.loads(p_b_sym.stdout)["billing_url"] == BILLING_URL, "Check 24d accepted symlink billing URL file"
+
+        # Negative 24e: missing file and invalid env URL fall back cleanly to default
+        p_b_miss, _ = run_test_sub(
+            "success",
+            extra_args=["api-usage", "--json"],
+            extra_env={"AGY_API_BILLING_URL": "javascript:alert(1)", "AGY_API_BILLING_URL_FILE": os.path.join(test_dir, "no-such-url-file")},
+        )
+        assert p_b_miss.returncode == 0 and json.loads(p_b_miss.stdout)["billing_url"] == BILLING_URL, "Check 24e did not fall back on missing file"
+        print("  [PASS] 24. Local billing URL file/env deep-link works (positive) and unsafe/symlink/missing inputs fall back to default (negative)")
         passed += 1
 
     finally:
