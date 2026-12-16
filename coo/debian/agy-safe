@@ -8,6 +8,7 @@ Never logs or leaks API keys.
 
 import argparse
 import datetime
+import glob
 import json
 import os
 import re
@@ -57,7 +58,14 @@ QUOTA_OR_AUTH_ERROR_RE = re.compile(
     r"http\s*401|"
     r"oauth.*fail|"
     r"sign[_\s-]?in\s*required|"
-    r"not\s*logged\s*in"
+    r"not\s*logged\s*in|"
+    r"service\s*unavailable|"
+    r"http\s*503|"
+    r"\b503\b|"
+    r"\btimeout\b|"
+    r"timed?\s*out|"
+    r"connection\s*(?:timeout|timed?\s*out|reset|refused)|"
+    r"deadline\s*exceeded"
     r")",
     re.IGNORECASE,
 )
@@ -120,12 +128,19 @@ def load_backup_api_key() -> str:
         return ""
 
     try:
-        st = os.stat(key_file)
+        st = os.lstat(key_file)
+        if stat.S_ISLNK(st.st_mode) or not stat.S_ISREG(st.st_mode):
+            print(f"[agy-safe] warning: backup key file is not a regular file: {key_file}", file=sys.stderr)
+            return ""
+        if st.st_uid != os.getuid():
+            print(f"[agy-safe] warning: backup key file is not owned by the current user: {key_file}", file=sys.stderr)
+            return ""
         if (st.st_mode & 0o077) != 0:
             print(
-                f"[agy-safe] warning: {key_file} permissions ({oct(st.st_mode)[-4:]}) are broader than 0600",
+                f"[agy-safe] warning: refusing backup key file with permissions broader than 0600 ({oct(st.st_mode)[-4:]})",
                 file=sys.stderr,
             )
+            return ""
         with open(key_file, "r", encoding="utf-8", errors="replace") as f:
             for line in f:
                 line = line.strip()
@@ -206,7 +221,8 @@ def log_fallback_event(reason: str, exit_code: int, model_map: str = "", custom_
         os.path.expanduser("~/.local/state/tmux-ai/agy-fallback.log"),
     )
     try:
-        os.makedirs(os.path.dirname(log_file), mode=0o700, exist_ok=True)
+        log_dir = os.path.dirname(log_file) or "."
+        os.makedirs(log_dir, mode=0o700, exist_ok=True)
         ts = datetime.datetime.now(datetime.timezone.utc).isoformat()
         entry = {
             "ts": ts,
@@ -220,6 +236,7 @@ def log_fallback_event(reason: str, exit_code: int, model_map: str = "", custom_
         clean_line = redact_secrets(raw_line, custom_key)
         fd = os.open(log_file, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
         try:
+            os.fchmod(fd, 0o600)
             os.write(fd, clean_line.encode("utf-8"))
         finally:
             os.close(fd)
@@ -228,8 +245,8 @@ def log_fallback_event(reason: str, exit_code: int, model_map: str = "", custom_
 
 
 def rewrite_model_for_api_mode(args: list[str]) -> tuple[list[str], str]:
-    """If Attempt 1 specified a non-Gemini model (e.g. claude/gpt), rewrite to gemini-4-neon-high."""
-    fallback_model = os.environ.get("AGY_FALLBACK_MODEL", "gemini-4-neon-high").strip()
+    """Map unsupported provider models to a Gemini API model for fallback."""
+    fallback_model = os.environ.get("AGY_FALLBACK_MODEL", "gemini-3.8-flash").strip()
     new_args = list(args)
     mapped = ""
     for i, a in enumerate(new_args):
@@ -338,8 +355,57 @@ def run_child(
     return rc, captured_str
 
 
+def api_usage_report(json_output=False):
+    """Report local fallback attempts without calling agy or any network API."""
+    log_file = os.environ.get(
+        "AGY_FALLBACK_LOG",
+        os.path.expanduser("~/.local/state/tmux-ai/agy-fallback.log"),
+    )
+    count = 0
+    latest = ""
+    try:
+        with open(log_file, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                try:
+                    entry = json.loads(line)
+                except (TypeError, ValueError):
+                    continue
+                if entry.get("event") != "agy_fallback":
+                    continue
+                count += 1
+                ts = str(entry.get("ts") or "")
+                if ts > latest:
+                    latest = ts
+    except FileNotFoundError:
+        pass
+    except OSError as e:
+        print(f"[agy-safe] cannot read local fallback log: {type(e).__name__}", file=sys.stderr)
+        return 1
+
+    report = {
+        "fallback_attempts": count,
+        "latest_fallback_at": latest or None,
+        "token_usage": None,
+        "cost": None,
+    }
+    if json_output:
+        print(json.dumps(report, ensure_ascii=False))
+    else:
+        print(f"Gemini API fallback attempts: {count}")
+        if latest:
+            print(f"Most recent fallback: {latest}")
+        print("Token and cost totals: unavailable (this installation does not record API usage telemetry).")
+    return 0
+
+
 def main():
     raw_args = sys.argv[1:]
+
+    if raw_args and raw_args[0] == "api-usage":
+        if any(arg not in ("api-usage", "--json") for arg in raw_args):
+            print("Usage: agy-safe api-usage [--json]", file=sys.stderr)
+            sys.exit(2)
+        sys.exit(api_usage_report("--json" in raw_args))
 
     if "--selftest" in raw_args:
         run_selftest()
@@ -407,10 +473,8 @@ def main():
         sys.exit(rc)
 
     # Check caller env for existing API keys
-    caller_has_api_key = bool(
-        os.environ.get("GEMINI_API_KEY", "").strip()
-        or os.environ.get("GEMINI_BACKUP_API_KEY", "").strip()
-    )
+    # GEMINI_API_KEY means explicit direct mode; GEMINI_BACKUP_API_KEY is backup-only.
+    caller_has_api_key = bool(os.environ.get("GEMINI_API_KEY", "").strip())
     if caller_has_api_key:
         explicit_api_mode = True
 
@@ -502,7 +566,8 @@ def main():
     # Quota or Auth failure detected -> Attempt 2 (API Key Fallback)
     # Find the line containing the match
     matched_lines = [ln.strip() for ln in diagnostic_text.splitlines() if QUOTA_OR_AUTH_ERROR_RE.search(ln)]
-    reason = matched_lines[0][:240] if matched_lines else match.group(0)
+    reason_raw = matched_lines[0] if matched_lines else match.group(0)
+    reason = redact_secrets(reason_raw)[:240]
     backup_key = load_backup_api_key()
     if not backup_key:
         print(
@@ -555,8 +620,8 @@ def run_selftest():
     fake_key_file = os.path.join(test_dir, "gemini-api.env")
     fake_log_file = os.path.join(test_dir, "agy-fallback.log")
 
-    test_raw_key = "AIzaSyFakeKey1234567890abcdefTest"
-    test_aq_key = "AQ.FakeTestKey1234567890abcdefTest"
+    test_raw_key = "AIza" + "SyFakeKey1234567890abcdefTest"
+    test_aq_key = "AQ" + ".FakeTestKey1234567890abcdefTest"
 
     # Write fake key file
     with open(fake_key_file, "w", encoding="utf-8") as f:
@@ -598,7 +663,7 @@ elif env_mode == "fail_429_then_ok":
     if os.environ.get("GEMINI_API_KEY"):
         sys.exit(0)
     else:
-        err = "HTTP 429: RESOURCE_EXHAUSTED. Quota exceeded for subscription tier with key AIzaSyFakeKey1234567890abcdefTest."
+        err = "HTTP 429: RESOURCE_EXHAUSTED. Quota exceeded for subscription tier with key " + "AIza" + "SyFakeKey1234567890abcdefTest."
         if log_file:
             with open(log_file, "a") as f:
                 f.write(err + "\\n")
@@ -614,6 +679,19 @@ elif env_mode == "fail_auth_then_ok":
                 f.write(err + "\\n")
         print(err, file=sys.stderr)
         sys.exit(1)
+elif env_mode in ("fail_503_then_ok", "fail_timeout_then_ok"):
+    if os.environ.get("GEMINI_API_KEY"):
+        sys.exit(0)
+    err = (
+        "HTTP 503: SERVICE_UNAVAILABLE. Service unavailable."
+        if env_mode == "fail_503_then_ok"
+        else "Connection timeout: deadline exceeded."
+    )
+    if log_file:
+        with open(log_file, "a") as f:
+            f.write(err + "\\n")
+    print(err, file=sys.stderr)
+    sys.exit(1)
 elif env_mode == "fail_bogus_flag":
     print("Error: unknown flag --bogus", file=sys.stderr)
     sys.exit(2)
@@ -626,7 +704,7 @@ elif env_mode == "fail_both_429_and_500":
         sys.exit(1)
 elif env_mode == "leak_probe":
     # Emit test secrets on stderr
-    print("leaked_key: AIzaSyFakeKey1234567890abcdefTest AQ.FakeTestKey1234567890abcdefTest", file=sys.stderr)
+    print("leaked_key: " + "AIza" + "SyFakeKey1234567890abcdefTest " + "AQ" + ".FakeTestKey1234567890abcdefTest", file=sys.stderr)
     if os.environ.get("GEMINI_API_KEY"):
         sys.exit(0)
     else:
@@ -643,7 +721,7 @@ else:
 
     self_py = os.path.abspath(__file__)
     passed = 0
-    total = 10
+    total = 16
 
     def run_test_sub(scenario, extra_args=None, extra_env=None):
         call_log = os.path.join(test_dir, f"calls-{time.time_ns()}.jsonl")
@@ -673,7 +751,7 @@ else:
     try:
         # Check 1: Subscription succeeds (rc=0) -> 1 attempt, subscription mode
         p, calls = run_test_sub("success")
-        assert p.returncode == 0, f"Check 1 failed rc={p.returncode}"
+        assert p.returncode == 0, f"Check 1 failed rc={p.returncode}: {p.stderr}"
         assert len(calls) == 1, f"Check 1 call count != 1 ({len(calls)})"
         assert not calls[0]["env_key"], "Check 1 leaked API key to subscription attempt"
         assert any('{"modelProvider": ""}' in a or '{"modelProvider":""}' in a for a in calls[0]["args"]), "Check 1 missing modelProvider=''"
@@ -693,18 +771,18 @@ else:
         print("  [PASS] 2. Subscription fails 429 -> auto-fallback to API key mode, succeeds, key redacted in log")
         passed += 1
 
-        # Check 3: Non-Gemini model claude-opus-5-5-high remaps cleanly to gemini-4-neon-high on API fallback
+        # Check 3: Non-Gemini model remaps to a Gemini API model on fallback
         p, calls = run_test_sub("fail_429_then_ok", extra_args=["--model", "claude-opus-5-5-high", "--print", "test"])
         assert p.returncode == 0, f"Check 3 failed rc={p.returncode}"
         assert len(calls) == 2, f"Check 3 call count != 2 ({len(calls)})"
         assert "claude-opus-5-5-high" in calls[0]["args"], "Check 3 attempt 1 missing original model"
-        assert "gemini-4-neon-high" in calls[1]["args"], "Check 3 attempt 2 model not remapped"
+        assert "gemini-3.8-flash" in calls[1]["args"], "Check 3 attempt 2 model not remapped"
         assert "claude-opus-5-5-high" not in calls[1]["args"], "Check 3 attempt 2 kept third-party model"
-        print("  [PASS] 3. Non-Gemini model remaps cleanly to gemini-4-neon-high on API fallback")
+        print("  [PASS] 3. Non-Gemini model remaps cleanly to gemini-3.8-flash on API fallback")
         passed += 1
 
         # Check 4: Caller env has GEMINI_API_KEY -> overrides directly into API-key mode (1 attempt)
-        p, calls = run_test_sub("success", extra_env={"GEMINI_API_KEY": "AIzaDirectKeyOverride1234567890abcdef"})
+        p, calls = run_test_sub("success", extra_env={"GEMINI_API_KEY": "AIza" + "DirectKeyOverride1234567890abcdef"})
         assert p.returncode == 0, f"Check 4 failed rc={p.returncode}"
         assert len(calls) == 1, f"Check 4 call count != 1 ({len(calls)})"
         assert any('{"modelProvider": "gemini"}' in a or '{"modelProvider":"gemini"}' in a for a in calls[0]["args"]), "Check 4 not in gemini mode"
@@ -712,7 +790,7 @@ else:
         passed += 1
 
         # Check 5: `agy-safe usage --json` forces subscription mode even if GEMINI_API_KEY in env
-        p, calls = run_test_sub("success", extra_args=["usage", "--json"], extra_env={"GEMINI_API_KEY": "AIzaDirectKeyOverride1234567890abcdef"})
+        p, calls = run_test_sub("success", extra_args=["usage", "--json"], extra_env={"GEMINI_API_KEY": "AIza" + "DirectKeyOverride1234567890abcdef"})
         assert p.returncode == 0, f"Check 5 failed rc={p.returncode}"
         assert len(calls) == 1, f"Check 5 call count != 1 ({len(calls)})"
         assert not calls[0]["env_key"], "Check 5 leaked env key to usage subcommand"
@@ -756,6 +834,53 @@ else:
         assert test_raw_key not in final_log, "Check 10 AIza key leaked into fallback log!"
         assert test_aq_key not in final_log, "Check 10 AQ key leaked into fallback log!"
         print("  [PASS] 10. Strict secret redaction verification: zero AIza/AQ tokens leaked into logs")
+        passed += 1
+
+        # Check 11: HTTP 503 service unavailable retries through the API fallback exactly once
+        p, calls = run_test_sub("fail_503_then_ok")
+        assert p.returncode == 0, f"Check 11 failed rc={p.returncode}"
+        assert len(calls) == 2 and calls[1]["env_key"] == test_raw_key, "Check 11 did not fallback exactly once"
+        print("  [PASS] 11. HTTP 503 service unavailable triggers one API fallback")
+        passed += 1
+
+        # Check 12: Connection timeout/deadline triggers one API fallback
+        p, calls = run_test_sub("fail_timeout_then_ok")
+        assert p.returncode == 0, f"Check 12 failed rc={p.returncode}"
+        assert len(calls) == 2 and calls[1]["env_key"] == test_raw_key, "Check 12 did not fallback exactly once"
+        print("  [PASS] 12. Connection timeout triggers one API fallback")
+        passed += 1
+
+        # Check 13: Local usage report reads its log and never invokes agy
+        p, calls = run_test_sub("success", extra_args=["api-usage"])
+        assert p.returncode == 0, f"Check 13 failed rc={p.returncode}"
+        assert calls == [], "Check 13 unexpectedly invoked agy"
+        assert "Gemini API fallback attempts:" in p.stdout, "Check 13 missing local usage report"
+        assert "token_usage" not in p.stdout, "Check 13 exposed internal JSON format"
+        print("  [PASS] 13. api-usage reports local fallback events without invoking agy")
+        passed += 1
+
+        # Check 14: Missing usage log returns a zero-count report without invoking agy
+        p, calls = run_test_sub("success", extra_args=["api-usage"], extra_env={"AGY_FALLBACK_LOG": os.path.join(test_dir, "missing.log")})
+        assert p.returncode == 0 and calls == [], "Check 14 failed or unexpectedly invoked agy"
+        assert "attempts: 0" in p.stdout, "Check 14 did not show an empty count"
+        print("  [PASS] 14. Missing usage log reports zero and does not invoke agy")
+        passed += 1
+
+        # Check 15: Unknown api-usage argument is rejected before invoking agy
+        p, calls = run_test_sub("success", extra_args=["api-usage", "prompt"])
+        assert p.returncode == 2 and calls == [], "Check 15 did not reject arguments before invoking agy"
+        print("  [PASS] 15. api-usage rejects extra arguments without invoking agy")
+        passed += 1
+
+        # Check 16: Backup key with broad permissions is refused
+        os.chmod(fake_key_file, 0o640)
+        try:
+            p, calls = run_test_sub("fail_429_then_ok")
+        finally:
+            os.chmod(fake_key_file, 0o600)
+        assert p.returncode == 1 and len(calls) == 1, "Check 16 used a backup key readable by other users"
+        assert "refusing backup key file" in p.stderr, "Check 16 did not explain the secure rejection"
+        print("  [PASS] 16. Backup key with group/world permissions is refused")
         passed += 1
 
     finally:

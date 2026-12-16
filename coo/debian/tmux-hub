@@ -152,7 +152,7 @@ attach_or_switch() {
 agy_boot_cmd() {
   local prompt="$1"
   local inner
-  printf -v inner '(command -v agy-safe >/dev/null 2>&1 && agy-safe --dangerously-skip-permissions -i %q || (command -v agy >/dev/null 2>&1 && agy --dangerously-skip-permissions -i %q)); exec bash -l' "$prompt" "$prompt"
+  printf -v inner 'if command -v agy-safe >/dev/null 2>&1; then agy-safe --dangerously-skip-permissions -i %q; elif command -v agy >/dev/null 2>&1; then agy --dangerously-skip-permissions -i %q; fi; exec bash -l' "$prompt" "$prompt"
   printf 'bash -lc %q' "$inner"
 }
 
@@ -742,7 +742,7 @@ def git_info(path):
     return {"branch": br, "dirty": len(dirty_lines), "dirty_lines": dirty_lines, "last_commit": last_commit}
 
 def get_agy_quota_line():
-    cache = f"/tmp/agy-usage-cache-{os.getuid()}.txt"
+    cache = os.path.join(os.path.expanduser("~"), ".local", "state", "tmux-ai", "agy-usage-cache.txt")
     stale = True
     cached_txt = ""
     try:
@@ -757,9 +757,9 @@ def get_agy_quota_line():
 
     if stale:
         refresh_py = r"""
-import os, re, subprocess
-cache = f"/tmp/agy-usage-cache-{os.getuid()}.txt"
-tmp = f"{cache}.{os.getpid()}.tmp"
+import os, re, subprocess, tempfile
+cache = os.path.join(os.path.expanduser("~"), ".local", "state", "tmux-ai", "agy-usage-cache.txt")
+tmp = ""
 try:
     r = subprocess.run(["agy", "--settings", "{\"modelProvider\":\"\"}", "usage"], capture_output=True, text=True, timeout=12)
     out = re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", r.stdout or "")
@@ -792,9 +792,13 @@ try:
             if cw: cp.append(f"7d {cw}")
             parts.append("Claude/GPT " + " · ".join(cp))
     if parts:
-        with open(tmp, "w", encoding="utf-8") as f:
+        os.makedirs(os.path.dirname(cache), mode=0o700, exist_ok=True)
+        os.chmod(os.path.dirname(cache), 0o700)
+        fd, tmp = tempfile.mkstemp(prefix=".agy-usage-cache-", dir=os.path.dirname(cache))
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             f.write("  │  ".join(parts) + "\n")
         os.replace(tmp, cache)
+        os.chmod(cache, 0o600)
 except Exception:
     try:
         if os.path.exists(tmp): os.unlink(tmp)
@@ -820,7 +824,7 @@ kind = sys.argv[1] if len(sys.argv) > 1 else "sess"
 target = sys.argv[2] if len(sys.argv) > 2 else ""
 
 # Load cached engine state (0ms, no subprocess!)
-state_file = f"/tmp/tmux-ai-state-{os.getuid()}.json"
+state_file = os.path.join(home, ".local", "state", "tmux-ai", "state.json")
 state_panes = {}
 try:
     with open(state_file, "r", encoding="utf-8") as f:
@@ -1235,7 +1239,7 @@ ensure_assistant_session() {
     else
       local boot_prompt="Read ~/.config/debian/assistant-brief.md, ~/.local/state/assistant/MEMORY.md, ~/.local/state/assistant/TASKS.md, ~/.local/state/assistant/HANDOFF.md, and ~/hermes/AGENTS.md, then run ~/.config/debian/tmux-ai-engine.py json. Greet me concisely in Traditional Chinese with 1-line status of each active worker/agent and top pending items from TASKS.md. Stay ready to orchestrate."
       local boot_cmd
-      printf -v boot_cmd '(command -v agy-safe >/dev/null 2>&1 && agy-safe --dangerously-skip-permissions -i %q || (command -v agy >/dev/null 2>&1 && agy --dangerously-skip-permissions -i %q)); exec bash -l' "$boot_prompt" "$boot_prompt"
+      printf -v boot_cmd 'if command -v agy-safe >/dev/null 2>&1; then agy-safe --dangerously-skip-permissions -i %q; elif command -v agy >/dev/null 2>&1; then agy --dangerously-skip-permissions -i %q; fi; exec bash -l' "$boot_prompt" "$boot_prompt"
       tmux new-session -d -s "assistant" -c "$dir" -n "chief" "bash -lc $(printf '%q' "$boot_cmd")"
     fi
   fi
@@ -1393,7 +1397,7 @@ cmd_fleet_view() {
 _refresh_quota_cache() {
   local raw="$1"
   python3 - "$raw" <<'PY' >/dev/null 2>&1 || true
-import os, re, sys
+import os, re, sys, tempfile
 out = re.sub(r"\x1b\[[0-9;]*[a-zA-Z]", "", sys.argv[1] if len(sys.argv) > 1 else "")
 g5 = gw = c5 = cw = None
 for ln in out.splitlines():
@@ -1423,12 +1427,23 @@ if c5 or cw:
         if c5: cp.append(f"5h {c5}")
         if cw: cp.append(f"7d {cw}")
         parts.append("Claude/GPT " + " · ".join(cp))
-if parts:
-    cache = f"/tmp/agy-usage-cache-{os.getuid()}.txt"
-    tmp = f"{cache}.{os.getpid()}.tmp"
-    with open(tmp, "w", encoding="utf-8") as f:
-        f.write("  │  ".join(parts) + "\n")
-    os.replace(tmp, cache)
+tmp = ""
+try:
+    if parts:
+        cache = os.path.join(os.path.expanduser("~"), ".local", "state", "tmux-ai", "agy-usage-cache.txt")
+        os.makedirs(os.path.dirname(cache), mode=0o700, exist_ok=True)
+        os.chmod(os.path.dirname(cache), 0o700)
+        fd, tmp = tempfile.mkstemp(prefix=".agy-usage-cache-", dir=os.path.dirname(cache))
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write("  │  ".join(parts) + "\n")
+        os.replace(tmp, cache)
+        os.chmod(cache, 0o600)
+except Exception:
+    if tmp:
+        try:
+            os.unlink(tmp)
+        except OSError:
+            pass
 PY
 }
 
@@ -1436,12 +1451,28 @@ cmd_quota_view() {
   local raw=""
   raw="$(agy --settings '{"modelProvider":""}' usage 2>&1 || true)"
   _refresh_quota_cache "$raw"
+  local api_out=""
+  local agy_safe_bin=""
+  agy_safe_bin="$(command -v agy-safe || true)"
+  [[ -z "$agy_safe_bin" && -x "$HOME/.config/debian/agy-safe" ]] && agy_safe_bin="$HOME/.config/debian/agy-safe"
+  [[ -z "$agy_safe_bin" && -x "$HOME/.local/bin/agy-safe" ]] && agy_safe_bin="$HOME/.local/bin/agy-safe"
+  if [[ -n "$agy_safe_bin" && -x "$agy_safe_bin" ]]; then
+    api_out="$("$agy_safe_bin" api-usage 2>&1 || true)"
+  fi
   if [[ -t 1 ]]; then
-    printf '\033[2J\033[H\n  \033[1m\033[38;2;203;166;247m✦ agy Live Quota\033[0m\n\n%s\n\n' "$raw"
+    if [[ -n "$api_out" ]]; then
+      printf '\033[2J\033[H\n  \033[1m\033[38;2;203;166;247m✦ agy Live Quota\033[0m\n\n%s\n\n%s\n\n' "$raw" "$api_out"
+    else
+      printf '\033[2J\033[H\n  \033[1m\033[38;2;203;166;247m✦ agy Live Quota\033[0m\n\n%s\n\n' "$raw"
+    fi
     printf '  \033[2mPress any key to close...\033[0m'
     read -r -n1 -s || true
   else
-    printf '%s\n' "$raw"
+    if [[ -n "$api_out" ]]; then
+      printf '%s\n\n%s\n' "$raw" "$api_out"
+    else
+      printf '%s\n' "$raw"
+    fi
   fi
 }
 

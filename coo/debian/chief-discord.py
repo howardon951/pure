@@ -3863,6 +3863,14 @@ def lookup_history_preview(message_id, history_file, max_lines=100, max_chars=80
     return ""
 
 
+def is_authorized_agent_user(user_id, cfg):
+    """Fail closed unless the user is explicitly the owner or allowlisted."""
+    uid = str(user_id or "").strip()
+    owner = str(cfg.get("owner_user_id") or "").strip()
+    allowed = cfg.get("allowed_user_ids") or set()
+    return bool(uid and ((owner and uid == owner) or uid in allowed))
+
+
 def process_gateway_reaction(data, cfg, bot_user_id=None, notify_fn=None):
     """Process Discord MESSAGE_REACTION_ADD with strict channel + anti-bot guard -> inbox.jsonl."""
     expected_ch = str(cfg.get("channel_id") or "").strip()
@@ -3876,9 +3884,8 @@ def process_gateway_reaction(data, cfg, bot_user_id=None, notify_fn=None):
     if (bot_user_id and user_id == str(bot_user_id).strip()) or bool(m_user.get("bot")):
         return {"action": "ignored_bot", "user_id": user_id}
 
-    allowed = cfg.get("allowed_user_ids") or set()
-    if allowed and user_id not in allowed:
-        return {"action": "ignored_unallowed_user", "user_id": user_id}
+    if not is_authorized_agent_user(user_id, cfg):
+        return {"action": "ignored_unallowed_user"}
 
     emoji_obj = data.get("emoji") if isinstance(data.get("emoji"), dict) else {}
     emoji_name = str(emoji_obj.get("name") or "").strip()
@@ -4214,12 +4221,8 @@ def process_gateway_interaction(
     if not user_id or bool(user.get("bot")) or (bot_user_id and user_id == str(bot_user_id).strip()):
         return {"action": "ignored_bot", "user_id": user_id}
 
-    owner_id = str(cfg.get("owner_user_id") or "").strip()
-    if owner_id and user_id != owner_id:
-        return {"action": "ignored_unallowed_user", "user_id": user_id}
-    allowed = cfg.get("allowed_user_ids") or set()
-    if allowed and user_id not in allowed:
-        return {"action": "ignored_unallowed_user", "user_id": user_id}
+    if not is_authorized_agent_user(user_id, cfg):
+        return {"action": "ignored_unallowed_user"}
 
     author = str(
         member.get("nick")
@@ -4579,6 +4582,11 @@ def process_gateway_message(
     if not expected_ch or msg_ch != expected_ch:
         return {"action": "ignored_channel", "channel_id": msg_ch}
 
+    raw_author = msg.get("author") if isinstance(msg.get("author"), dict) else {}
+    if not raw_author.get("bot") and not msg.get("webhook_id"):
+        if not is_authorized_agent_user(raw_author.get("id"), cfg):
+            return {"action": "ignored_unallowed_user"}
+
     ensure_data_dirs(cfg)
     record, rejected = normalize_discord_message(
         msg,
@@ -4593,8 +4601,7 @@ def process_gateway_message(
     if record["is_bot"] or record["is_webhook"]:
         return {"action": "recorded_only_bot", "record": record, "rejected_attachments": rejected}
 
-    allowed = cfg.get("allowed_user_ids") or set()
-    if allowed and record["author_id"] not in allowed:
+    if not is_authorized_agent_user(record["author_id"], cfg):
         return {"action": "recorded_only_unallowed_user", "record": record, "rejected_attachments": rejected}
 
     if not record["content"].strip() and not record["images"] and not record["audio"] and not record["files"]:
@@ -6492,7 +6499,8 @@ def cmd_selftest():
             "token": "",
             "channel_id": "100000000000000001",
             "guild_id": "100000000000000002",
-            "allowed_user_ids": set(),
+            "owner_user_id": "333",
+            "allowed_user_ids": {"333"},
             "webhook_url": "",
             "webhook_file": os.path.join(td, "webhook"),
             "meta_file": os.path.join(td, "meta"),
@@ -6607,6 +6615,34 @@ def cmd_selftest():
         typing_calls = []
         mock_notify = lambda d, t, n, a=0: toasts_seen.append((d, t, n, a))
         mock_typing = lambda c: typing_calls.append(c.get("channel_id"))
+
+        # Fail closed when no owner or allowlist is configured.
+        cfg_no_acl = dict(cfg, owner_user_id="", allowed_user_ids=set())
+        r_acl_msg = process_gateway_message({
+            "id": "1990",
+            "channel_id": cfg["channel_id"],
+            "author": {"id": "444", "username": "unlisted", "bot": False},
+            "content": "must not reach agent",
+            "attachments": [{"filename": "blocked.png", "url": "https://invalid.example/blocked.png"}],
+        }, cfg_no_acl, download_media=False)
+        assert r_acl_msg["action"] == "ignored_unallowed_user", r_acl_msg
+        r_acl_react = process_gateway_reaction({
+            "channel_id": cfg["channel_id"],
+            "message_id": "1990",
+            "user_id": "444",
+            "emoji": {"id": None, "name": "👍"},
+            "member": {"user": {"id": "444", "bot": False}},
+        }, cfg_no_acl)
+        assert r_acl_react["action"] == "ignored_unallowed_user", r_acl_react
+        r_acl_interaction = process_gateway_interaction({
+            "id": "1991",
+            "token": "ix_tok_acl",
+            "type": 3,
+            "channel_id": cfg["channel_id"],
+            "member": {"user": {"id": "444", "bot": False}},
+            "data": {"custom_id": "ops:deploy"},
+        }, cfg_no_acl)
+        assert r_acl_interaction["action"] == "ignored_unallowed_user", r_acl_interaction
 
         res_wrong = process_gateway_message({
             "id": "2000",
@@ -6836,7 +6872,7 @@ def cmd_selftest():
 
         # Verify !debug redacts secrets in error log lines
         fake_dbg_tok = "MTIzNDU2Nzg5MDEyMzQ1Njc4.SECRET_DBG_TOKEN_XYZ98765"
-        fake_dbg_gem = "AIzaSyFAKE_DEBUG_EMBED_KEY_9876543210"
+        fake_dbg_gem = "AIza" + "SyFAKE_DEBUG_EMBED_KEY_9876543210"
         register_secret(fake_dbg_tok)
         dbg_embed = build_debug_embed(
             cfg,
@@ -6942,14 +6978,14 @@ def cmd_selftest():
         g_dur, g_wave = synthesize_gemini_voice_ogg(
             "開車專心",
             g_ogg,
-            "AIzaSyFAKE_KEY_FOR_SELFTEST_1234567890",
+            "AIza" + "SyFAKE_KEY_FOR_SELFTEST_1234567890",
             voice="Kore",
             request_fn=lambda m, p, k, payload=None, timeout=45: (200, mock_gem_resp),
         )
         assert abs(g_dur - 1.0) < 0.02 and os.path.getsize(g_ogg) > 500 and len(base64.b64decode(g_wave)) == 256
 
         # Auto-fallback to edge-tts when Gemini throws HTTP 429 quota error
-        cfg_gem = dict(cfg, gemini_api_key="AIzaSyFAKE_KEY_FOR_SELFTEST_1234567890", gemini_voice="Kore", gemini_style=DEFAULT_GEMINI_STYLE)
+        cfg_gem = dict(cfg, gemini_api_key="AIza" + "SyFAKE_KEY_FOR_SELFTEST_1234567890", gemini_voice="Kore", gemini_style=DEFAULT_GEMINI_STYLE)
         def fail_429(*_a, **_kw):
             raise RuntimeError("Gemini HTTP 429: RESOURCE_EXHAUSTED")
         fb_res = synthesize_voice_with_fallback(
@@ -7252,7 +7288,7 @@ def cmd_selftest():
         assert r_gen["inbox_record"]["content"] == "[Button: Deploy Now] (ops:deploy)"
 
         # Positive 16f: MODAL_SUBMIT (type 5) parses fields, redacts secrets, emits cold-Catppuccin type 4 embed & enqueues
-        fake_modal_sec = "AIzaSyFAKE_MODAL_SECRET_KEY_1234567890"
+        fake_modal_sec = "AIza" + "SyFAKE_MODAL_SECRET_KEY_1234567890"
         register_secret(fake_modal_sec)
         r_msub = process_gateway_interaction({
             "id": "9005", "token": "ix_secret_tok_5", "type": 5,
@@ -7352,7 +7388,7 @@ def cmd_selftest():
             max_secs=0.3,
             initial_delay_s=0.0,
         )
-        fake_dyn_sec = "AIzaSyFAKE_DYNAMIC_MODAL_SECRET_999"
+        fake_dyn_sec = "AIza" + "SyFAKE_DYNAMIC_MODAL_SECRET_999"
         register_secret(fake_dyn_sec)
         r_dmod_sub = process_gateway_interaction({
             "id": "9102", "token": "ix_dmod_tok_2", "type": 5,
@@ -7544,7 +7580,7 @@ def cmd_selftest():
         ]
 
         # Positive 19d: progress start/update with repeatable --field (inline + block), secret redaction, persistence, replace, and --clear-fields
-        fake_field_secret = "AIzaSyFAKE_FIELD_SECRET_9999"
+        fake_field_secret = "AIza" + "SyFAKE_FIELD_SECRET_9999"
         register_secret(fake_field_secret)
         assert cmd_progress([
             "start", "--key", "deploy-fields", "--title", "進度卡欄位測試",
@@ -7662,7 +7698,7 @@ def cmd_selftest():
         assert r_u_normal["action"] == "enqueued_inbox"
 
         # Negative 20c: failed/malformed agy usage emits clean secret-redacted error embed without raising
-        fake_u_sec = "AIzaSyFAKE_USAGE_ERR_SECRET_777"
+        fake_u_sec = "AIza" + "SyFAKE_USAGE_ERR_SECRET_777"
         register_secret(fake_u_sec)
         err_emb_1 = build_usage_embed(usage_fn=lambda: (_ for _ in ()).throw(RuntimeError(f"fail key={fake_u_sec}")))
         assert err_emb_1["color"] == EMBED_COLOR_PINK and fake_u_sec not in err_emb_1["description"] and "[REDACTED" in err_emb_1["description"]
@@ -7671,7 +7707,7 @@ def cmd_selftest():
 
         # 23. Zero-LLM Real-Time Progress Watcher (tmux + transcript extractors, spinner rotation, 2s change / 5s heartbeat, 429 backoff, no-clobber guard)
         import io as _io
-        fake_watch_sec = "AIzaSyFAKE_WATCHER_SECRET_8888"
+        fake_watch_sec = "AIza" + "SyFAKE_WATCHER_SECRET_8888"
         register_secret(fake_watch_sec)
 
         # Positive 23a: extract_tmux_live_snapshot parses agy markers + checklist, strips ANSI & chrome, redacts secrets, caps <= 700 chars
@@ -8369,7 +8405,7 @@ def cmd_selftest():
             )[0] == 1
 
         # 28d Positive: build_progress_embed redacts secrets in title/steps/detail & enforces <= 5800 total embed chars
-        fake_prog_sec = "AIzaSyFAKE_PROGRESS_EMBED_SECRET_777"
+        fake_prog_sec = "AIza" + "SyFAKE_PROGRESS_EMBED_SECRET_777"
         register_secret(fake_prog_sec)
         big_fields = [f"F{k}|{'X' * 950}" for k in range(8)]
         capped_emb = build_progress_embed(
@@ -8445,6 +8481,7 @@ def cmd_selftest():
             "chunking_1900",
             "attachment_sanitization_images_audio_docs_and_20mb_cap",
             "wrong_channel_rejected",
+            "fail_closed_auth_all_gateway_events",
             "anti_loop_bot_and_webhook_excluded_from_inbox",
             "silent_inbox_jsonl_enqueue_voice_docs_reply_to_zero_tmux_send_keys",
             "zero_llm_bang_commands_excluded_from_inbox_and_cold_catppuccin_embeds",

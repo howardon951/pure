@@ -11,7 +11,7 @@ set -u
 
 WORK_DIR="${CHIEF_GUARD_DIR:-$HOME/hermes}"
 [[ -d "$WORK_DIR" ]] || WORK_DIR="$HOME"
-STATE_DIR="$HOME/.local/state/assistant"
+STATE_DIR="${CHIEF_GUARD_STATE_DIR:-$HOME/.local/state/assistant}"
 LOCK_FILE="$STATE_DIR/chief-guard.lock"
 STOP_FILE="$STATE_DIR/chief-guard.stop"
 DEFAULT_BOOT_PROMPT="Read ~/.config/debian/assistant-brief.md, ~/.local/state/assistant/MEMORY.md, ~/.local/state/assistant/TASKS.md, ~/.local/state/assistant/HANDOFF.md, and ~/hermes/AGENTS.md, then run ~/.config/debian/tmux-ai-engine.py json. Greet me concisely in Traditional Chinese with 1-line status of each active worker/agent and top pending items from TASKS.md. Stay ready to orchestrate."
@@ -27,9 +27,12 @@ if command -v flock >/dev/null 2>&1; then
   fi
 fi
 
-AGY_CMD="$(command -v agy-safe || command -v agy || true)"
+AGY_CMD="${CHIEF_GUARD_AGY_CMD:-$(command -v agy-safe || command -v agy || true)}"
 if [[ -z "$AGY_CMD" ]]; then
   printf '\n[chief-guard] agy/agy-safe not found in PATH. Dropping to shell.\n'
+  if [[ "${CHIEF_GUARD_NO_SHELL:-0}" == "1" ]]; then
+    exit 1
+  fi
   exec bash -l
 fi
 
@@ -59,6 +62,10 @@ done
 
 FIRST_RUN=1
 RAPID_EXITS=0
+RAPID_THRESHOLD="${CHIEF_GUARD_RAPID_THRESHOLD:-5}"
+MAX_RAPID_EXITS="${CHIEF_GUARD_MAX_RAPID_EXITS:-6}"
+BACKOFF_SCHEDULE="${CHIEF_GUARD_BACKOFF_SCHEDULE:-3 6 15 30 60}"
+ERR_LOG="${CHIEF_GUARD_ERROR_LOG:-$HOME/.local/state/tmux-ai/errors.log}"
 
 while true; do
   START_TS="$(date +%s)"
@@ -74,19 +81,42 @@ while true; do
   if [[ -f "$STOP_FILE" ]]; then
     rm -f -- "$STOP_FILE" 2>/dev/null || true
     printf '\n[chief-guard] Intentional stop sentinel detected. Dropping to shell.\n'
+    if [[ "${CHIEF_GUARD_NO_SHELL:-0}" == "1" ]]; then
+      exit 0
+    fi
     exec bash -l
   fi
 
-  if (( ELAPSED < 5 )); then
+  if (( ELAPSED < RAPID_THRESHOLD )); then
     RAPID_EXITS=$((RAPID_EXITS + 1))
   else
     RAPID_EXITS=0
   fi
 
-  WAIT_SECS=3
-  if (( RAPID_EXITS >= 3 )); then
-    WAIT_SECS=10
-    printf '\n[chief-guard] Rapid exits detected (%dx) — pausing %ds before retry.\n' "$RAPID_EXITS" "$WAIT_SECS"
+  if (( RAPID_EXITS >= MAX_RAPID_EXITS )); then
+    MSG="[chief-guard] Circuit breaker tripped: Chief exited rapidly ${RAPID_EXITS}x consecutively (threshold <${RAPID_THRESHOLD}s, last rc=${RC}). Stopping auto-resume loop."
+    printf '\n%s\n' "$MSG"
+    mkdir -p "$(dirname "$ERR_LOG")" 2>/dev/null || true
+    printf '%s %s\n' "$(date -u +'%Y-%m-%dT%H:%M:%SZ')" "$MSG" >> "$ERR_LOG" 2>/dev/null || true
+    if [[ "${CHIEF_GUARD_NO_SHELL:-0}" == "1" ]]; then
+      exit 1
+    fi
+    exec bash -l
+  fi
+
+  read -r -a BACKOFF_ARR <<< "$BACKOFF_SCHEDULE"
+  BACKOFF_IDX=$(( RAPID_EXITS - 1 ))
+  if (( BACKOFF_IDX < 0 )); then
+    BACKOFF_IDX=0
+  fi
+  if (( BACKOFF_IDX >= ${#BACKOFF_ARR[@]} )); then
+    WAIT_SECS="${BACKOFF_ARR[-1]}"
+  else
+    WAIT_SECS="${BACKOFF_ARR[BACKOFF_IDX]}"
+  fi
+
+  if (( RAPID_EXITS > 1 )); then
+    printf '\n[chief-guard] Consecutive rapid exits detected (%dx) — exponential backoff: pausing %ds before retry.\n' "$RAPID_EXITS" "$WAIT_SECS"
   fi
 
   STAY_IN_SHELL=0
@@ -101,6 +131,9 @@ while true; do
 
   if [[ "$STAY_IN_SHELL" -eq 1 ]]; then
     printf '\n[chief-guard] Auto-resume cancelled. Dropping to shell (run chief-guard --continue to restart Chief).\n'
+    if [[ "${CHIEF_GUARD_NO_SHELL:-0}" == "1" ]]; then
+      exit 0
+    fi
     exec bash -l
   fi
 done

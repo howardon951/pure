@@ -3,3 +3,12 @@ __pycache__/
 
 # Machine-local private rule overlays (never publish)
 *.local.md
+
+# Local credentials and environment files
+.env
+.env.*
+*.env
+*.env.*
+!.env.example
+*.key
+*.pem

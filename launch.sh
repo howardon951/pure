@@ -39,6 +39,8 @@ pack_assistant_memory() {
   [ -d "$HOME/.local/state/assistant" ] && items+=(".local/state/assistant")
   [ -f "$HOME/.local/state/tmux-ai/usage.log" ] && items+=(".local/state/tmux-ai/usage.log")
   [ -f "$HOME/.config/pure/fleet-hosts.tsv" ] && items+=(".config/pure/fleet-hosts.tsv")
+  [ -f "$HOME/.config/pure/gemini-api.env" ] && items+=(".config/pure/gemini-api.env")
+  [ -e "$HOME/.gemini/config/plugins/syuan-core/rules/VOICE.local.md" ] && items+=(".gemini/config/plugins/syuan-core/rules/VOICE.local.md")
   if [ "${#items[@]}" -eq 0 ]; then
     echo "[pure] 找不到可備份的記憶檔（~/.local/state/assistant 或 usage.log）。" >&2
     return 1
@@ -49,7 +51,7 @@ pack_assistant_memory() {
     tar -C "$HOME" -czf "$out_file" "${items[@]}"
   )
   chmod 600 "$out_file"
-  echo "[pure] 已安全備份 Chief 永久記憶與使用紀錄（權限 600，絕不進 git）：$out_file"
+  echo "[pure] 已安全備份 Chief 永久記憶、Gemini API 設定與私有語氣檔（權限 600，絕不進 git）：$out_file"
 }
 
 if [ "$PACK_MEM_MODE" -eq 1 ]; then
@@ -112,6 +114,14 @@ install_dotfiles_and_tmux() {
     AGENT_RULES_MASTER="$PURE_DIR/coo/gemini/plugins/syuan-core/rules/AGENTS.md" "$HOME/.config/debian/sync-agent-rules.sh"
   fi
   mkdir -p -m 700 "$HOME/.local/state/assistant" "$HOME/.local/state/tmux-ai"
+
+  if command -v loginctl >/dev/null 2>&1 && command -v systemctl >/dev/null 2>&1; then
+    local cur_linger=""
+    cur_linger="$(loginctl show-user "$USER" -p Linger 2>/dev/null || true)"
+    if [[ "$cur_linger" != "Linger=yes" ]]; then
+      loginctl enable-linger "$USER" 2>/dev/null || true
+    fi
+  fi
 
   [ -f "$PURE_DIR/coo/bin/chief-watch" ] && install_dotfile "$PURE_DIR/coo/bin/chief-watch" "$HOME/.local/bin/chief-watch" 755
   [ -f "$HOME/.config/debian/agy-safe" ] && ln -sf "$HOME/.config/debian/agy-safe" "$HOME/.local/bin/agy-safe"

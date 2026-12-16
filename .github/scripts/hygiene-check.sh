@@ -14,6 +14,7 @@ declare -A PATTERNS=(
   ["GitHub token"]='(ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{36}|github_pat_[A-Za-z0-9_]{60,}'
   ["AWS access key"]='AKIA[0-9A-Z]{16}'
   ["Google API key"]='AIza[0-9A-Za-z_-]{35}'
+  ["Google AI Studio Auth key"]='AQ\.[0-9A-Za-z_-]{30,}'
   ["Slack token"]='xox[baprs]-[A-Za-z0-9-]{10,}'
   ["Discord bot token"]='[MNO][A-Za-z0-9_-]{23,25}\.[A-Za-z0-9_-]{6}\.[A-Za-z0-9_-]{27,}'
   ["private key block"]='-----BEGIN ([A-Z]+ )?PRIVATE KEY-----'
@@ -30,7 +31,7 @@ for label in "${!PATTERNS[@]}"; do
   # -I skips binary files (e.g. font archives); -H/-n give file:line for triage.
   if hits=$(grep -IHnE -- "${PATTERNS[$label]}" "${files[@]}" 2>/dev/null); then
     echo "[FAIL] $label:"
-    sed 's/^/  /' <<<"$hits" | cut -c1-200
+    awk -F: '{print "  " $1 ":" $2}' <<<"$hits"
     fails=$((fails + 1))
   fi
 done

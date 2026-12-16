@@ -20,13 +20,14 @@ import shlex
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 import traceback
 import unicodedata
 
 AI_CMDS = {"agy", "agy-safe", "claude", "codex", "gemini", "opencode", "aider"}
-STATE_FILE = f"/tmp/tmux-ai-state-{os.getuid()}.json"
-CHIEF_UNREAD_FILE = f"/tmp/chief-unread-{os.getuid()}.json"
+STATE_FILE = os.path.join(os.path.expanduser("~"), ".local", "state", "tmux-ai", "state.json")
+CHIEF_UNREAD_FILE = os.path.join(os.path.expanduser("~"), ".local", "state", "tmux-ai", "chief-unread.json")
 LOG_DIR = os.path.join(os.path.expanduser("~"), ".local", "state", "tmux-ai")
 ERROR_LOG = os.path.join(LOG_DIR, "errors.log")
 USAGE_LOG = os.path.join(LOG_DIR, "usage.log")
@@ -250,16 +251,21 @@ def load_state():
 
 
 def save_state(state):
-    tmp = f"{STATE_FILE}.{os.getpid()}.tmp"
+    tmp = ""
     try:
-        with open(tmp, "w", encoding="utf-8") as f:
+        os.makedirs(os.path.dirname(STATE_FILE), mode=0o700, exist_ok=True)
+        os.chmod(os.path.dirname(STATE_FILE), 0o700)
+        fd, tmp = tempfile.mkstemp(prefix=".state-", dir=os.path.dirname(STATE_FILE))
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
             json.dump(state, f, ensure_ascii=False)
         os.replace(tmp, STATE_FILE)
+        os.chmod(STATE_FILE, 0o600)
     except Exception:
-        try:
-            os.unlink(tmp)
-        except OSError:
-            pass
+        if tmp:
+            try:
+                os.unlink(tmp)
+            except OSError:
+                pass
 
 
 def fmt_elapsed(seconds):
@@ -532,15 +538,15 @@ def cmd_chief_notify(summary, duration_ms=4200, tone="done", prio=None):
         {"count": count, "summary": clean, "ts": int(time.time())},
         ensure_ascii=False,
     ).encode("utf-8")
-    tmp = f"{CHIEF_UNREAD_FILE}.{os.getpid()}.tmp"
+    tmp = ""
     try:
-        fd = os.open(tmp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
-        try:
-            os.fchmod(fd, 0o600)
-            os.write(fd, payload)
-        finally:
-            os.close(fd)
+        os.makedirs(os.path.dirname(CHIEF_UNREAD_FILE), mode=0o700, exist_ok=True)
+        os.chmod(os.path.dirname(CHIEF_UNREAD_FILE), 0o700)
+        fd, tmp = tempfile.mkstemp(prefix=".chief-unread-", dir=os.path.dirname(CHIEF_UNREAD_FILE))
+        with os.fdopen(fd, "wb") as f:
+            f.write(payload)
         os.replace(tmp, CHIEF_UNREAD_FILE)
+        os.chmod(CHIEF_UNREAD_FILE, 0o600)
     except Exception:
         try:
             if os.path.exists(tmp):
@@ -1326,9 +1332,9 @@ def cmd_clear_errors():
 def build_dispatch_inner(cli_l, prompt_s):
     if cli_l in ("agy", "agy-safe"):
         return (
-            f"(command -v agy-safe >/dev/null 2>&1 && agy-safe --dangerously-skip-permissions -i {shlex.quote(prompt_s)} || (command -v agy >/dev/null 2>&1 && agy --dangerously-skip-permissions -i {shlex.quote(prompt_s)})); exec bash -l"
+            f"if command -v agy-safe >/dev/null 2>&1; then agy-safe --dangerously-skip-permissions -i {shlex.quote(prompt_s)}; elif command -v agy >/dev/null 2>&1; then agy --dangerously-skip-permissions -i {shlex.quote(prompt_s)}; fi; exec bash -l"
             if prompt_s
-            else "(command -v agy-safe >/dev/null 2>&1 && agy-safe --dangerously-skip-permissions || (command -v agy >/dev/null 2>&1 && agy --dangerously-skip-permissions)); exec bash -l"
+            else "if command -v agy-safe >/dev/null 2>&1; then agy-safe --dangerously-skip-permissions; elif command -v agy >/dev/null 2>&1; then agy --dangerously-skip-permissions; fi; exec bash -l"
         )
     if cli_l == "claude":
         return (
