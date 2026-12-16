@@ -1,5 +1,7 @@
 # pure
 
+![Self-Tests: 28/28 passing](https://img.shields.io/badge/Self--Tests-28%2F28%20passing-94e2d5?style=flat-square&labelColor=1e1e2e) ![Runtime deps: zero (stdlib)](https://img.shields.io/badge/Runtime%20Deps-zero%20%C2%B7%20stdlib-89dceb?style=flat-square&labelColor=1e1e2e) ![Cross-CLI SSOT: 4/4 harnesses](https://img.shields.io/badge/Cross--CLI%20SSOT-4%2F4%20harnesses-89b4fa?style=flat-square&labelColor=1e1e2e) ![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-cba6f7?style=flat-square&labelColor=1e1e2e) ![Platform: Linux · tmux](https://img.shields.io/badge/Platform-Linux%20%C2%B7%20tmux-b4befe?style=flat-square&labelColor=1e1e2e)
+
 **Suckless AI agent harness for multi-agent engineering** — a cross-CLI rules single source of truth, a pure-stdlib Discord command center, and a tmux-native runtime that keeps Antigravity, Claude Code and Codex agents observable, steerable and verifiable from anywhere.
 
 No agent framework, no message broker, no database server: ~15.8k lines of Python standard library, Bash and Unix primitives (`tmux`, JSONL, `fcntl.flock`, systemd user units).
