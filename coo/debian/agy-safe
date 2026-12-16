@@ -600,8 +600,29 @@ def apply_managed_permission_mode(args: list[str], managed: bool) -> list[str]:
     return ["--mode", "accept-edits"] + list(args)
 
 
-def check_preflight_gemini_exhausted(agy_bin: str, sub_env: dict, timeout: float = 5.0) -> bool:
-    """Fast non-blocking check: return True iff Gemini subscription quota has any bucket <= 0.0."""
+DEFAULT_PREFLIGHT_MIN_PCT = 3
+
+
+def resolve_preflight_min_pct() -> int:
+    """Resolve pre-flight Gemini quota floor % (0..50) from AGY_PREFLIGHT_MIN_PCT."""
+    raw = os.environ.get("AGY_PREFLIGHT_MIN_PCT", "").strip()
+    if not raw:
+        return DEFAULT_PREFLIGHT_MIN_PCT
+    try:
+        val = int(raw)
+    except (TypeError, ValueError):
+        return DEFAULT_PREFLIGHT_MIN_PCT
+    return max(0, min(50, val))
+
+
+def check_preflight_gemini_exhausted(
+    agy_bin: str,
+    sub_env: dict,
+    timeout: float = 5.0,
+    min_pct: int | None = None,
+) -> bool:
+    """Fast non-blocking check: return True iff any Gemini subscription quota bucket is <= min_pct%."""
+    threshold = resolve_preflight_min_pct() if min_pct is None else max(0, min(50, int(min_pct)))
     try:
         r = subprocess.run(
             [agy_bin, "--settings", '{"modelProvider": ""}', "usage", "--json"],
@@ -631,9 +652,10 @@ def check_preflight_gemini_exhausted(agy_bin: str, sub_env: dict, timeout: float
                 if rem is None:
                     continue
                 try:
-                    if float(rem) <= 0.0:
+                    frac = float(rem)
+                    if int(round(frac * 100.0)) <= threshold:
                         return True
-                except (TypeError, ValueError):
+                except (TypeError, ValueError, OverflowError):
                     continue
         return False
     except Exception:
@@ -786,18 +808,24 @@ def main():
     )
     if want_preflight:
         preflight_key = load_backup_api_key(silent=True)
-        if preflight_key and check_preflight_gemini_exhausted(agy_bin, sub_env, timeout=5.0):
+        preflight_min_pct = resolve_preflight_min_pct()
+        if preflight_key and check_preflight_gemini_exhausted(
+            agy_bin, sub_env, timeout=5.0, min_pct=preflight_min_pct
+        ):
             api_args, _ = merge_settings_arg(clean_args, "gemini")
             api_args, model_map = rewrite_model_for_api_mode(api_args)
             api_env = os.environ.copy()
             api_env["GEMINI_API_KEY"] = preflight_key
             log_fallback_event(
-                reason="preflight_quota_exhausted",
+                reason=f"preflight_quota_low (<= {preflight_min_pct}%)",
                 exit_code=0,
                 model_map=model_map,
                 custom_key=preflight_key,
             )
-            masked_msg = "[agy-safe] preflight quota check: Gemini subscription quota at 0%; launching directly with Gemini API Key"
+            masked_msg = (
+                f"[agy-safe] preflight quota check: Gemini subscription quota <= {preflight_min_pct}%; "
+                "launching directly with Gemini API Key"
+            )
             if model_map:
                 masked_msg += f" (model: {model_map})"
             print(masked_msg, file=sys.stderr)
@@ -1050,6 +1078,7 @@ else:
         env.pop("AGY_MODE", None)
         env.pop("AGY_PERMISSION_MODE", None)
         env.pop("AGY_PREFLIGHT_QUOTA", None)
+        env.pop("AGY_PREFLIGHT_MIN_PCT", None)
         env.pop("AGY_API_BILLING_URL", None)
         env.pop("FAKE_AGY_USAGE_JSON", None)
         env.pop("FAKE_AGY_USAGE_TEXT", None)
@@ -1296,17 +1325,17 @@ else:
         print("  [PASS] 21. usage --json attaches api_usage and usage text mode appends local telemetry block")
         passed += 1
 
-        # Check 22: Proactive pre-flight quota check (positive): Gemini 0.0 -> direct API key launch + preflight_quota_exhausted log
+        # Check 22: Proactive pre-flight quota check (positive): Gemini 0.03 (<= 3% floor) -> direct API key launch + preflight_quota_low log
         preflight_log = os.path.join(test_dir, "preflight-pos.log")
-        exhausted_json = json.dumps({
+        low_quota_json = json.dumps({
             "command": {"name": "usage", "data": {"groups": [
-                {"name": "Gemini Models", "buckets": [{"window": "weekly", "remaining_fraction": 0.0}, {"window": "5h", "remaining_fraction": 0.8}]},
+                {"name": "Gemini Models", "buckets": [{"window": "weekly", "remaining_fraction": 0.03}, {"window": "5h", "remaining_fraction": 0.8}]},
             ]}}
         })
         p_pf1, calls_pf1 = run_test_sub(
             "success",
             extra_args=["--managed", "--model", "claude-opus-5-5-high", "--continue"],
-            extra_env={"AGY_MODE": "auto", "AGY_FALLBACK_LOG": preflight_log, "FAKE_AGY_USAGE_JSON": exhausted_json},
+            extra_env={"AGY_MODE": "auto", "AGY_FALLBACK_LOG": preflight_log, "FAKE_AGY_USAGE_JSON": low_quota_json},
         )
         assert p_pf1.returncode == 0, f"Check 22 failed rc={p_pf1.returncode}: {p_pf1.stderr}"
         launch_calls_1 = [c for c in calls_pf1 if "usage" not in c["args"]]
@@ -1316,15 +1345,37 @@ else:
         assert "gemini-3.8-flash" in launch_calls_1[0]["args"], "Check 22 did not remap non-Gemini model"
         with open(preflight_log, "r", encoding="utf-8") as f:
             pf_txt = f.read()
-        assert "preflight_quota_exhausted" in pf_txt and test_raw_key not in pf_txt
-        print("  [PASS] 22. Preflight quota 0% launches --managed directly in Gemini API key mode and logs preflight_quota_exhausted")
+        assert "preflight_quota_low (<= 3%)" in pf_txt and test_raw_key not in pf_txt
+        # Also verify rounding boundary (0.034 -> 3%) and invalid AGY_PREFLIGHT_MIN_PCT fallback to default 3%
+        round_low_json = json.dumps({
+            "command": {"name": "usage", "data": {"groups": [
+                {"name": "Gemini Models", "buckets": [{"window": "weekly", "remaining_fraction": 0.034}]},
+            ]}}
+        })
+        preflight_round_log = os.path.join(test_dir, "preflight-round.log")
+        p_pf1b, calls_pf1b = run_test_sub(
+            "success",
+            extra_args=["--managed", "--continue"],
+            extra_env={
+                "AGY_MODE": "auto",
+                "AGY_PREFLIGHT_MIN_PCT": "invalid",
+                "AGY_FALLBACK_LOG": preflight_round_log,
+                "FAKE_AGY_USAGE_JSON": round_low_json,
+            },
+        )
+        assert p_pf1b.returncode == 0, f"Check 22b failed rc={p_pf1b.returncode}: {p_pf1b.stderr}"
+        launch_calls_1b = [c for c in calls_pf1b if "usage" not in c["args"]]
+        assert len(launch_calls_1b) == 1 and launch_calls_1b[0]["env_key"] == test_raw_key, "Check 22b did not switch on 0.034 (3%)"
+        with open(preflight_round_log, "r", encoding="utf-8") as f:
+            assert "preflight_quota_low (<= 3%)" in f.read()
+        print("  [PASS] 22. Preflight quota <= 3% (0.03 / 0.034) launches --managed directly in Gemini API key mode and logs preflight_quota_low")
         passed += 1
 
-        # Check 23: Proactive pre-flight quota check (negative): Gemini 0.03 -> stays in subscription mode
+        # Check 23: Proactive pre-flight quota check (negative + env override): Gemini 0.04 stays on subscription; AGY_PREFLIGHT_MIN_PCT=0 allows 0.03 while 0.0 switches
         preflight_neg_log = os.path.join(test_dir, "preflight-neg.log")
         healthy_json = json.dumps({
             "command": {"name": "usage", "data": {"groups": [
-                {"name": "Gemini Models", "buckets": [{"window": "weekly", "remaining_fraction": 0.03}, {"window": "5h", "remaining_fraction": 0.97}]},
+                {"name": "Gemini Models", "buckets": [{"window": "weekly", "remaining_fraction": 0.04}, {"window": "5h", "remaining_fraction": 0.97}]},
             ]}}
         })
         p_pf2, calls_pf2 = run_test_sub(
@@ -1335,10 +1386,65 @@ else:
         assert p_pf2.returncode == 0, f"Check 23 failed rc={p_pf2.returncode}: {p_pf2.stderr}"
         launch_calls_2 = [c for c in calls_pf2 if "usage" not in c["args"]]
         assert len(launch_calls_2) == 1, f"Check 23 expected 1 subscription launch, got {len(launch_calls_2)}"
-        assert not launch_calls_2[0]["env_key"], "Check 23 unexpectedly used API key when quota > 0%"
+        assert not launch_calls_2[0]["env_key"], "Check 23 unexpectedly used API key when quota > 3%"
         assert any('{"modelProvider": ""}' in a or '{"modelProvider":""}' in a for a in launch_calls_2[0]["args"])
         assert not os.path.exists(preflight_neg_log), "Check 23 unexpectedly logged preflight fallback"
-        print("  [PASS] 23. Preflight quota > 0% (3%) keeps --managed in subscription mode cleanly")
+
+        # Override AGY_PREFLIGHT_MIN_PCT=0: 0.03 stays on subscription
+        preflight_zero_keep_log = os.path.join(test_dir, "preflight-zero-keep.log")
+        p_pf2b, calls_pf2b = run_test_sub(
+            "success",
+            extra_args=["--managed", "--continue"],
+            extra_env={
+                "AGY_MODE": "auto",
+                "AGY_PREFLIGHT_MIN_PCT": "0",
+                "AGY_FALLBACK_LOG": preflight_zero_keep_log,
+                "FAKE_AGY_USAGE_JSON": low_quota_json,
+            },
+        )
+        assert p_pf2b.returncode == 0, f"Check 23b failed rc={p_pf2b.returncode}: {p_pf2b.stderr}"
+        launch_calls_2b = [c for c in calls_pf2b if "usage" not in c["args"]]
+        assert len(launch_calls_2b) == 1 and not launch_calls_2b[0]["env_key"], "Check 23b switched at 0.03 despite AGY_PREFLIGHT_MIN_PCT=0"
+        assert not os.path.exists(preflight_zero_keep_log), "Check 23b unexpectedly logged preflight fallback"
+
+        # Override AGY_PREFLIGHT_MIN_PCT=0: 0.0 switches to API key mode
+        zero_quota_json = json.dumps({
+            "command": {"name": "usage", "data": {"groups": [
+                {"name": "Gemini Models", "buckets": [{"window": "weekly", "remaining_fraction": 0.0}, {"window": "5h", "remaining_fraction": 0.8}]},
+            ]}}
+        })
+        preflight_zero_sw_log = os.path.join(test_dir, "preflight-zero-sw.log")
+        p_pf2c, calls_pf2c = run_test_sub(
+            "success",
+            extra_args=["--managed", "--continue"],
+            extra_env={
+                "AGY_MODE": "auto",
+                "AGY_PREFLIGHT_MIN_PCT": "0",
+                "AGY_FALLBACK_LOG": preflight_zero_sw_log,
+                "FAKE_AGY_USAGE_JSON": zero_quota_json,
+            },
+        )
+        assert p_pf2c.returncode == 0, f"Check 23c failed rc={p_pf2c.returncode}: {p_pf2c.stderr}"
+        launch_calls_2c = [c for c in calls_pf2c if "usage" not in c["args"]]
+        assert len(launch_calls_2c) == 1 and launch_calls_2c[0]["env_key"] == test_raw_key, "Check 23c did not switch at 0.0 with AGY_PREFLIGHT_MIN_PCT=0"
+        with open(preflight_zero_sw_log, "r", encoding="utf-8") as f:
+            assert "preflight_quota_low (<= 0%)" in f.read()
+
+        # Verify clamping bounds 0..50 for resolve_preflight_min_pct()
+        orig_min_pct = os.environ.get("AGY_PREFLIGHT_MIN_PCT")
+        try:
+            os.environ["AGY_PREFLIGHT_MIN_PCT"] = "-10"
+            assert resolve_preflight_min_pct() == 0
+            os.environ["AGY_PREFLIGHT_MIN_PCT"] = "99"
+            assert resolve_preflight_min_pct() == 50
+            os.environ["AGY_PREFLIGHT_MIN_PCT"] = "not-a-number"
+            assert resolve_preflight_min_pct() == DEFAULT_PREFLIGHT_MIN_PCT
+        finally:
+            if orig_min_pct is None:
+                os.environ.pop("AGY_PREFLIGHT_MIN_PCT", None)
+            else:
+                os.environ["AGY_PREFLIGHT_MIN_PCT"] = orig_min_pct
+        print("  [PASS] 23. Preflight quota > 3% (4%) stays in subscription mode; AGY_PREFLIGHT_MIN_PCT=0 keeps 3% and switches 0%; bounds clamp 0..50")
         passed += 1
 
         # Check 24: load_api_billing_url() positive (file + env override) & negative (invalid schemes, whitespace/backticks, symlink, missing)
